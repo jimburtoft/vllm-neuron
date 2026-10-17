@@ -7,6 +7,7 @@ It uses a holdback queue pattern for cleaner request management and
 bucket-aware admission control.
 """
 
+import copy
 import logging
 from collections import deque
 from enum import Enum, auto
@@ -160,6 +161,7 @@ class NeuronScheduler(Scheduler):
             include_finished_set=include_finished_set,
             log_stats=log_stats,
         )
+        self._add_draft_slots_to_input_budget(vllm_config)
 
         self.log_stats = log_stats
         self.max_num_seqs = vllm_config.scheduler_config.max_num_seqs
@@ -628,6 +630,40 @@ class NeuronScheduler(Scheduler):
         params = dict(kv_xfer_params) if kv_xfer_params else {}
         params["ec_locator"] = ec_locator
         return params, ec_xfer_params
+
+    def _add_draft_slots_to_input_budget(self, vllm_config: "VllmConfig") -> None:
+        """Keep each prefill chunk at max_num_batched_tokens with parallel drafting.
+
+        vLLM removes ``max_num_new_slots_for_drafting`` slots from the input budget
+        of each request. With DFlash and K speculative tokens, a prefill chunk then
+        has ``max_num_batched_tokens - K`` tokens. The next chunk starts in the
+        middle of a KV block, and the segmented prefill attention on the device
+        reads incorrect prior KV. The Neuron drafter does not put the draft slots
+        into the target batch. Thus add the slots to the input budget of this
+        scheduler. ``max_num_scheduled_tokens`` still limits the target batch.
+
+        Args:
+            vllm_config: vLLM configuration object.
+
+        Example:
+            >>> # max_num_batched_tokens=2048 with DFlash K=15 gives an input
+            >>> # budget of 2063, so a prefill chunk has 2048 tokens.
+        """
+        spec = vllm_config.speculative_config
+        slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
+        if slots <= 0:
+            return
+        # Change a copy only. The engine and the workers share the original config.
+        scheduler_config = copy.copy(self.scheduler_config)
+        scheduler_config.max_num_batched_tokens += slots
+        self.scheduler_config = scheduler_config
+        logger.info(
+            "Scheduler input budget: %d tokens (max_num_batched_tokens + %d draft "
+            "slots). A prefill chunk keeps %d tokens.",
+            scheduler_config.max_num_batched_tokens,
+            slots,
+            self.max_num_scheduled_tokens,
+        )
 
     def _instrument_encoder_cache_manager(self) -> None:
         """Wrap ``EncoderCacheManager.check_and_update_cache`` to emit metrics.
