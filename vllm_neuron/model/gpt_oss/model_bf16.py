@@ -24,6 +24,7 @@ PARALLELISM SHARDING:
 
 import logging
 import math
+import os
 
 import nki.language as nl
 import torch
@@ -74,9 +75,99 @@ from .config import GptOssConfig
 DECODE_RSAG_TOKEN_THRESHOLD = 128
 
 
+# ── Environment overrides ─────────────────────────────────────────────────────
+# All defaults are the recommended configuration; the variables exist to A/B a
+# component or to fall back to the stock kernel path.
+#
+# GPTOSS_KV_WRITE        "scatter" (default) | "kernel"
+#     bf16 segmented-prefill KV write. "scatter" writes only the new slots;
+#     "kernel" uses the qkv kernel's in-kernel write (see forward_prefill).
+# GPTOSS_PREFILL_IMPL    "shard_on_i" (default) | "shard_on_block"
+#     Prefill MoE kernel for the BF16 path when GPTOSS_PREFILL_NSB resolves to -1.
+#     shard_on_i gives ~1.2-1.5x lower TTFT than shard_on_block. FP8 prefill
+#     never uses shard_on_block (it discards the FP8 dequant scales).
+# GPTOSS_HYBRID_PREFILL  "1" (default) | "0"
+#     FP8 only: keep a BF16 copy of the expert weights for prefill and use FP8
+#     for decode. Prefill is compute-bound and bwmm_shard_on_I upcasts every FP8
+#     weight tile to bf16, which adds TTFT; decode is DMA-bound and keeps the FP8
+#     win. Costs extra HBM for the BF16 copy (smaller KV cache).
+# GPTOSS_PREFILL_NSB     "auto" (default) | integer
+#     Number of static blocks for the shard_on_i_hybrid prefill MoE kernel,
+#     used for BF16 and FP8 when >= 0. The first NSB blocks run in a static
+#     loop, the rest in a dynamic loop bounded by the number of non-empty
+#     blocks, so padding blocks are skipped. "auto" selects 16 if the installed
+#     nkilib attention_segmented_cte advertises SWA_SINK_STATIC (without it,
+#     neuronx-cc fails with NCC_IGCA024 on graphs with >= 6 layers), else -1.
+#     -1 disables the hybrid kernel (FP8: shard_on_i; BF16: GPTOSS_PREFILL_IMPL).
+# GPTOSS_MASK_PAD_ROUTE  "1" (default) | "0"
+#     Zero the routing affinities of prefill padding tokens so they get no MoE
+#     blocks.
+# GPTOSS_GU_MAJOR        "auto" (default) | "1" | "0"
+#     FP8 hybrid only: store the decode gate/up weight as [E, 2, H, I] so each
+#     moe_tkg weight DMA moves contiguous rows. Requires an nkilib moe_tkg that
+#     understands this layout (SUPPORTS_GATE_UP_MAJOR); stock nkilib would read
+#     it as [E, H, 2, I] and produce wrong output. "auto" enables it only if the
+#     installed nkilib advertises support.
+# GPTOSS_DECODE_OPT      "3" (default) | integer | "base"
+#     neuronx-cc optimization level for the decode graph (see
+#     GptOssForCausalLM.compiler_args_for). -O3 disables the modular flow, which
+#     removes the function-return / semaphore wrapper around every collective.
+#     "base" keeps the level the runner passes in. Prefill is unaffected.
+_GPTOSS_KV_SCATTER = os.environ.get("GPTOSS_KV_WRITE", "scatter") != "kernel"
+
+_GPTOSS_PREFILL_IMPL = (
+    MoECTEImplementation.shard_on_block
+    if os.environ.get("GPTOSS_PREFILL_IMPL", "shard_on_i") == "shard_on_block"
+    else MoECTEImplementation.shard_on_i
+)
+
+_GPTOSS_HYBRID_PREFILL = os.environ.get("GPTOSS_HYBRID_PREFILL", "1") == "1"
+
+
+def _gptoss_prefill_nsb_default() -> int:
+    _v = os.environ.get("GPTOSS_PREFILL_NSB", "auto")
+    if _v != "auto":
+        return int(_v)
+    try:
+        from nkilib.core.attention import attention_segmented_cte as _asc
+
+        return 16 if getattr(_asc, "SWA_SINK_STATIC", False) else -1
+    except Exception:
+        return -1
+
+
+_GPTOSS_PREFILL_NSB = _gptoss_prefill_nsb_default()
+
+_GPTOSS_MASK_PAD_ROUTE = os.environ.get("GPTOSS_MASK_PAD_ROUTE", "1") == "1"
+
+
+def _gptoss_gu_major_default() -> bool:
+    _v = os.environ.get("GPTOSS_GU_MAJOR", "auto")
+    if _v in ("0", "1"):
+        return _v == "1"
+    try:
+        from nkilib.core.moe.moe_tkg import (
+            all_expert_impl as _aei,
+            selective_expert_impl as _sei,
+        )
+
+        return bool(
+            getattr(_sei, "SUPPORTS_GATE_UP_MAJOR", False)
+            and getattr(_aei, "SUPPORTS_GATE_UP_MAJOR", False)
+        )
+    except Exception:
+        return False
+
+
+_GPTOSS_GU_MAJOR = _gptoss_gu_major_default()
+
 # ── Weight Loaders ────────────────────────────────────────────────────────────
 # Reuse existing weight loaders. These handle checkpoint format transformations
 # (MXFP4 dequantization, TP sharding, hidden dim padding).
+from vllm_neuron.model.gpt_oss.quantization_fp8 import (
+    FP8_TRN2_DTYPE,
+    quantize_expert_state_dict,
+)
 from vllm_neuron.model.gpt_oss.weight_loaders_bf16 import (
     fused_qkv_weight_loader,
     fused_qkv_bias_loader,
@@ -635,8 +726,15 @@ class GptOssAttention(nn.Module):
             # threads back to self.k_cache / self.v_cache for the downstream
             # segmented_attention). The qkv kernel cannot emit the swizzled
             # packed-FP8 K layout, so packed FP8 falls back to a plain projection
-            # + explicit scatter of K pairs.
-            if not self.fp8_packed:
+            # + explicit (un)swizzled scatter.
+            # By default the bf16 paged cache is written with the explicit scatter
+            # below instead of the in-kernel write. When num_kv_heads_per_rank > 1
+            # the qkv wrapper bridges the 4D paged cache to the kernel's 3D layout
+            # by copying the entire K and V cache out and back every prefill layer
+            # (qkv.py `_reshape_kv_4d_to_3d`), so TTFT grows with KV cache size.
+            # The scatter writes only the new slots. GPTOSS_KV_WRITE=kernel selects
+            # the in-kernel write.
+            if not self.fp8_packed and not _GPTOSS_KV_SCATTER:
                 # Sanitize slot_mapping for the in-kernel scatter: the qkv NKI
                 # kernel uses slot_mapping values as direct DMA offsets into the
                 # cache, with no oob_mode.skip on this path — out-of-range slots
@@ -1119,6 +1217,16 @@ class GptOssExperts(nn.Module):
 
         # >>> PARALLELISM: Expert weights sharded on intermediate dim <<<
         # gate_up_proj: [E, H, I_per_rank*2] (gate and up interleaved)
+        # FP8 (quantization="fp8"): expert weights are declared and loaded as BF16 by the
+        # standard loaders, then quantized to FP8 ROW after loading (see load_weights).
+        # The loaders return a different geometry than this declaration and
+        # `load_state_dict(assign=True)` replaces the parameter without a shape check, so
+        # the scale must be computed from the loaded tensor, not derived from this shape.
+        self.fp8_experts = bool(
+            config.neuron_config is not None
+            and getattr(config.neuron_config, "quantization", None) == "fp8"
+        )
+
         self.gate_up_proj_weight = nn.Parameter(
             torch.empty(
                 self.num_local_experts,
@@ -1233,6 +1341,28 @@ class GptOssExperts(nn.Module):
         else:
             return self.forward_prefill(hidden_states, positions, rank)
 
+    def _prefill_uses_fp8(self) -> bool:
+        """Prefill runs FP8 only when FP8 is on AND no BF16 copy was retained."""
+        return self.fp8_experts and not hasattr(self, "gate_up_proj_weight_bf16")
+
+    def _prefill_gate_up_weight(self) -> torch.Tensor:
+        return getattr(self, "gate_up_proj_weight_bf16", self.gate_up_proj_weight)
+
+    def _prefill_down_weight(self) -> torch.Tensor:
+        return getattr(self, "down_proj_weight_bf16", self.down_proj_weight)
+
+    def _gate_up_scale_tkg(self) -> torch.Tensor:
+        """[E,1,2I] -> [E,2,I] for moe_tkg. Derived from the stored tensor, not a constant."""
+        s = self.gate_up_proj_scale
+        E = s.shape[0]
+        two_i = s.shape[-1]
+        return s.reshape(E, 2, two_i // 2)
+
+    def _down_scale_tkg(self) -> torch.Tensor:
+        """[E,1,H] -> [E,H] for moe_tkg."""
+        s = self.down_proj_scale
+        return s.reshape(s.shape[0], s.shape[-1])
+
     def _ep_rank_id(self, rank: torch.Tensor):
         """Return the ``[[ep_rank]]`` int32 kernel input as a runtime tensor.
 
@@ -1277,13 +1407,31 @@ class GptOssExperts(nn.Module):
             inp=hidden_states.unsqueeze(0),
             gamma=self.post_attention_layernorm.weight.unsqueeze(0).to(torch.float32),
             router_weights=self.router_weight.T,
-            expert_gate_up_weights=self.gate_up_proj_weight.reshape(
-                self.num_local_experts,
-                self.hidden_size,
-                2,
-                self.intermediate_size_per_rank,
+            # [E, 2, H, I] when stored gate/up-major at load (GPTOSS_GU_MAJOR), else [E, H, 2, I].
+            expert_gate_up_weights=(
+                self.gate_up_proj_weight.reshape(
+                    self.num_local_experts,
+                    2,
+                    self.hidden_size,
+                    self.intermediate_size_per_rank,
+                )
+                if (_GPTOSS_GU_MAJOR and self.fp8_experts and hasattr(self, "gate_up_proj_weight_bf16"))
+                else self.gate_up_proj_weight.reshape(
+                    self.num_local_experts,
+                    self.hidden_size,
+                    2,
+                    self.intermediate_size_per_rank,
+                )
             ),
             expert_down_weights=self.down_proj_weight,
+            # FP8: scales are stored as [E,1,2I] / [E,1,H]; moe_tkg takes gate_up [E,2,I]
+            # and down [E,H]. Shapes are derived from the stored scale tensors.
+            expert_gate_up_weights_scale=(
+                self._gate_up_scale_tkg() if self.fp8_experts else None
+            ),
+            expert_down_weights_scale=(
+                self._down_scale_tkg() if self.fp8_experts else None
+            ),
             rank_id=rank_id,
             top_k=self.num_experts_per_token,
             router_bias=self.router_bias.unsqueeze(0),
@@ -1428,7 +1576,15 @@ class GptOssExperts(nn.Module):
             block_to_expert,
             conditions,
         ) = NF.build_blockwise_mapping(
-            expert_affinities=expert_affinities,
+            # Padding tokens of a partly filled chunk are still routed (build_blockwise_mapping
+            # builds expert_mask from the affinities before applying padding_mask), so they occupy
+            # real block slots. Zeroing their affinities gives them no blocks; the hybrid kernel
+            # then skips the empty blocks. Padding outputs are discarded either way.
+            expert_affinities=(
+                expert_affinities * padding_mask.unsqueeze(1).to(expert_affinities.dtype)
+                if (_GPTOSS_MASK_PAD_ROUTE and padding_mask is not None)
+                else expert_affinities
+            ),
             num_local_experts=self.num_local_experts,
             num_experts_per_token=self.num_experts_per_token,
             block_size=self.block_size,
@@ -1438,23 +1594,41 @@ class GptOssExperts(nn.Module):
         )
 
         output = NF.moe_cte(
-            implementation=MoECTEImplementation.shard_on_block,
+            # FP8 must use shard_on_i (or shard_on_i_hybrid): bwmm_shard_on_block discards
+            # the FP8 dequant scales (`# Placeholder for FP8: gup_scale = None;
+            # down_scale = None`), while bwmm_shard_on_I applies them (scale -> bias -> clamp).
+            implementation=(
+                MoECTEImplementation.shard_on_i_hybrid
+                if _GPTOSS_PREFILL_NSB >= 0
+                else MoECTEImplementation.shard_on_i
+                if self.fp8_experts
+                else _GPTOSS_PREFILL_IMPL
+            ),
+            **({"num_static_block": _GPTOSS_PREFILL_NSB} if _GPTOSS_PREFILL_NSB >= 0 else {}),
             conditions=conditions,
             hidden_states=hidden_states,
             expert_affinities_masked=expert_affinities_masked,
-            gate_up_proj_weight=self.gate_up_proj_weight.reshape(
+            gate_up_proj_weight=self._prefill_gate_up_weight().reshape(
                 self.num_local_experts,
                 self.hidden_size,
                 2,
                 self.intermediate_size_per_rank,
             ),
-            down_proj_weight=self.down_proj_weight,
+            down_proj_weight=self._prefill_down_weight(),
             gate_and_up_proj_bias=self.gate_up_proj_bias.reshape(
                 self.num_local_experts,
                 2,
                 self.intermediate_size_per_rank,
             ),
             down_proj_bias=self.down_proj_bias.unsqueeze(1),
+            # FP8 prefill (no BF16 copy retained): moe_cte takes the [E,1,2I] / [E,1,H]
+            # scales directly; non-MX FP8 has no gen4 requirement.
+            gate_up_proj_scale=(
+                self.gate_up_proj_scale if self._prefill_uses_fp8() else None
+            ),
+            down_proj_scale=(
+                self.down_proj_scale if self._prefill_uses_fp8() else None
+            ),
             # <-- MODEL-SPECIFIC: SwiGLU with clamping
             activation_function=ActFnType.Swish,
             block_size=self.block_size,
@@ -2092,6 +2266,22 @@ class GptOssForCausalLM(nn.Module, SupportsEagle3):
     - Kept sharded for on-device sampling (sampler handles TP internally)
     """
 
+    def compiler_args_for(self, graph_type, example_inputs, base):
+        """Per-graph neuronx-cc args (runner hook; same policy as Qwen3-VL/ASR).
+
+        Compile the decode graph at -O3, which disables the modular flow and removes the
+        PSEUDO_FUNCTION_RETURN / EVENT_SEMAPHORE wrapper around every collective. Prefill
+        keeps the caller's level. GPTOSS_DECODE_OPT=<n> overrides the decode level; "base"
+        keeps the caller's level.
+        """
+        from vllm_neuron.utils.compiler_args_ctx import with_optimization_level
+
+        base = list(base or [])
+        lvl = os.environ.get("GPTOSS_DECODE_OPT", "3")
+        if graph_type == "decode" and lvl != "base":
+            return with_optimization_level(base, int(lvl))
+        return base
+
     def __init__(self, config: GptOssConfig, batch_size: int):
         super().__init__()
         self.config = config
@@ -2493,13 +2683,45 @@ class GptOssForCausalLM(nn.Module, SupportsEagle3):
                 mappings[f"{layer_prefix}.mlp.experts.down_proj_weight"] = (
                     f"{layer_prefix}.mlp.experts.down_proj"
                 )
+        # Single source of truth: read the flag off the constructed MoE block, so the
+        # parameter declarations and this quantization decision cannot disagree.
+        _fp8_experts = bool(
+            getattr(self.model.layers[0].mlp.experts, "fp8_experts", False)
+        )
+
         rank_sharded_checkpoint = checkpoint.load_sharded_pipelined(
             tp_rank, tp_size, self, mappings, device
         ).state_dict
 
         self._load_kv_cache_scales(checkpoint, device)
 
+        # Quantize expert weights to FP8 in the state dict, before load_state_dict:
+        #   1. After the loaders run, because their output geometry differs from the
+        #      parameter declaration and `assign=True` accepts the mismatch; the scale
+        #      must be computed from the actual loaded tensor.
+        #   2. Before load_state_dict, because a bf16->fp8 cast on the Neuron device
+        #      raises "Expected self.dtype() == dst.dtype()". The quantizer copies each
+        #      tensor to host and does the arithmetic in CPU torch.
+        _fp8_scales = {}
+        if _fp8_experts:
+            rank_sharded_checkpoint, _fp8_scales = quantize_expert_state_dict(
+                rank_sharded_checkpoint, self, keep_bf16=_GPTOSS_HYBRID_PREFILL,
+                gate_up_major=_GPTOSS_GU_MAJOR,
+            )
+
         self.load_state_dict(rank_sharded_checkpoint, strict=False, assign=True)
+        # Register the FP8 dequant scales (and optional BF16 prefill copies) after
+        # load_state_dict. They cannot be declared in __init__ because
+        # `load_sharded_pipelined(self, ...)` requires a checkpoint key for every
+        # parameter, and the checkpoint has no FP8 scales.
+        for _pname, _tensor in _fp8_scales.items():
+            _mod = self
+            *_path, _leaf = _pname.split(".")
+            for _p in _path:
+                _mod = getattr(_mod, _p) if not _p.isdigit() else _mod[int(_p)]
+            _mod.register_parameter(
+                _leaf, nn.Parameter(_tensor, requires_grad=False)
+            )
 
     def load_weights_lite(
         self, checkpoint_path: str, device: torch.device, cache_dir: str | None
