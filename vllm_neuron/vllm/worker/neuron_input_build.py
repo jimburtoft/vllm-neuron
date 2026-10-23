@@ -392,7 +392,8 @@ def compute_swa_num_blocks(
     or the compiled graph shape and the runtime shape diverge.
 
     Sizing: the window needs ``sliding_window // block_size + 1`` blocks,
-    padded up to the attention kernel's partition-tile divisibility, then
+    padded up to a multiple of ``lnc * P_MAX`` tokens (each s_prior shard of
+    the attention kernel must be a ``P_MAX`` multiple), then
     raised to the LNC floor where it applies, then clipped to the
     request-state block-row width (``block_row_width``), because the block
     table is only allocated that wide. The row width is tile-aligned, so the
@@ -435,15 +436,22 @@ def compute_swa_num_blocks(
     Returns:
         The trimmed block-table width for the sliding-window group.
     """
+    lnc = get_logical_nc_config()
     if num_spec_tokens:
         min_blocks = -(
             -(sliding_window + 2 * num_spec_tokens + block_size - 1) // block_size
         )
     else:
         min_blocks = sliding_window // block_size + 1
-    blocks_per_pmax = SWA_ATTENTION_PMAX // block_size
+    # Each s_prior shard must be a P_MAX multiple (NCC_INKI016). The attention
+    # kernel shards s_prior across the lnc programs when it does not
+    # batch-shard, and nkilib batch-shards only when bs * q_head * s_active >=
+    # P_MAX. A model with few query heads per rank therefore shards s_prior for
+    # small batches of any parity, so align the window to lnc * P_MAX.
+    # Same rule as the V1 runner's _compute_swa_num_blocks.
+    blocks_per_tile = max(1, (lnc * SWA_ATTENTION_PMAX) // block_size)
     num_swa_blocks = (
-        (min_blocks + blocks_per_pmax - 1) // blocks_per_pmax * blocks_per_pmax
+        (min_blocks + blocks_per_tile - 1) // blocks_per_tile * blocks_per_tile
     )
     if dcp_size > 1:
         dcp_block_size = block_size * dcp_size
@@ -452,7 +460,6 @@ def compute_swa_num_blocks(
         # The request-state block rows are tile-aligned, so the clip keeps the
         # width a P_MAX multiple.
         full_ctx_blocks = block_row_width(max_model_len, block_size)
-    lnc = get_logical_nc_config()
     if fp8_packed or num_decode_rows % lnc != 0:
         min_viable_blocks = (2 * lnc * SWA_ATTENTION_PMAX) // block_size
         # A floor wider than the block rows cannot be stored, and clipping it
