@@ -5350,6 +5350,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         sliding_window: int,
         block_size: int,
         kv_cache_group_id: int,
+        num_blocks: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """For a SWA decode step, compute:
         - the block_table_tensor trimmed to the window-relevant blocks, so
@@ -5357,21 +5358,31 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         - the per-seq `swa_kv_pos_offset` tensor (= start_block * block_size),
           which the model subtracts from pos_ids so the causal mask is
           computed in the trimmed frame.
+
+        ``num_blocks`` caps the trimmed width, for a decode context-length
+        bucket narrower than the window. The caller guarantees that every
+        context fits the cap, so a capped frame starts at block 0.
         """
         num_swa_blocks = self._compute_swa_num_blocks(
             sliding_window, block_size, padded_num_reqs
         )
+        capped = num_blocks is not None and num_blocks < num_swa_blocks
+        if capped:
+            num_swa_blocks = num_blocks
         # Build the index in numpy. The gather below is a numpy operation, and the cache
         # compares numpy arrays, so a torch build would add nine host dispatches for each
         # step and then convert the result back.
         ctx_lens = self.input_batch.num_computed_tokens_cpu[:padded_num_reqs]
-        # Decode attention writes the active K/V over the last `s_active` slots of the
-        # frame. Round the context up past those slots, so that they hold no prior token.
-        # The term is 0 without speculative or jump-forward decoding.
-        active_tail = self._decode_token_threshold() - 1
-        start_blocks = np.clip(
-            (ctx_lens + active_tail) // block_size - num_swa_blocks + 1, 0, None
-        )
+        if capped:
+            start_blocks = np.zeros_like(ctx_lens)
+        else:
+            # Decode attention writes the active K/V over the last `s_active` slots of
+            # the frame. Round the context up past those slots, so that they hold no
+            # prior token. The term is 0 without speculative or jump-forward decoding.
+            active_tail = self._decode_token_threshold() - 1
+            start_blocks = np.clip(
+                (ctx_lens + active_tail) // block_size - num_swa_blocks + 1, 0, None
+            )
         gather_index = start_blocks[:, None] + np.arange(
             num_swa_blocks, dtype=start_blocks.dtype
         )
@@ -5631,6 +5642,21 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 num_swa_blocks = self._compute_swa_num_blocks(
                     spec.sliding_window, block_size, padded_num_reqs
                 )
+                # Warmup sizes the SWA table as min(window blocks, bucket
+                # blocks) when decode_context_length_buckets is set (see
+                # _build_warmup_attention_metadata). Use the same width here,
+                # or a bucket narrower than the trimmed window dispatches a
+                # shape that warmup never compiled. Every context fits the
+                # bucket, so the trimmed frame then starts at block 0.
+                if self.neuron_config.decode_context_length_buckets is not None:
+                    num_swa_blocks = min(
+                        num_swa_blocks,
+                        self._decode_ctx_blocks_from_max_decode_ctx_len(
+                            max_decode_ctx_len=max_decode_ctx_len,
+                            block_size=block_size,
+                            max_num_draft_tokens=max_num_draft_tokens,
+                        ),
+                    )
                 if num_swa_blocks < blk_table_tensor.shape[1]:
                     blk_table_tensor, swa_kv_pos_offset = (
                         self._compute_swa_decode_tensors(
@@ -5639,6 +5665,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                             spec.sliding_window,
                             block_size,
                             kv_cache_group_id,
+                            num_blocks=num_swa_blocks,
                         )
                     )
                 else:
@@ -5810,6 +5837,13 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 num_swa_blocks = self._compute_swa_num_blocks(
                     spec.sliding_window, block_size, num_reqs
                 )
+                if self.neuron_config.decode_context_length_buckets is not None:
+                    # Cap at the DCP-aware bucket block count, the same value
+                    # the runtime path takes the min with.
+                    num_swa_blocks = min(
+                        num_swa_blocks,
+                        (ctx_for_blocks + dcp_block_size - 1) // dcp_block_size,
+                    )
                 if num_swa_blocks < max_num_blocks_per_req:
                     max_num_blocks_per_req = num_swa_blocks
                 swa_kv_pos_offset = torch.zeros(
