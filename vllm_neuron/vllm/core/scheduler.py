@@ -119,6 +119,11 @@ class NeuronScheduler(Scheduler):
     - Token padding for compiled model bucket sizes
     """
 
+    # Opt-in SWA admission state (set in __init__). Class-level defaults keep the
+    # flags-off behaviour for instances built without __init__ (unit tests).
+    _real_admission: "kv_admission.AdmissionParams | None" = None
+    _swa_early_free: bool = False
+
     def __init__(
         self,
         vllm_config: "VllmConfig",
@@ -1521,7 +1526,9 @@ class NeuronScheduler(Scheduler):
             elif type(spec) in (FullAttentionSpec, MLAAttentionSpec):
                 groups.append(
                     kv_admission.GroupDesc(
-                        kind="full", block_size=spec.block_size, upstream_blocks=upstream
+                        kind="full",
+                        block_size=spec.block_size,
+                        upstream_blocks=upstream,
                     )
                 )
             else:
@@ -1535,8 +1542,10 @@ class NeuronScheduler(Scheduler):
             )
             return None
 
-        decode_tokens = 1 + vllm_config.num_speculative_tokens + max(
-            0, self.max_jump_forward_tokens
+        decode_tokens = (
+            1
+            + vllm_config.num_speculative_tokens
+            + max(0, self.max_jump_forward_tokens)
         )
         params = kv_admission.make_params(
             groups,
