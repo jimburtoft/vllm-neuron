@@ -170,7 +170,9 @@ def ring_slot_mapping(
     return np.where(drop, null_slot, slots)
 
 
-def ring_table(block_table: np.ndarray, sliding_window: int, block_size: int) -> np.ndarray:
+def ring_table(
+    block_table: np.ndarray, sliding_window: int, block_size: int
+) -> np.ndarray:
     """Fixed decode table: the first ``ring_blocks`` columns of the block table.
 
     Example:
@@ -180,7 +182,9 @@ def ring_table(block_table: np.ndarray, sliding_window: int, block_size: int) ->
     return block_table[:, : ring_blocks(sliding_window, block_size)]
 
 
-def ring_mask_pos(positions: np.ndarray, sliding_window: int, block_size: int) -> np.ndarray:
+def ring_mask_pos(
+    positions: np.ndarray, sliding_window: int, block_size: int
+) -> np.ndarray:
     """Decode-mask end position: prior slot s is valid iff s < min(p, R).
 
     Example:
@@ -190,7 +194,9 @@ def ring_mask_pos(positions: np.ndarray, sliding_window: int, block_size: int) -
     return np.minimum(np.asarray(positions), ring_modulus(sliding_window, block_size))
 
 
-def ring_hold_blocks_for_tokens(num_tokens: int, sliding_window: int, block_size: int) -> int:
+def ring_hold_blocks_for_tokens(
+    num_tokens: int, sliding_window: int, block_size: int
+) -> int:
     """Blocks the ring manager lets a request hold for ``num_tokens`` tokens.
 
     Example:
@@ -221,8 +227,8 @@ def make_ring_manager_class(base_cls):
             super().__init__(kv_cache_spec, **kwargs)
             check_ring_geometry(kv_cache_spec.sliding_window, self.block_size)
             self._ring_hold = hold_blocks(kv_cache_spec.sliding_window, self.block_size)
-            cap = self._max_admission_blocks_per_request
-            self._max_admission_blocks_per_request = (
+            cap = self.max_admission_blocks_per_request
+            self.max_admission_blocks_per_request = (
                 self._ring_hold if cap is None else min(cap, self._ring_hold)
             )
 
@@ -244,6 +250,7 @@ def make_ring_manager_class(base_cls):
             num_local_computed_tokens,
             num_tokens_main_model,
             apply_admission_cap=False,
+            **kwargs,
         ) -> int:
             num_tokens = min(num_tokens, self._ring_hold * self.block_size)
             return super().get_num_blocks_to_allocate(
@@ -254,6 +261,7 @@ def make_ring_manager_class(base_cls):
                 num_local_computed_tokens,
                 min(num_tokens_main_model, num_tokens),
                 apply_admission_cap=apply_admission_cap,
+                **kwargs,
             )
 
         def allocate_new_blocks(self, request_id, num_tokens, num_tokens_main_model):
@@ -262,7 +270,9 @@ def make_ring_manager_class(base_cls):
                 request_id, num_tokens, min(num_tokens_main_model, num_tokens)
             )
 
-        def cache_blocks(self, request, num_tokens, retention_interval=None) -> None:
+        def cache_blocks(
+            self, request, num_tokens, retention_interval=None, **kwargs
+        ) -> None:
             # Ring blocks are rewritten in place, so they are never a valid prefix hit.
             return None
 
@@ -287,8 +297,8 @@ def install_ring_managers(kv_cache_manager) -> int:
             m.__class__ = ring_cls
             check_ring_geometry(m.sliding_window, m.block_size)
             m._ring_hold = hold_blocks(m.sliding_window, m.block_size)
-            cap = m._max_admission_blocks_per_request
-            m._max_admission_blocks_per_request = (
+            cap = m.max_admission_blocks_per_request
+            m.max_admission_blocks_per_request = (
                 m._ring_hold if cap is None else min(cap, m._ring_hold)
             )
             n += 1

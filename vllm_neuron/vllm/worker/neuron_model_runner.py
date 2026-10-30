@@ -5383,14 +5383,30 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         no-op-clip regime, so its P_MAX-aligned geometry is preserved.
 
         With VLLM_NEURON_SWA_RING=1 the width is the fixed ring
-        ``cdiv(sliding_window, block_size)`` (32 blocks, s_prior 1024 for Gemma3).
+        ``cdiv(sliding_window, block_size)`` (32 blocks, s_prior 1024 for Gemma3),
+        rounded up to the kernel's 2 * P_MAX token alignment (s_prior per program
+        must be a multiple of P_MAX on LNC=2). The pad columns are null blocks
+        past the ring modulus R, which the ring mask (s < min(p, R)) never selects.
+        The LNC floor of the trimmed table applies too. For window 128 (GPT-OSS)
+        the ring table therefore equals the trimmed table at every batch size,
+        so the ring only narrows the decode table for larger windows.
         """
         if getattr(self, "_swa_ring", False):
             from vllm_neuron.vllm.core import swa_ring
 
+            ring_n = swa_ring.ring_blocks(sliding_window, block_size)
+            per = max(1, (2 * 128) // block_size)
+            ring_n = -(-ring_n // per) * per
+            # Same LNC floor as the trimmed table for a bucket that shards
+            # s_prior across the logical cores (see below).
+            lnc = get_logical_nc_config()
+            if bs % lnc != 0:
+                ring_n = max(ring_n, (2 * lnc * 128) // block_size)
             dcp_block_size = block_size * max(self._dcp_size, 1)
-            full_ctx_blocks = (self.max_model_len + dcp_block_size - 1) // dcp_block_size
-            return min(swa_ring.ring_blocks(sliding_window, block_size), full_ctx_blocks)
+            full_ctx_blocks = (
+                self.max_model_len + dcp_block_size - 1
+            ) // dcp_block_size
+            return min(ring_n, full_ctx_blocks)
         # Each s_prior shard must be divisible by P_MAX (NCC_INKI016).
         # attention_tkg shards s_prior across the lnc programs when it does not
         # batch-shard. nkilib is_batch_sharded also requires
@@ -5475,7 +5491,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             )
             # Keep the offset int32 on the host. A combined dtype + device copy
             # fails on the Neuron device.
-            pos_offset = np.clip(ctx_lens.astype(np.int64) - R, 0, None).astype(np.int32)
+            pos_offset = np.clip(ctx_lens.astype(np.int64) - R, 0, None).astype(
+                np.int32
+            )
         else:
             if capped:
                 start_blocks = np.zeros_like(ctx_lens)

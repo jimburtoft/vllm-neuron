@@ -189,6 +189,14 @@ class NeuronScheduler(Scheduler):
                     "VLLM_NEURON_SWA_RING=1 does not support prefix caching. "
                     "Start with --no-enable-prefix-caching."
                 )
+            # The ring slot mapping and decode table live in the V1 runner only.
+            # The V2 runner addresses SWA blocks by linear position, which the
+            # fixed ring (allocation stops at the ring size) cannot back.
+            if bool(getattr(vllm_config, "use_v2_model_runner", False)):
+                raise ValueError(
+                    "VLLM_NEURON_SWA_RING=1 is supported on Model Runner V1 only. "
+                    "Set VLLM_USE_V2_MODEL_RUNNER=0, or unset VLLM_NEURON_SWA_RING."
+                )
             n_ring = swa_ring.install_ring_managers(self.kv_cache_manager)
             self._swa_ring = n_ring > 0
             logger.info(
@@ -1540,7 +1548,9 @@ class NeuronScheduler(Scheduler):
                 if self._swa_ring and type(spec) is SlidingWindowSpec:
                     from vllm_neuron.vllm.core import swa_ring
 
-                    ring_hold = swa_ring.hold_blocks(spec.sliding_window, spec.block_size)
+                    ring_hold = swa_ring.hold_blocks(
+                        spec.sliding_window, spec.block_size
+                    )
                 groups.append(
                     kv_admission.GroupDesc(
                         kind="swa",
