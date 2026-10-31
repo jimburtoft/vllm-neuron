@@ -32,10 +32,10 @@ from vllm.model_executor.models.interfaces import SupportsEagle3
 
 import vllm_neuron.functional as NF
 from vllm_neuron.functional.attention.attention_decode import (
-    _swizzle_packed_k,
     _unswizzle_packed_k,
     packed_fp8_viable_for_bucket as _packed_fp8_viable_for_bucket,
     scatter_packed_k,
+    write_packed_k_from_unpacked,
 )
 
 from vllm_neuron.model.kv_cache import KVSpec, LayerSpec
@@ -922,7 +922,7 @@ class GptOssAttention(nn.Module):
         # Packed FP8 decided per decode bucket (see model_bf16 for rationale):
         # viable buckets read the packed cache directly; non-viable buckets
         # un-swizzle to the standard layout, run the unpacked kernel, and
-        # re-swizzle the in-kernel-updated buffer back into the packed cache.
+        # write the in-kernel-updated slots back into the packed cache.
         use_packed_kernel = self.fp8_packed and _packed_fp8_viable_for_bucket(
             block_len=block_size,
             bs=B_local,
@@ -997,11 +997,16 @@ class GptOssAttention(nn.Module):
         else:
             output = _decode_result
 
-        # Non-viable packed bucket: re-swizzle the updated standard-layout
+        # Non-viable packed bucket: write the updated slots of the standard-layout
         # buffer back into the packed cache.
         # Use the kernel's RETURNED K: k_cache_arg is the PRE-kernel temp.
         if _needs_k_back:
-            self.k_cache.copy_(_swizzle_packed_k(_k_updated))
+            # Write back only the slots this step wrote (in place). A
+            # whole-cache re-swizzle would overwrite blocks another writer
+            # (e.g. a NIXL KV transfer) filled after the un-swizzle read.
+            write_packed_k_from_unpacked(
+                self.k_cache, _k_updated, slot_mapping, block_size
+            )
 
         # >>> PARALLELISM: Sum O-proj partials across TP * attn_dp <<<
         # ReduceScatter[TP] (token-shard to [T/tp, H]) on the all2all path and on

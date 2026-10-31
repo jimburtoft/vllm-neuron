@@ -50,9 +50,9 @@ import torch
 import vllm_neuron.functional as NF
 from libtorch_neuronx_lite.compile.platform import get_platform_target
 from vllm_neuron.functional.attention.attention_decode import (
-    _swizzle_packed_k,
     _unswizzle_packed_k,
     scatter_packed_k,
+    write_packed_k_from_unpacked,
 )
 from vllm_neuron.model.gpt_oss.model_bf16 import _packed_fp8_viable_for_bucket
 from vllm_neuron.utils.dtype_utils import (
@@ -971,7 +971,7 @@ class LlamaAttention(nn.Module):
 
         # Stored-packed but the kernel can't use the packed layout this bucket:
         # un-swizzle to a standard-layout temp buffer for the kernel, then
-        # re-swizzle it back into self.k_cache after the call (see below).
+        # write its updated slots back into self.k_cache after the call (see below).
         packed_fallback = self.fp8_packed and not use_packed_kernel
         k_cache_arg = (
             _unswizzle_packed_k(self.k_cache) if packed_fallback else self.k_cache
@@ -1039,11 +1039,16 @@ class LlamaAttention(nn.Module):
             output = _decode_result
 
         # Non-viable packed bucket: the unpacked kernel updated the temporary
-        # standard-layout K buffer in place; re-swizzle it back into the packed
+        # standard-layout K buffer in place; write its updated slots into the packed
         # cache so the next decode step reads the correct layout.
         # Use the kernel's RETURNED K: k_cache_arg is the PRE-kernel temp.
         if packed_fallback:
-            self.k_cache.copy_(_swizzle_packed_k(_k_updated))
+            # Write back only the slots this step wrote (in place). A
+            # whole-cache re-swizzle would overwrite blocks another writer
+            # (e.g. a NIXL KV transfer) filled after the un-swizzle read.
+            write_packed_k_from_unpacked(
+                self.k_cache, _k_updated, slot_mapping, block_size
+            )
 
         # O-projection TP all-reduce follows the DCP attention combine.
         self.attn_tp_group.all_reduce(output)

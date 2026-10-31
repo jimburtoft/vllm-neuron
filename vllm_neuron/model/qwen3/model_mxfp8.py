@@ -33,10 +33,10 @@ from nkilib.core.utils.common_types import (
     QuantizationType,
 )
 from vllm_neuron.functional.attention.attention_decode import (
-    _swizzle_packed_k,
     _unswizzle_packed_k,
     packed_fp8_viable_for_bucket,
     scatter_packed_k,
+    write_packed_k_from_unpacked,
 )
 from vllm_neuron.model.neuron_config import NeuronConfig
 from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
@@ -1051,7 +1051,7 @@ class Qwen3AttentionMxfp8(Qwen3AttentionBf16):
         # Read target -- and, for the in-kernel write, the write target too.
         # Viable-packed or non-packed reads/writes self.k_cache directly; a
         # non-viable packed bucket un-swizzles to a standard-layout buffer for
-        # the unpacked kernel, which the in-kernel write re-swizzles back once
+        # the unpacked kernel, whose updated slots are written back in place
         # (below). For the external scatter path this buffer is read-only -- the
         # scatter re-derives its write target from self.k_cache.
         k_cache_arg = (
@@ -1085,11 +1085,16 @@ class Qwen3AttentionMxfp8(Qwen3AttentionBf16):
             output = megakernel_out
             if self.fp8_packed and not use_packed_kernel:
                 # Non-viable packed bucket: the unpacked kernel wrote the
-                # un-swizzled temp buffer; re-swizzle it back into the packed
-                # cache once (the viable path already wrote swizzled in place).
+                # un-swizzled temp buffer; write its updated slots back into the
+                # packed cache (the viable path already wrote swizzled in place).
                 # Use the kernel's RETURNED K: k_cache_arg is the PRE-kernel temp.
                 output, _k_updated, _v_updated = megakernel_out
-                self.k_cache.copy_(_swizzle_packed_k(_k_updated))
+                # Write back only the slots this step wrote (in place). A
+                # whole-cache re-swizzle would overwrite blocks another writer
+                # (e.g. a NIXL KV transfer) filled after the un-swizzle read.
+                write_packed_k_from_unpacked(
+                    self.k_cache, _k_updated, slot_mapping, block_size
+                )
         else:
             # BF16 uses the external scatter for every TP degree. Packed FP8 only
             # reaches this branch at >1 KV head/rank, which remains unsupported.

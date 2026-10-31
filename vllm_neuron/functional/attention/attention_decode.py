@@ -747,6 +747,86 @@ def scatter_packed_k(
     k_cache.index_put_(index, merged_pairs)
 
 
+def write_packed_k_rows(
+    k_cache: Tensor,
+    k_rows: Tensor,
+    block_indices: Tensor,
+    head_indices: Optional[Tensor],
+    position_indices: Tensor,
+) -> None:
+    """Write K rows in place into the swizzled packed K cache.
+
+    Each row replaces one lane (``position % 2``) of one packed slot
+    ``[..., position // 2, :, lane]``. Nothing else in the cache is read or
+    written, so a concurrent writer of other blocks (e.g. a NIXL KV transfer into
+    a disaggregated decode server's cache) is not overwritten. A whole-cache
+    re-swizzle and copy-back restores the bytes it read at the start of the step
+    over such a transfer.
+
+    Unlike :func:`scatter_packed_k`, rows need not be pair-aligned: the write is
+    one element-wise ``index_put_`` over ``(block, head, outer, d, lane)``, so the
+    partner lane of a slot is never touched. Index semantics are those of
+    ``index_put_`` on the unpacked layout; callers sanitize indices as before.
+
+    Args:
+        k_cache: packed K cache ``[blocks, Nkh, block_size // 2, d_head, 2]`` or
+            ``[blocks, block_size // 2, d_head, 2]`` (``head_indices`` is None).
+        k_rows: new K rows ``[num_rows, d_head]`` in ``k_cache.dtype``.
+        block_indices: ``[num_rows]`` block coordinate per row.
+        head_indices: ``[num_rows]`` KV-head coordinate per row, or None for the
+            head-less 4-D packed layout.
+        position_indices: ``[num_rows]`` position-within-block per row.
+    """
+    d_head = k_rows.shape[-1]
+    d_idx = torch.arange(d_head, dtype=torch.long, device=k_cache.device)[None, :]
+    outer = torch.div(position_indices, 2, rounding_mode="floor")
+    lane = position_indices - 2 * outer
+    index = (block_indices[:, None],)
+    if head_indices is not None:
+        index += (head_indices[:, None],)
+    index += (outer[:, None], d_idx, lane[:, None])
+    k_cache.index_put_(index, k_rows)
+
+
+def write_packed_k_from_unpacked(
+    k_cache: Tensor,
+    k_unpacked: Tensor,
+    slot_mapping: Tensor,
+    block_size: int,
+) -> None:
+    """Copy the decode-written slots of an un-swizzled K buffer into the packed cache.
+
+    Used by the non-viable packed-FP8 decode buckets. The unpacked kernel updates
+    an un-swizzled copy of the cache (``k_unpacked``, its returned K). Only the
+    slots in ``slot_mapping`` changed, so only those rows are written back, in
+    place, instead of re-swizzling the whole buffer over ``k_cache``. Slots outside
+    ``[0, num_blocks * block_size)`` (``PAD_SLOT_ID`` and DCP sentinels, which the
+    kernel skips) are redirected to the null block, as in ``paged_slot_indices``.
+
+    Args:
+        k_cache: packed K cache ``[blocks, (Nkh,) block_size // 2, d_head, 2]``.
+        k_unpacked: kernel-updated K ``[blocks, (Nkh,) block_size, d_head]``.
+        slot_mapping: ``[num_tokens]`` flat slot ids the decode step wrote.
+        block_size: Tokens per KV-cache block.
+    """
+    from vllm_neuron.model.kv_cache import paged_slot_indices
+
+    slots = slot_mapping.reshape(-1).to(torch.long)
+    block_idx, pos_idx = paged_slot_indices(slots, block_size, k_cache.shape[0])
+    if k_cache.dim() == 5:
+        nkh = k_cache.shape[1]
+        head_idx = torch.arange(
+            nkh, dtype=torch.long, device=k_cache.device
+        ).repeat_interleave(slots.shape[0])
+        block_idx = block_idx.repeat(nkh)
+        pos_idx = pos_idx.repeat(nkh)
+        k_rows = k_unpacked[block_idx, head_idx, pos_idx]
+    else:
+        head_idx = None
+        k_rows = k_unpacked[block_idx, pos_idx]
+    write_packed_k_rows(k_cache, k_rows.to(k_cache.dtype), block_idx, head_idx, pos_idx)
+
+
 def packed_fp8_viable_for_bucket(
     block_len: int,
     bs: int,
@@ -1278,26 +1358,24 @@ def _torch_attention_decode_impl(
         # no need to zero them out (zeroing slot 0 corrupted the first token's
         # KV).
         if fp8_packed:
-            # K_cache is the swizzled packed FP8 layout. Un-swizzle into a
-            # standard [num_blocks, (kv_heads,) block_len, d_head] buffer,
-            # scatter the new tokens with the same (block, head, position)
-            # indices as the unpacked path, then re-swizzle and write back in
-            # place. The scatter runs in the compute dtype to avoid fp8 fancy
-            # indexing (unsupported on CPU); fp8→compute→fp8 is lossless since
-            # k is already fp8-quantized.
-            K_unpacked = _unswizzle_packed_k(K_cache).to(X.dtype)
-            k_flat_c = k_flat.to(X.dtype)
+            # K_cache is the swizzled packed FP8 layout. Write the new rows in
+            # place into their packed slots; no other part of K_cache is read
+            # or written. (A whole-cache un-swizzle -> scatter -> re-swizzle
+            # write-back would overwrite blocks that another writer, such as a
+            # NIXL KV transfer on a disaggregated decode server, filled during
+            # the step.)
             if V_cache.dim() == 4:
-                K_unpacked.index_put_(
-                    (block_indices, head_indices, position_indices), k_flat_c
+                write_packed_k_rows(
+                    K_cache, k_flat, block_indices, head_indices, position_indices
                 )
                 V_cache.index_put_(
                     (block_indices, head_indices, position_indices), v_flat
                 )
             else:
-                K_unpacked.index_put_((block_indices, position_indices), k_flat_c)
+                write_packed_k_rows(
+                    K_cache, k_flat, block_indices, None, position_indices
+                )
                 V_cache.index_put_((block_indices, position_indices), v_flat)
-            K_cache.copy_(_swizzle_packed_k(K_unpacked.to(K_cache.dtype)))
         elif V_cache.dim() == 4:
             K_cache.index_put_((block_indices, head_indices, position_indices), k_flat)
             V_cache.index_put_((block_indices, head_indices, position_indices), v_flat)

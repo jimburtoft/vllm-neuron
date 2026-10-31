@@ -33,10 +33,10 @@ from vllm.model_executor.models.interfaces import SupportsEagle3
 
 import vllm_neuron.functional as NF
 from vllm_neuron.functional.attention.attention_decode import (
-    _swizzle_packed_k,
     _unswizzle_packed_k,
     packed_fp8_viable_for_bucket as _packed_fp8_viable_for_bucket,
     scatter_packed_k,
+    write_packed_k_from_unpacked,
 )
 
 from vllm_neuron.model.kv_cache import KVSpec, LayerSpec
@@ -911,7 +911,7 @@ class GptOssAttention(nn.Module):
         # windows, batch=1) violate. For a non-viable bucket, un-swizzle the
         # packed cache to the standard [blocks, block_len, d_head] layout, run
         # the unpacked kernel (which updates that standard-layout buffer in
-        # place), then re-swizzle the result back into the packed self.k_cache.
+        # place), then write the updated slots back into the packed self.k_cache.
         # The viability flag is a static (trace-time) bool, so each compiled
         # decode NEFF takes exactly one branch.
         use_packed_kernel = self.fp8_packed and _packed_fp8_viable_for_bucket(
@@ -996,10 +996,15 @@ class GptOssAttention(nn.Module):
             output = _decode_result
 
         # Non-viable packed bucket: the unpacked kernel updated the temporary
-        # standard-layout K buffer; re-swizzle it back into the packed cache.
+        # standard-layout K buffer; write its updated slots into the packed cache.
         # Use the kernel's RETURNED K: k_cache_arg is the PRE-kernel temp.
         if _needs_k_back:
-            self.k_cache.copy_(_swizzle_packed_k(_k_updated))
+            # Write back only the slots this step wrote (in place). A
+            # whole-cache re-swizzle would overwrite blocks another writer
+            # (e.g. a NIXL KV transfer) filled after the un-swizzle read.
+            write_packed_k_from_unpacked(
+                self.k_cache, _k_updated, slot_mapping, block_size
+            )
 
         # >>> PARALLELISM: Sum O-proj partials across TP * attn_dp <<<
         # rsag_dispatch: ReduceScatter[TP] (sum + shard to [T/tp, H]) so the MoE

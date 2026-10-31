@@ -70,9 +70,9 @@ except ImportError:
 
 import vllm_neuron.functional as NF
 from vllm_neuron.functional.attention.attention_decode import (
-    _swizzle_packed_k,
     _unswizzle_packed_k,
     scatter_packed_k,
+    write_packed_k_from_unpacked,
 )
 from vllm_neuron.model.gpt_oss.model_bf16 import _packed_fp8_viable_for_bucket
 from vllm_neuron.utils.dtype_utils import (
@@ -941,7 +941,12 @@ class LlamaAttention(nn.Module):
 
         # Use the kernel's RETURNED K: k_cache is the PRE-kernel temp.
         if packed_fallback:
-            self.k_cache.copy_(_swizzle_packed_k(_k_updated))
+            # Write back only the slots this step wrote (in place). A
+            # whole-cache re-swizzle would overwrite blocks another writer
+            # (e.g. a NIXL KV transfer) filled after the un-swizzle read.
+            write_packed_k_from_unpacked(
+                self.k_cache, _k_updated, slot_mapping, block_size
+            )
 
         self.attn_tp_group.all_reduce(output)
         return output
