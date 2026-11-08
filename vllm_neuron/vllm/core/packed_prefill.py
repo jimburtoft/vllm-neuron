@@ -147,13 +147,6 @@ def unsupported_reason(vllm_config: "VllmConfig") -> str | None:
         or sc.max_num_batched_tokens < mc.max_model_len
     ):
         return "segmented (chunked) prefill is possible (max_num_batched_tokens < max_model_len)"
-    try:
-        if vllm_config.use_v2_model_runner:
-            # The runner policy routes a packed-prefill request to V1 unless
-            # VLLM_USE_V2_MODEL_RUNNER=1 forces V2.
-            return "the V2 model runner is selected (VLLM_USE_V2_MODEL_RUNNER=1)"
-    except Exception:  # noqa: BLE001 - property may be unavailable on a partial config
-        pass
     return None
 
 
