@@ -773,8 +773,12 @@ class GptOssAttention(nn.Module):
                 bmax = attn_metadata[layer_name]["packed_bound_max"]
                 nh = q_flash.shape[0]
                 bounds = dict(
-                    bound_min=bmin.view(1, tokens, 1).expand(nh, tokens, 1).contiguous(),
-                    bound_max=bmax.view(1, tokens, 1).expand(nh, tokens, 1).contiguous(),
+                    bound_min=bmin.view(1, tokens, 1)
+                    .expand(nh, tokens, 1)
+                    .contiguous(),
+                    bound_max=bmax.view(1, tokens, 1)
+                    .expand(nh, tokens, 1)
+                    .contiguous(),
                 )
             attn_output = NF.flash_attention(
                 q_flash,
@@ -1397,7 +1401,9 @@ class GptOssExperts(nn.Module):
         if real_tokens is not None:
             # Packed prefill: several prompts, so positions are not monotonic. The
             # runner passes the number of real tokens (the padding comes last).
-            token_indices = torch.arange(hidden_states.shape[0], device=hidden_states.device)
+            token_indices = torch.arange(
+                hidden_states.shape[0], device=hidden_states.device
+            )
             padding_mask = token_indices < real_tokens
         elif positions is not None:
             last_real_idx = torch.argmax(positions)
@@ -1867,7 +1873,11 @@ class GptOssDecoderLayer(nn.Module):
         residual = hidden_states
         # Packed prefill: positions restart per prompt, so the MoE padding mask
         # comes from the real-token count instead of argmax(positions).
-        meta = attn_metadata.get(f"layers.{self.layer_idx}.self_attn") if attn_metadata else None
+        meta = (
+            attn_metadata.get(f"layers.{self.layer_idx}.self_attn")
+            if attn_metadata
+            else None
+        )
         real_tokens = meta.get("packed_real_tokens") if meta is not None else None
         hidden_states = self.mlp(
             hidden_states,
