@@ -142,7 +142,10 @@ def unsupported_reason(vllm_config: "VllmConfig") -> str | None:
         return "structured outputs are enabled"
     if nc.get("max_jump_forward_tokens", 0):
         return "jump-forward decoding is enabled"
-    if nc.get("kv_segment_size_buckets") or sc.max_num_batched_tokens < mc.max_model_len:
+    if (
+        nc.get("kv_segment_size_buckets")
+        or sc.max_num_batched_tokens < mc.max_model_len
+    ):
         return "segmented (chunked) prefill is possible (max_num_batched_tokens < max_model_len)"
     try:
         if vllm_config.use_v2_model_runner:
@@ -190,7 +193,9 @@ def bucket_for(total: int, buckets: list[int]) -> int:
     for b in buckets:
         if b >= total:
             return b
-    raise ValueError(f"packed prefill of {total} tokens exceeds the largest bucket {buckets[-1]}")
+    raise ValueError(
+        f"packed prefill of {total} tokens exceeds the largest bucket {buckets[-1]}"
+    )
 
 
 def pack_padding(actual: list[int], buckets: list[int]) -> list[int]:
@@ -210,7 +215,9 @@ def pack_padding(actual: list[int], buckets: list[int]) -> list[int]:
     return out
 
 
-def segment_bounds(actual: list[int] | np.ndarray, total: int) -> tuple[np.ndarray, np.ndarray]:
+def segment_bounds(
+    actual: list[int] | np.ndarray, total: int
+) -> tuple[np.ndarray, np.ndarray]:
     """Per-token [start, end) of the token's prompt in the packed layout (int32).
 
     ``actual``: real token counts of the rows, back to back from 0. Tokens from
@@ -225,7 +232,9 @@ def segment_bounds(actual: list[int] | np.ndarray, total: int) -> tuple[np.ndarr
     actual = np.asarray(actual, dtype=np.int64)
     pad = int(total) - int(actual.sum())
     if pad < 0:
-        raise ValueError(f"{int(actual.sum())} real tokens exceed the step size {total}")
+        raise ValueError(
+            f"{int(actual.sum())} real tokens exceed the step size {total}"
+        )
     sizes = np.concatenate([actual, [pad]]) if pad else actual
     ends = np.cumsum(sizes)
     starts = ends - sizes
