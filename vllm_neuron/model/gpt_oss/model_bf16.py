@@ -40,7 +40,7 @@ from vllm_neuron.functional.attention.attention_decode import (
     scatter_packed_k,
 )
 
-from vllm_neuron.model.kv_cache import KVSpec, LayerSpec
+from vllm_neuron.model.kv_cache import KVSpec, LayerSpec, write_prefill_kv_block_path
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
 from vllm_neuron.utils.dtype_utils import (
     FP8_CLAMP_MAX,
@@ -656,14 +656,18 @@ class GptOssAttention(nn.Module):
                 attn_metadata,
             )
 
-    def _write_paged_kv_cache(self, k, v, slot_mapping, block_size):
+    def _write_paged_kv_cache(self, k, v, slot_mapping, block_size, full_prefill=True):
         """Scatter post-RoPE K/V into the paged cache at slot_mapping positions.
 
         Used on the prefill paths where the cache write is NOT folded into the
         qkv kernel (full prefill needs raw K/V for flash attention; packed-FP8
         segmented prefill cannot use the in-kernel write). FP8 caches store
         ``fp8(clamp(tensor * scale))``; bf16 caches store directly. V is never
-        packed; packed K is written as whole token pairs into its slots.
+        packed.
+
+        A full prefill writes whole cache blocks (``write_prefill_kv``,
+        ``VLLM_NEURON_PREFILL_KV_BLOCK_WRITE``); otherwise one row per (token,
+        head); a packed K cache is written as whole token pairs into its slots.
         """
         if self.k_cache.dtype in [torch.float8_e4m3fn, torch.float8_e5m2]:
             k_flat = (
@@ -680,6 +684,11 @@ class GptOssAttention(nn.Module):
             k_flat = k.reshape(-1, self.head_dim).to(self.k_cache.dtype)
             v_flat = v.reshape(-1, self.head_dim).to(self.k_cache.dtype)
 
+        if full_prefill and write_prefill_kv_block_path(
+            self.k_cache, self.v_cache, k_flat, v_flat, slot_mapping, block_size,
+            fp8_packed=self.fp8_packed,
+        ):
+            return
         nkh = self.num_key_value_heads_per_rank
         block_indices = (slot_mapping // block_size).repeat(nkh)
         position_indices = (slot_mapping % block_size).repeat(nkh)
@@ -830,7 +839,9 @@ class GptOssAttention(nn.Module):
                 v = v.view(
                     tokens, self.num_key_value_heads_per_rank, self.head_dim
                 ).transpose(0, 1)
-                self._write_paged_kv_cache(k, v, slot_mapping, block_size)
+                self._write_paged_kv_cache(
+                    k, v, slot_mapping, block_size, full_prefill=False
+                )
 
             # FP8 KV dequant for the segmented (chunked) prefill path: the cache
             # stores k*k_scale / v*v_scale (see _write_paged_kv_cache), so the
@@ -887,7 +898,13 @@ class GptOssAttention(nn.Module):
             ).transpose(0, 1)
 
             # KV cache update via index_put_ (flash_attention needs raw K/V).
-            self._write_paged_kv_cache(k, v, slot_mapping, block_size)
+            # A packed prefill step holds several prompts, whose blocks do not
+            # start at block_size multiples of the step, so it keeps the
+            # per-token write; one prompt from position 0 writes whole blocks.
+            packed_step = attn_metadata[layer_name].get("packed_bound_min") is not None
+            self._write_paged_kv_cache(
+                k, v, slot_mapping, block_size, full_prefill=not packed_step
+            )
 
             # Full prefill: standard flash attention
             k = k.repeat_interleave(self.num_key_value_groups, dim=0)
