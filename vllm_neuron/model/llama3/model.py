@@ -1257,7 +1257,7 @@ class LlamaAttention(nn.Module):
             needs_k_back = not use_packed_kernel
         if (
             nkh > 1
-            and S_decode == 1
+            and (S_decode == 1 or _LLAMA3_GQA_MULTI_TOKEN)
             and not dcp_decode_active
             and can_run_kernel(hidden_states)
         ):
@@ -1361,6 +1361,12 @@ class LlamaAttention(nn.Module):
         self.attn_tp_group.all_reduce(output)
 
         return output
+
+
+# Per-head GQA decode table for multi-token decode (EAGLE3 draft 1 + k tokens,
+# gpt-oss 5dc5254). Base default OFF: measured only with a GPT-OSS target, not
+# with a llama3 target's speculative verify. Set =1 to opt in.
+_LLAMA3_GQA_MULTI_TOKEN = os.environ.get("VLLM_NEURON_LLAMA3_GQA_MULTI_TOKEN", "0") == "1"
 
 
 def _per_head_cache_slots(
