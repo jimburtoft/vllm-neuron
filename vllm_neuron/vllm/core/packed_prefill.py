@@ -147,8 +147,6 @@ def unsupported_reason(vllm_config: "VllmConfig") -> str | None:
         return "data parallelism is enabled"
     if getattr(pc, "decode_context_parallel_size", 1) > 1:
         return "decode context parallelism is enabled"
-    if getattr(vllm_config.cache_config, "enable_prefix_caching", False):
-        return "prefix caching is enabled"
     if getattr(vllm_config, "lora_config", None) is not None:
         return "LoRA is configured"
     if getattr(mc, "enable_prompt_embeds", False):
@@ -170,26 +168,35 @@ MIXED_ENV = "VLLM_NEURON_PACKED_PREFILL_MIXED"
 
 
 def mixed_mode_allowed(vllm_config: "VllmConfig") -> bool:
-    """Packing next to segmented (chunked) prefill on the V1 runner.
+    """Packing next to segmented (chunked) prefill, on the V1 and V2 runners.
 
     A step of whole, fresh prompts that fit the packed limit runs the packed
-    full-prefill graph (``kv_segment_size`` 0). A later chunk of a long prompt
-    runs the one-row segmented graph, alone. On by default; set
-    ``VLLM_NEURON_PACKED_PREFILL_MIXED=0`` to require single-shot prefill.
+    full-prefill graph (``kv_segment_size`` 0). A later chunk of a long prompt,
+    or a prompt with a prefix-cache hit, runs the one-row segmented graph, alone.
+    On by default; set ``VLLM_NEURON_PACKED_PREFILL_MIXED=0`` to require
+    single-shot prefill.
     """
-    if (os.getenv(MIXED_ENV) or "1").strip() == "0":
-        return False
-    try:
-        if vllm_config.use_v2_model_runner:
-            return False
-    except Exception:  # noqa: BLE001 - property may be unavailable on a partial config
-        pass
-    return True
+    return (os.getenv(MIXED_ENV) or "1").strip() != "0"
 
 
 def is_mixed(vllm_config: "VllmConfig", segmented_on: bool) -> bool:
     """True when packed prefill runs alongside segmented prefill."""
     return segmented_on and mixed_mode_allowed(vllm_config)
+
+
+def packed_segment_size() -> int:
+    """KV segment size of the packed prefill graphs: 0, full prefill with bounds.
+
+    With segmented prefill on (mixed mode), each prefill bucket up to the packed
+    limit compiles a second graph without a KV segment. A step of whole, fresh
+    prompts runs that graph. A prompt chunk, or a prompt with a prefix-cache
+    hit, runs the segmented one-row graph.
+
+    Example:
+        >>> packed_segment_size()
+        0
+    """
+    return 0
 
 
 def resolve_max_prefills(vllm_config: "VllmConfig") -> tuple[int, str | None]:

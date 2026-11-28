@@ -6170,7 +6170,9 @@ class NeuronModelRunnerV2:
                 f"prefill bucket {bucket_size} is not configured; expected one of "
                 f"{config.num_batched_tokens_buckets}"
             )
-        segment_buckets = config.kv_segment_size_buckets or [0]
+        segment_buckets = list(config.kv_segment_size_buckets or [0])
+        if self.packed_prefill_rows > 1 and bucket_size <= self.packed_prefill_limit:
+            segment_buckets.append(0)  # the packed graph of mixed mode
         if kv_segment_size not in segment_buckets:
             raise ValueError(
                 f"KV segment size {kv_segment_size} is not configured; expected one of "
@@ -6831,7 +6833,11 @@ class NeuronModelRunnerV2:
                 raise RuntimeError(
                     "V2 prefill requires exactly one active request row per "
                     f"scheduler step; got {num_active}. Several rows need packed "
-                    "prefill: whole, fresh prompts that fit the packed bucket limit."
+                    "prefill: whole, fresh prompts that fit the packed bucket limit. "
+                    f"num_computed {num_computed.tolist()}, query_len "
+                    f"{query_lens.tolist()}, prefill_len {prefill_lens_active.tolist()}, "
+                    f"packed rows {self.packed_prefill_rows}, limit "
+                    f"{self.packed_prefill_limit}."
                 )
             assert bool((num_computed + query_lens <= prefill_lens_active).all()), (
                 f"prefill overshoots prefill_len: num_computed {num_computed.tolist()} + query_len "
@@ -6850,13 +6856,12 @@ class NeuronModelRunnerV2:
             # A packed graph takes packed_prefill_rows request rows, whatever the
             # number of prompts that it packs.
             row_bucket = self.packed_prefill_rows if packed else 1
-            kv_segment_size = self.kv_segment_size
-            # V2 adds a resumed request to scheduled_new_reqs. A new prefill row
-            # thus starts at a prefix-cache or KV-connector hit.
-            self._check_segmented_prefill_start(
-                int(num_computed[0]),
-                kv_segment_size,
-            )
+            # Mixed mode: a packed step runs the full-prefill graph with segment
+            # bounds. A chunk or a prefix-cache hit runs the segmented graph.
+            # V2 adds a resumed request to scheduled_new_reqs, so a new prefill
+            # row can start at a prefix-cache or KV-connector hit.
+            kv_segment_size = 0 if packed else self.kv_segment_size
+            self._check_segmented_prefill_start(int(num_computed[0]), kv_segment_size)
             decode_ctx_bucket = None
         else:
             assert bool((num_computed >= prefill_lens_active - 1).all()), (
@@ -7814,8 +7819,14 @@ class NeuronModelRunnerV2:
         query_lens = np.array([bucket_size], dtype=np.int64)
         # prefill_len long enough that the synthetic chunk is "final" (shape is what matters, not value).
         prefill_lens_active = np.array([bucket_size], dtype=np.int64)
-        # A packed prefill bucket compiles the packed graph.
-        packed = self.packed_prefill_rows > 1 and bucket_size <= self.packed_prefill_limit
+        # A packed prefill bucket compiles the packed graph. With segmented
+        # prefill on (mixed mode), the packed graph is the kv_segment_size 0
+        # target, next to the segmented one-row graph.
+        packed = (
+            self.packed_prefill_rows > 1
+            and bucket_size <= self.packed_prefill_limit
+            and not kv_segment_size
+        )
         return self._assemble_model_input(
             idx_mapping_np=idx_mapping_np,
             num_computed=num_computed,
