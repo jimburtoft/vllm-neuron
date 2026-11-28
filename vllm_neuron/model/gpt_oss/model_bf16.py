@@ -40,7 +40,13 @@ from vllm_neuron.functional.attention.attention_decode import (
     scatter_packed_k,
 )
 
-from vllm_neuron.model.kv_cache import KVSpec, LayerSpec, write_prefill_kv_block_path
+from vllm_neuron.model.kv_cache import (
+    KVSpec,
+    LayerSpec,
+    scatter_packed_k_by_position,
+    scatter_packed_k_pairs_nogather,
+    write_prefill_kv_block_path,
+)
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
 from vllm_neuron.utils.dtype_utils import (
     FP8_CLAMP_MAX,
@@ -117,6 +123,10 @@ DECODE_RSAG_TOKEN_THRESHOLD = 128
 #     removes the function-return / semaphore wrapper around every collective.
 #     "base" keeps the level the runner passes in. Prefill is unaffected.
 _GPTOSS_KV_SCATTER = os.environ.get("GPTOSS_KV_WRITE", "scatter") != "kernel"
+_GPTOSS_SEG_PACKED_K_PAIRS = os.environ.get("GPTOSS_SEG_PACKED_K_WRITE", "pairs") != "gather"
+_GPTOSS_PACKED_STEP_K_BY_POSITION = (
+    os.environ.get("GPTOSS_PACKED_STEP_K_WRITE", "position") != "gather"
+)
 
 _GPTOSS_PREFILL_IMPL = (
     MoECTEImplementation.shard_on_block
@@ -656,7 +666,16 @@ class GptOssAttention(nn.Module):
                 attn_metadata,
             )
 
-    def _write_paged_kv_cache(self, k, v, slot_mapping, block_size, full_prefill=True):
+    def _write_paged_kv_cache(
+        self,
+        k,
+        v,
+        slot_mapping,
+        block_size,
+        full_prefill=True,
+        segmented_chunk=False,
+        packed_step=False,
+    ):
         """Scatter post-RoPE K/V into the paged cache at slot_mapping positions.
 
         Used on the prefill paths where the cache write is NOT folded into the
@@ -699,6 +718,19 @@ class GptOssAttention(nn.Module):
 
         # V is never packed → scatters directly.
         self.v_cache.index_put_(index, v_flat)
+        if self.fp8_packed and packed_step and _GPTOSS_PACKED_STEP_K_BY_POSITION:
+            # Packed-prefill step: prompts of any length back to back, each from
+            # a block boundary. Pair by cache position with no cache read
+            # (GPTOSS_PACKED_STEP_K_WRITE=reswizzle -> scatter_packed_k below).
+            scatter_packed_k_by_position(self.k_cache, k_flat, slot_mapping, block_size)
+            return
+        if self.fp8_packed and segmented_chunk and _GPTOSS_SEG_PACKED_K_PAIRS:
+            # Segmented chunk: starts at a block boundary, pads only after its
+            # real tokens. Whole pairs with no cache read; scatter_packed_k's
+            # merge gather went out of bounds on trn2 with 2 KV heads per rank
+            # (GPTOSS_SEG_PACKED_K_WRITE=gather -> scatter_packed_k below).
+            scatter_packed_k_pairs_nogather(self.k_cache, k_flat, slot_mapping, block_size)
+            return
         if self.fp8_packed:
             # Packed K cache [blocks, Nkh, block_size // 2, Dh, 2]: the swizzle
             # interleaves adjacent token positions into the trailing size-2 dim.
@@ -840,7 +872,13 @@ class GptOssAttention(nn.Module):
                     tokens, self.num_key_value_heads_per_rank, self.head_dim
                 ).transpose(0, 1)
                 self._write_paged_kv_cache(
-                    k, v, slot_mapping, block_size, full_prefill=False
+                    k,
+                    v,
+                    slot_mapping,
+                    block_size,
+                    full_prefill=False,
+                    segmented_chunk=attn_metadata[layer_name].get("packed_bound_min")
+                    is None,
                 )
 
             # FP8 KV dequant for the segmented (chunked) prefill path: the cache
@@ -903,7 +941,12 @@ class GptOssAttention(nn.Module):
             # per-token write; one prompt from position 0 writes whole blocks.
             packed_step = attn_metadata[layer_name].get("packed_bound_min") is not None
             self._write_paged_kv_cache(
-                k, v, slot_mapping, block_size, full_prefill=not packed_step
+                k,
+                v,
+                slot_mapping,
+                block_size,
+                full_prefill=not packed_step,
+                packed_step=packed_step,
             )
 
             # Full prefill: standard flash attention
