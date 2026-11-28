@@ -605,6 +605,24 @@ class _SuppressModelRegistryOverwrite(logging.Filter):
         return not self._PATTERN.search(record.getMessage())
 
 
+
+def _prefill_graph_rows(runner, bucket_size: int, kv_segment_size: int) -> int:
+    """Request rows of a prefill graph: packed_prefill_rows for a packed bucket, else 1.
+
+    The V1 runner defines ``_prefill_graph_rows``. The V2 runner and test doubles
+    may not: then a packed bucket uses the runner's ``packed_prefill_rows`` and
+    ``packed_prefill_limit`` when both are ints, else 1.
+    """
+    fn = getattr(type(runner), "_prefill_graph_rows", None)
+    if callable(fn):
+        return int(fn(runner, bucket_size, kv_segment_size))
+    rows = getattr(runner, "packed_prefill_rows", 1)
+    limit = getattr(runner, "packed_prefill_limit", 0)
+    if isinstance(rows, int) and isinstance(limit, int) and rows > 1:
+        if not kv_segment_size and bucket_size <= limit:
+            return rows
+    return 1
+
 class NeuronWorker(WorkerBase):
     """
     Worker implementation for AWS Neuron/Trainium hardware.
@@ -2941,7 +2959,7 @@ class NeuronWorker(WorkerBase):
         for bucket_size, kv_seg_size in sorted(prefill_buckets, reverse=True):
             inputs = runner._build_prefill_synthetic_inputs(bucket_size, kv_seg_size)
             # A packed prefill graph carries packed_prefill_rows request rows.
-            rows = runner._prefill_graph_rows(bucket_size, kv_seg_size)
+            rows = _prefill_graph_rows(runner, bucket_size, kv_seg_size)
             args.append((bucket_size, rows, inputs["attn_metadata"]))
         # Each request carries the bonus token plus the speculative tokens.
         tokens_per_req = 1 + runner.speculative_config.num_speculative_tokens
@@ -3015,7 +3033,7 @@ class NeuronWorker(WorkerBase):
             )
             self.model_runner.drafter.graph_extract(
                 num_tokens=bucket_size,
-                num_reqs=self.model_runner._prefill_graph_rows(bucket_size, kv_seg_size),
+                num_reqs=_prefill_graph_rows(self.model_runner, bucket_size, kv_seg_size),
                 attn_metadata=kwargs["attn_metadata"],
             )
 
