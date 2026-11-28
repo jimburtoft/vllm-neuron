@@ -28,7 +28,12 @@ from vllm.distributed.parallel_state import get_tp_group
 from vllm.model_executor.models.interfaces import SupportsEagle3, SupportsLoRA
 
 import vllm_neuron.functional as NF
-from vllm_neuron.functional.attention.attention_decode import scatter_packed_k
+from vllm_neuron.functional.attention.attention_decode import (
+    _swizzle_packed_k,
+    _unswizzle_packed_k,
+    packed_fp8_viable_for_bucket,
+    scatter_packed_k,
+)
 from vllm_neuron.model.kv_cache import KVSpec, LayerSpec
 from vllm_neuron.parallel.neuron_parallel_state import shard_select
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
@@ -1036,13 +1041,21 @@ class LlamaAttention(nn.Module):
 
         active_blocks_table = block_table
 
-        # Packed FP8 is selected by server config (neuron_config.fp8_packed_kv):
-        # when enabled, the runner allocates the swizzled K layout and
-        # bind_kv_cache sets self.fp8_packed, so the decode kernel always reads
-        # the packed cache directly. There is no per-bucket auto-adaptation —
-        # the layout is fixed by config, and a packed config must use a bucket
-        # geometry the kernel can pack (even decode batch >= 2 so the resized
-        # block_len stays >= 2).
+        # Packed FP8 (neuron_config.fp8_packed_kv): read the packed cache
+        # directly where the bucket geometry lets the kernel pack (the resized
+        # block_len stays >= 2), else un-swizzle it, run the unpacked kernel and
+        # re-swizzle the returned K -- as GPT-OSS forward_decode does. The flag
+        # is a trace-time bool, so each decode graph takes one branch. Needed for
+        # the EAGLE3 draft layer on a packed FP8 cache at batch 1.
+        use_packed_kernel = self.fp8_packed and packed_fp8_viable_for_bucket(
+            block_len=block_size,
+            bs=B_local,
+            q_head=mask_q_heads,
+            s_active=S_decode,
+            s_prior=S_ctx,
+            kv_heads=NF.cache_kv_heads(self.v_cache),
+        )
+        needs_k_back = self.fp8_packed and not use_packed_kernel
 
         # >>> PARALLELISM: Fused megakernel with TP-sharded weights <<<
         # In-kernel KV cache update (update_cache=True): the kernel writes K/V
@@ -1063,7 +1076,7 @@ class LlamaAttention(nn.Module):
             rope_contiguous_layout=True,
             K_cache_transposed=False,
             active_blocks_table=active_blocks_table,
-            K_cache=self.k_cache,
+            K_cache=_unswizzle_packed_k(self.k_cache) if needs_k_back else self.k_cache,
             V_cache=self.v_cache,
             attention_mask=attention_mask,
             # Kernel currently requires fusing the K scale dequantization into softmax scale for KV quantization
@@ -1071,7 +1084,8 @@ class LlamaAttention(nn.Module):
             sink=None,
             update_cache=True,
             kv_cache_update_idx=slot_mapping.view(B_local, S_decode).to(torch.uint32),
-            fp8_packed=self.fp8_packed,
+            fp8_packed=use_packed_kernel,
+            return_updated_kv=needs_k_back,
             # Kernel currently requires fusing the V scale dequantization into W_out for KV quantization
             W_out=self.o_proj_weight / self.v_scale_float,
             bias_out=None,
@@ -1105,6 +1119,9 @@ class LlamaAttention(nn.Module):
             dcp_size=self.dcp_size if dcp_decode_active else 1,
             dcp_group=self.dcp_group if dcp_decode_active else None,
         )
+        if needs_k_back:
+            output, k_updated, _ = output
+            self.k_cache.copy_(_swizzle_packed_k(k_updated))
 
         # >>> PARALLELISM: Sum O-proj partials across TP * attn_dp supergroup <<<
         self.attn_tp_group.all_reduce(output)
