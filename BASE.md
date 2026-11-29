@@ -1,0 +1,63 @@
+# base-0.29-opt: optimized vllm-neuron base for release 0.29.0.1.2.0
+
+This branch is `v0.29.0.1.2.0` (`eb6cb36`) plus the model-agnostic levers that were built on separate
+port branches of this fork. Start new 0.29 ports from this branch, not from a sibling port.
+
+- Every lever is behind a flag. A flag that changes numerics or memory is **off** by default. Only fixes
+  that make a stock path compile or stop a silent fallback are on by default.
+- Model-specific code (Gemma3, Mellum, GPT-OSS MoE / FP8 experts, Phi-3, Ministral 3, Muse) is **not** here.
+  Those ports keep it on their own branches. Mistral (`MistralForCausalLM` on llama3, no sliding window) and
+  Qwen3 packed-prefill opt-in are included because each is a registration or one guard.
+- Each lever cites its champion commit (the commit cherry-picked here, `-x` trailers on each commit) and the
+  project branch it came from. The other copies of a lever are listed so they can be retired.
+
+## Levers
+
+| # | Lever | Flag (default) | Champion commit (source branch) | Other copies, not used | Known traps |
+|---|---|---|---|---|---|
+| 1 | **Packed prefill**: several whole prompts per prefill step, V1 and Model Runner V2 | `VLLM_NEURON_MAX_PREFILLS_PER_BATCH=<K>` (1 = off); `VLLM_NEURON_PACKED_PREFILL_MAX_TOKENS` (largest bucket) | `d2c9a8a` + `dbf05c5` (mistral-trn2-0.29; port of muse-glimmer `7e8ac77`), llama3 opt-in `2ce1f1e`, Qwen3 opt-in `7ca0060` (qwen3-packed-0.29) | gemma3 `8ec1ed8` raw-env runner hooks (dropped here), torchtpu `00d1425` (GDN-specific), qwen3-omni `eb34a81` / `c763782` | Needs single-shot prefill unless mixed mode is on. No prefix caching, no speculative decoding except EAGLE3+GPT-OSS. A model must declare `supports_packed_prefill` and honour `packed_bound_min/max`. **MoE models that find padding by `argmax(positions)` drop later prompts' tokens** (positions restart per prompt; mellum `bf74eae`). Cap the budget (`..._MAX_TOKENS=512`) when prompts are ~1k, or two 1k prompts share a step (phi4 0.32: 1k/1k -18 %). |
+| 1b | Packed prefill **mixed mode** (packing next to segmented prefill, V1 only) | `VLLM_NEURON_PACKED_PREFILL_MIXED` (**1**) | `6190166` (gptoss-trn2-perf-0.29) | staging `b9c70ba5` (0.32, also with APC) | V2 runner: off. Prefix caching still disables packing on 0.29. Each bucket up to the packed limit compiles a packed and a segmented graph (2x prefill compile). |
+| 1c | Packed prefill + EAGLE3 await guard | `VLLM_NEURON_PACKED_SPEC_SYNC` (**1**) | `d573abe` + `b54ac02` (gptoss-trn2-perf-0.29) | -- | Only reachable with EAGLE3 + GPT-OSS packing (lever 1). Without it 4/12 fresh starts hung on the first packed step. |
+| 2 | **Real-peak KV admission** (admit by prompt + max_tokens + in-flight, per KV group) | `VLLM_NEURON_KV_REAL_ADMISSION=1` (off). Aliases: `VLLM_NEURON_SWA_REAL_ADMISSION=1`, `VLLM_NEURON_KV_ADMIT=tokens` | `8ed08db` (mistral-trn2-0.29; hand port of sarvam `f331fdfe58` / staging #5450), canonical name `e7a413c` (this branch) | gemma3 `8ec1ed8` (same `kv_admission.py`), Isaac05 `270d797` (`VLLM_NEURON_KV_ADMIT`), private `826247c605` (`admission_policy=blocks_in_use`) | Works on dense models unchanged (Mistral 10k: 42 -> 208 live). It admits more requests, so a KV cap that only just loads can fail at run time: re-check HBM after raising concurrency. Ignored (warning) with a KV connector or DCP. |
+| 2b | SWA early free (out-of-window blocks freed at prefill end) | `VLLM_NEURON_SWA_EARLY_FREE=1` (off; needs lever 2) | gemma3 `8ec1ed8` | staging `625e9850` (sarvam) | Only sliding-window KV groups. |
+| 3 | **SWA ring** (fixed per-request ring of window blocks) | `VLLM_NEURON_SWA_RING=1` (off) | gemma3 `8ec1ed8` (`vllm_neuron/vllm/core/swa_ring.py`) | muse-glimmer `3da03b5` | Refuses segmented prefill, prefix caching, speculative decoding, jump-forward and DCP (raises at start). Long prompts need `--max-num-batched-tokens` >= the prompt. |
+| 3b | SWA table alignment | always `lnc * P_MAX` (fix); `VLLM_NEURON_SWA_ALIGN_TOKENS=<n>` raises it (unset) | `e2bb593` + `3fe9cde` (swa-sprior-shard-alignment-0.29) | muse-glimmer `74066d90`, gemma3 `VLLM_NEURON_SWA_ALIGN_TOKENS` | Without the fix a 1024 window at LNC=2 fails `NCC_INKI016 ... multiple of (sprior_n_prgs * p_max)`. |
+| 3c | SWA decode tables narrowed to the decode ctx bucket | `VLLM_NEURON_SWA_CTX_BUCKETS=1` (off) | gemma3 `8ec1ed8` | -- | Buckets must be multiples of 256. |
+| 4 | **GQA decode with >1 KV head per rank** (per-head block table, llama3 BF16 and static FP8) | always on where the kernel can run | `baf524c`..`b9d52da`, `56c61cc`, `003004b` (llama-gqa-decode-kernel-0.29 / mistral-trn2-0.29) | staging #4855 (generic, 0.32), gemma3 `dee952e`, muse-glimmer `bdba4e22` | Single-token decode only by default. Multi-token (EAGLE3 draft) is lever 4b. |
+| 4a | GQA decode mask in the kernel's folded layout | always on | `0a90083` (gqa-decode-mask-layout-0.29) | gemma3 `dee952e` (`GEMMA3_MASK_FOLD_KV`) | Without it odd batches with 2 KV heads/rank give wrong tokens, silently. |
+| 4b | GQA per-head table for multi-token decode | `VLLM_NEURON_LLAMA3_GQA_MULTI_TOKEN=1` (**off** here; on in gpt-oss) | `5dc5254` (gptoss-trn2-perf-0.29) | -- | Measured only with a GPT-OSS target + llama3 EAGLE3 draft. A llama3 target's verify step was not measured, so the base keeps the single-token gate. |
+| 5 | **Packed FP8 KV + GQA decode** (llama3 BF16 + static FP8) | `fp8_packed_kv: true` + `--kv-cache-dtype fp8` (off) | ministral3 `1d676cd` (via phi4 `b11c9d6`) + `a909905` (ministral3-trn2-0.29) | gpt-oss `13f0c64` / `63864d3`, qwen3-asr `9cff84d8`, muse-glimmer `a82d060` | Phi-4 (5 KV heads/rank) fails `NCC_IGCA030` on 0.29 (nkilib qkv_cte SBUF; CR 79). |
+| 5b | Packed FP8 K writes without a cache read; whole-block full-prefill KV write | `VLLM_NEURON_PREFILL_KV_BLOCK_WRITE` (**packed**; `all` / `off`) | helpers from gpt-oss `fcf37dc` (port of private #5335), `2fea5fe`, `72c5ef4` | phi4 0.32 `7402efab` (llama3 wiring, not here) | **Helpers only**: no stock model on this base calls them. GPT-OSS wiring stays on gptoss-trn2-perf-0.29. A port wires them in its `_write_paged_kv_cache`. |
+| 6 | **Segmented-prefill K/V scatter** instead of whole-cache transposes (llama3) | always on | `2186422` (mistral-trn2-packed-0.29 `06fe801`) | staging #4627 (generic) | -- |
+| 6b | Paged-KV prefill write of mapped slots only (`qkv_proj(use_block_kv=True)`) | always on | `297370e` (qkv-slot-only-kv-write-0.29) | -- | Affects gpt_oss, llama3, llama3 static FP8, qwen3 mxfp8. |
+| 7 | **Sampler `cascaded_max` limits** | always on; `VLLM_NEURON_ARGMAX_ROW_SPLIT` (**1**) | `57f1b8d` (tp1-argmax-batch-0.29), `8b75fe0` + `66f65c8` (argmax-nki-free-size-guard-0.29), row split from gemma3 `8ec1ed8` | gpt-oss `acf74ec`, muse-glimmer `2b6f9498`, torchtpu, staging #4808 / `42d02eac9b` | The guard alone falls back to `torch.max` above 16,384 elements per partition. The row split keeps the NKI kernel by calling it on row slices; `=0` gives the guard-only behaviour. `all_greedy` with vocab 151,936 still fails at TP1/TP4 on 0.29 (lambda). |
+| 7b | Per-step greedy sampler graph, replicated decode embedding (llama3) | `VLLM_NEURON_PER_STEP_GREEDY=1`, `VLLM_NEURON_REPLICATED_DECODE_EMBEDDING=1` (off) | `b73e5bd`, `2cd406a`, `a593bf5` (mistral-trn2-0.29) | -- | Per-step greedy doubles the decode compile time. |
+| 8 | **Fused decode RMSNorms** (llama3 BF16) | `VLLM_NEURON_FUSE_DECODE_NORMS=1` (off) | `4c64257` (mistral-trn2-0.29) | ministral3 `18bbfde`, gemma3 `GEMMA3_FUSE_*` (slower there) | -2..-6 % decode on Mistral/Phi-4; **+2-4 % (worse) under EAGLE3** (4-token verify). Gemma3's MLP fusion was 5.7 % slower: measure per model. |
+| 9 | FP8 ROW MLP / attention / LM head self-quantized from BF16 (llama3) | `VLLM_NEURON_FP8_ROW_MLP=1`, `VLLM_NEURON_FP8_ROW_CTE` (**1** when ROW MLP on), `VLLM_NEURON_FP8_ROW_ATTN=1`, `VLLM_NEURON_FP8_LM_HEAD=1` (off) | `08c74da`..`90c8333`, `f59e695` (mistral-trn2-0.29) | -- | ROW CTE needs the tile-size fix in `43ae7e6` (CR 55). FP8 ATTN and LM head cost GSM8K (-1..-2 pp); not recommended. |
+| 10 | Decode ctx bucket from live rows only | always on | `420e715` runner part (gptoss-trn2-perf-0.29; staging #5172) | -- | -- |
+| 11 | Modular-flow MAC threshold override | `VLLM_NEURON_MODULAR_FLOW_MAC_THRESHOLD=<int>` (10) | `85d7987` (modular-flow-mac-threshold-0.29) | gemma3 `8ec1ed8` copy | `1e15` keeps in-kernel KV writes in one partition (Gemma3-4B 69 -> 17.9 ms/step). |
+| 12 | Misc. start-up fixes | always on | `dc9d0a0` (safetensors index filter), `480be32` (no split of a single-shot multimodal prompt), `09cb233` (LNC-aware launch grids), `77cb594` (refuse chunked prefill when segmented is off), `c77251b` (EAGLE3 target layer count), `e25a8d6` (static-FP8 MLP I split), EFA skip from `acf74ec` | -- | trn2.3xlarge no longer needs `NEURON_SKIP_EFA_AFFINITY=1` (it only silences the warning). |
+| 13 | `moe_tkg` accepts `float8_e4m3fn` expert weights | always on | `1e6a90a` functional part (mellum-trn2-0.29) | -- | Only reached by models that pass FP8 ROW experts. |
+| 14 | Mistral registration (`MistralForCausalLM` on llama3) | -- | `fb88295` (mistral-trn2-0.29) | private `fd89ddd4` | A non-null `sliding_window` is rejected (llama3 has no SWA). |
+
+Not carried (model-specific, or not yet generic): decode MoE dedup / expert-major / routed kernels, MoE
+prefill kernel choice (`shard_on_i_hybrid`), YaRN / LongRoPE / partial rotary, Gemma3 / Mellum / GPT-OSS /
+Phi-3 / Ministral 3 / Muse model code, `decode_context_min_batch` (0.32 only), the sarvam/torchtpu GDN
+packed-prefill state reset. Ports keep those and should cite their source commit.
+
+## Knob tuning (not code)
+
+These are config values that every project re-tuned. Start from these and measure.
+
+- `decode_context_length_buckets` (neuron_config): biggest single lever for long-`max_model_len` servers
+  (Mistral 10k: decode 29.8 -> 14.2 ms at BS32). On 0.29 it **forces Model Runner V1**. Buckets must be <
+  `max_model_len`.
+- `VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION` (0.30 default): 0.55-0.6 on a 7-12B dense model at TP4. The highest
+  value that loads depends on the largest prefill graph; a value that loads can still fail at run time.
+- `num_batched_tokens_buckets`: add 128 / 256 for short prompts.
+- `on_device_sampling_config.all_greedy` / `max_top_k: 32`: 2-4 % decode for greedy-only traffic.
+
+## Regression (trn2.3xlarge, SDK 2.33 DLAMI)
+
+See `projects/process-improvement/tasks/completed/006-vllm-optimized-base-branch.md` for the table, arms
+and commands.
