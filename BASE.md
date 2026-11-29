@@ -24,7 +24,7 @@ port branches of this fork. Start new 0.29 ports from this branch, not from a si
 | 3b | SWA table alignment | always `lnc * P_MAX` (fix); `VLLM_NEURON_SWA_ALIGN_TOKENS=<n>` raises it (unset) | `e2bb593` + `3fe9cde` (swa-sprior-shard-alignment-0.29) | muse-glimmer `74066d90`, gemma3 `VLLM_NEURON_SWA_ALIGN_TOKENS` | Without the fix a 1024 window at LNC=2 fails `NCC_INKI016 ... multiple of (sprior_n_prgs * p_max)`. |
 | 3c | SWA decode tables narrowed to the decode ctx bucket | `VLLM_NEURON_SWA_CTX_BUCKETS=1` (off) | gemma3 `8ec1ed8` | -- | Buckets must be multiples of 256. |
 | 4 | **GQA decode with >1 KV head per rank** (per-head block table, llama3 BF16 and static FP8) | always on where the kernel can run | `baf524c`..`b9d52da`, `56c61cc`, `003004b` (llama-gqa-decode-kernel-0.29 / mistral-trn2-0.29) | upstream generic fix (0.32 only), gemma3 `dee952e`, muse-glimmer `bdba4e22` | Single-token decode only by default. Multi-token (EAGLE3 draft) is lever 4b. |
-| 4a | GQA decode mask in the kernel's folded layout | always on | `0a90083` (gqa-decode-mask-layout-0.29) | gemma3 `dee952e` (`GEMMA3_MASK_FOLD_KV`) | Without it odd batches with 2 KV heads/rank give wrong tokens, silently. |
+| 4a | GQA decode mask in the kernel's folded layout | `VLLM_NEURON_GQA_MASK_FOLD` (**1**; 0 for a model that folds its own mask) | `0a90083` (gqa-decode-mask-layout-0.29) | gemma3 `dee952e` (`GEMMA3_MASK_FOLD_KV`) | Without it odd batches with 2 KV heads/rank give wrong tokens, silently. |
 | 4b | GQA per-head table for multi-token decode | `VLLM_NEURON_LLAMA3_GQA_MULTI_TOKEN=1` (**off** here; on in gpt-oss) | `5dc5254` (gptoss-trn2-perf-0.29) | -- | Measured only with a GPT-OSS target + llama3 EAGLE3 draft. A llama3 target's verify step was not measured, so the base keeps the single-token gate. |
 | 5 | **Packed FP8 KV + GQA decode** (llama3 BF16 + static FP8) | `fp8_packed_kv: true` + `--kv-cache-dtype fp8` (off) | ministral3 `1d676cd` (via phi4 `b11c9d6`) + `a909905` (ministral3-trn2-0.29) | gpt-oss `13f0c64` / `63864d3`, qwen3-asr `9cff84d8`, muse-glimmer `a82d060` | Phi-4 (5 KV heads/rank) fails `NCC_IGCA030` on 0.29 (nkilib qkv_cte SBUF). |
 | 5b | Packed FP8 K writes without a cache read; whole-block full-prefill KV write | `VLLM_NEURON_PREFILL_KV_BLOCK_WRITE` (**packed**; `all` / `off`) | helpers from gpt-oss `fcf37dc`, `2fea5fe`, `72c5ef4` | phi4 0.32 llama3 wiring (not here) | **Helpers only**: no stock model on this base calls them. GPT-OSS wiring stays on gptoss-trn2-perf-0.29. A port wires them in its `_write_paged_kv_cache`. |
@@ -57,7 +57,19 @@ These are config values that every project re-tuned. Start from these and measur
 - `num_batched_tokens_buckets`: add 128 / 256 for short prompts.
 - `on_device_sampling_config.all_greedy` / `max_top_k: 32`: 2-4 % decode for greedy-only traffic.
 
-## Regression (trn2.3xlarge, SDK 2.33 DLAMI)
+## Regression (trn2.3xlarge, SDK 2.33 DLAMI, 2026-11-29)
 
-See `projects/process-improvement/tasks/completed/006-vllm-optimized-base-branch.md` for the table, arms
-and commands.
+Each project's own recipe, NKI Library branch and accuracy gate; fresh compile caches per arm.
+
+| Model | Arm | Accuracy (base / project best) | Throughput (base / project best) |
+|---|---|---|---|
+| Mistral-7B-Instruct-v0.3 (dense) | this branch, `vllm_neuron/model/mistral/README.md`-style 10k recipe + real-peak admission | GSM8K-400 61.5 % / 59.6-60.9 % (1319) | 1k/1k plateau (c128-512) 3,172 / 3,164 tok/s |
+| gemma-3-12b-it (SWA) | + Gemma3 model from gemma3-trn2-perf-0.29 `48d3630`, `tools/gemma3/run.sh offline-2k`, `VLLM_NEURON_GQA_MASK_FOLD=0` | fp32 first-divergence gate PASS, max gap 0.218 / 0.218; 83/83 requests match the gated rows | 2k/2k b83 1,825 / 1,832 tok/s |
+| Mellum2.1-12B-A2.5B (MoE + SWA) | + Mellum model from mellum-trn2-0.29 `f00fec2`, `tools/mellum/preset.sh throughput`, `VLLM_NEURON_PACKED_PREFILL_MAX_TOKENS=8192` | GSM8K-1319 @512 95.2 % / 95.2-95.5 % | 1k/1k c512 4,884 / 4,873 tok/s |
+
+Porting notes from the regression:
+- A model that builds its own GQA-folded decode mask (Gemma3 `dee952e`) must set `VLLM_NEURON_GQA_MASK_FOLD=0`,
+  or the mask is folded twice at odd batches with >1 KV head per rank (same tok/s, wrong tokens).
+- The packed budget default (2048) cost Mellum 4.6 % at 1k/1k c512; 8192 restored it. Tune it per workload.
+- Models on the gemma3-lineage packing must declare `supports_packed_prefill = True` and take the bounds from
+  the attention metadata (`packed_bound_min/max`).
