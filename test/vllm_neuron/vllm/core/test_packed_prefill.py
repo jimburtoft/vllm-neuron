@@ -265,7 +265,8 @@ def test_unsupported_model_stays_single(monkeypatch):
     from vllm_neuron.vllm.core.scheduler import NeuronAsyncScheduler  # noqa: F401
 
     cfg = _vllm_config(16, 4096, 4096, [128, 256])
-    cfg.model_config.architectures = ["Qwen3ForCausalLM"]
+    # Qwen3ForCausalLM packs on this base (7ca0060); Qwen3-VL does not declare it.
+    cfg.model_config.architectures = ["Qwen3VLForConditionalGeneration"]
     monkeypatch.setenv(pp.ENV, "4")
     n, reason = pp.resolve_max_prefills(cfg)
     assert n == 1 and "supports_packed_prefill" in reason
