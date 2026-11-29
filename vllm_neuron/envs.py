@@ -389,8 +389,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # vllm_neuron/vllm/core/kv_admission.py). Off: the worst-case count cap from
     # vLLM's get_max_concurrency_for_kv_cache_config, unchanged.
     # Canonical name VLLM_NEURON_KV_REAL_ADMISSION (base-0.29-opt). Aliases, in
-    # order: VLLM_NEURON_SWA_REAL_ADMISSION (mistral / gemma3 lineage, staging
-    # #5450) and VLLM_NEURON_KV_ADMIT=tokens (Isaac05 270d797). Default off.
+    # order: VLLM_NEURON_SWA_REAL_ADMISSION (mistral / gemma3 lineage, upstream
+    # proposal) and VLLM_NEURON_KV_ADMIT=tokens (Isaac05 270d797). Default off.
     "VLLM_NEURON_SWA_REAL_ADMISSION": lambda: _real_admission_from_env(),
     # Early free of out-of-window SWA blocks at prefill end + decode-phase charge
     # (vllm_neuron/vllm/core/scheduler.py NeuronScheduler._swa_early_free). Needs

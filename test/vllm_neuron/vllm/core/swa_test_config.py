@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Mock vLLM configs for the scheduler unit tests (subset of the neuron-staging
+"""Mock vLLM configs for the scheduler unit tests (subset of the upstream 0.32
 test/vllm_neuron/vllm/core/conftest.py helpers, which release 0.29 does not ship)."""
 
 from dataclasses import dataclass

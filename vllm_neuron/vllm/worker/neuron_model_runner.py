@@ -4131,7 +4131,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             )
             # Read only the live rows. The padding rows still hold the lengths of
             # finished requests, which would pick a larger ctx bucket than needed
-            # (neuron-staging #5172; via gpt-oss 420e715).
+            # (backport of an upstream 0.32 fix; via gpt-oss 420e715).
             local_max_decode_ctx_len = (
                 int(self.input_batch.num_computed_tokens_cpu[:num_reqs].max())
                 if num_reqs > 0

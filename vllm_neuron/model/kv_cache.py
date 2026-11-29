@@ -185,8 +185,8 @@ def build_per_head_slot_mapping(
     return global_slot.view(batch_size, -1, kv_heads).transpose(1, 2).contiguous()
 
 # ---------------------------------------------------------------------------
-# Full-prefill KV write in whole cache blocks (port of private-vllm-neuron
-# PR #5335, ba997f7576 + d15674ce35).
+# Full-prefill KV write in whole cache blocks (port of an
+# upstream proposal).
 # ---------------------------------------------------------------------------
 from torch._subclasses.fake_tensor import FakeTensor
 
