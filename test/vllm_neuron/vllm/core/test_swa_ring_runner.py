@@ -19,6 +19,10 @@ import numpy as np
 import pytest
 import torch
 
+# The attention-set check uses the Gemma3 decode mask. The base branch carries
+# no Gemma3 model; the test runs on a branch that adds it.
+pytest.importorskip("vllm_neuron.model.gemma3")
+
 W = 1024
 BS = 32
 ML = 4096

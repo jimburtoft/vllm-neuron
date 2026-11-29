@@ -72,6 +72,8 @@ def _make_mock_model_config(**overrides):
         # Scheduler.__init__ reads this ModelConfig property; a MagicMock
         # attribute is truthy.
         "supports_multimodal_inputs": False,
+        # vLLM 0.29 Scheduler.__init__ builds a routed-experts capturer when truthy.
+        "enable_return_routed_experts": False,
         "uses_mrope": False,
     }
     defaults.update(overrides)
