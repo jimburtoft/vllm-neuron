@@ -53,6 +53,9 @@ class LlamaConfig:
     # target's.
     use_draft_mlp_groups: bool = False
 
+    # Q/K/V projection bias (Qwen2 / Qwen2.5). The O projection has no bias.
+    attention_bias: bool = False
+
     # Quantization spec parsed from the HuggingFace ``quantization_config``
     # (populated by :meth:`from_configs`). ``None`` means "not quantized".
     # Modeling code should query this via

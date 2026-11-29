@@ -683,6 +683,19 @@ class LlamaAttention(nn.Module):
         self.k_scale_float = 1.0
         self.v_scale_float = 1.0
 
+        # <-- MODEL-SPECIFIC: optional Q/K/V bias (Qwen2), fused like the weight
+        # and stored 2-D [1, qkv_size] as the decode megakernel requires.
+        self.qkv_proj_bias = None
+        if getattr(config, "attention_bias", False):
+            if self.fp8_row or self.attention_dp_size > 1 or self.dcp_size > 1:
+                raise NotImplementedError(
+                    "attention_bias is not supported with FP8 ROW attention, "
+                    "attention DP or DCP"
+                )
+            self.qkv_proj_bias = nn.Parameter(
+                torch.empty(1, qkv_size, dtype=self.dtype), requires_grad=False
+            )
+
         self._setup_weight_loaders()
 
     def _setup_weight_loaders(self):
@@ -736,6 +749,26 @@ class LlamaAttention(nn.Module):
             return
         set_weight_loader(self.qkv_proj_weight, qkv_loader)
         set_weight_loader(self.o_proj_weight, o_loader)
+        if self.qkv_proj_bias is not None:
+            set_weight_loader(self.qkv_proj_bias, self._qkv_bias_loader())
+
+    def _qkv_bias_loader(self) -> SafetensorsWeightLoader:
+        """Shard the 1-D Q/K/V biases like the fused weight and concat to [1, qkv]."""
+        q_size, kv_size = self.q_size, self.kv_size
+        replicas = self.num_kv_replicas
+
+        def transform(slices, rank):
+            assert len(slices) == 3, "qkv bias loader expects [q, k, v] slices"
+            r = rank % self.world_size
+            kv_r = r // replicas
+            parts = [
+                slices[0][r * q_size : (r + 1) * q_size],
+                slices[1][kv_r * kv_size : (kv_r + 1) * kv_size],
+                slices[2][kv_r * kv_size : (kv_r + 1) * kv_size],
+            ]
+            return torch.cat(parts, dim=0).unsqueeze(0)
+
+        return SafetensorsWeightLoader(transform=transform)
 
     def _fp8_row_on_kernel(self, x: torch.Tensor) -> bool:
         """FP8 ROW attention on the NKI kernels (False on CPU: dequantized BF16)."""
@@ -936,7 +969,7 @@ class LlamaAttention(nn.Module):
             q_hbm, _, _ = NF.qkv_proj(
                 hidden=hidden_states.unsqueeze(0),
                 qkv_weights=self._qkv_weight_for(hidden_states),
-                bias=None,
+                bias=self.qkv_proj_bias,
                 **self._fp8_row_qkv_kwargs(hidden_states),
                 d_head=self.head_dim,
                 cos_cache=cos_cache,
@@ -965,7 +998,7 @@ class LlamaAttention(nn.Module):
             qkv = NF.qkv_proj(
                 hidden=hidden_states.unsqueeze(0),
                 qkv_weights=self._qkv_weight_for(hidden_states),
-                bias=None,
+                bias=self.qkv_proj_bias,
                 **self._fp8_row_qkv_kwargs(hidden_states),
                 d_head=self.head_dim,
                 cos_cache=cos_cache,
@@ -1289,7 +1322,7 @@ class LlamaAttention(nn.Module):
             rmsnorm_X_eps=eps if ln_w is not None else None,
             rmsnorm_X_gamma=ln_w.view(1, -1) if ln_w is not None else None,
             W_qkv=self._qkv_weight_for(hidden_states),
-            bias_qkv=None,
+            bias_qkv=self.qkv_proj_bias,
             quantization_type_qkv=(
                 QuantizationType.ROW
                 if self._fp8_row_on_kernel(hidden_states)
@@ -2522,6 +2555,12 @@ class LlamaForCausalLM(nn.Module, SupportsEagle3):
             mappings[f"{prefix}.self_attn.o_proj_weight"] = (
                 f"{prefix}.self_attn.o_proj.weight"
             )
+            if getattr(self.model.layers[layer_id].self_attn, "qkv_proj_bias", None) is not None:
+                mappings[f"{prefix}.self_attn.qkv_proj_bias"] = [
+                    f"{prefix}.self_attn.q_proj.bias",
+                    f"{prefix}.self_attn.k_proj.bias",
+                    f"{prefix}.self_attn.v_proj.bias",
+                ]
             if getattr(self.model.layers[layer_id].self_attn, "fp8_row", False):
                 # FP8 ROW attention scales derive from the same BF16 tensors.
                 mappings[f"{prefix}.self_attn.qkv_proj_scale"] = list(

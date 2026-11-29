@@ -118,7 +118,7 @@ def unsupported_reason(vllm_config: "VllmConfig") -> str | None:
         # (trn3 defaults, gk_decode) do not.
         if nc.get("quantization") not in ("bf16", "fp8") or nc.get("gk_decode"):
             return "GPT-OSS packed prefill needs neuron_config quantization 'bf16' or 'fp8'"
-    if {"LlamaForCausalLM", "MistralForCausalLM"} & set(archs):
+    if {"LlamaForCausalLM", "MistralForCausalLM", "Qwen2ForCausalLM"} & set(archs):
         # Only the bf16 llama3 module honours the bounds (not the static-FP8 one).
         hf = getattr(mc, "hf_config", None)
         qc = getattr(hf, "quantization_config", None)
