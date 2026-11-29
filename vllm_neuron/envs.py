@@ -270,6 +270,15 @@ def maybe_convert_float(value: str | None) -> float | None:
     return float(value)
 
 
+def _real_admission_from_env() -> bool:
+    """Real-peak KV admission switch, read from the canonical name or an alias."""
+    for name in ("VLLM_NEURON_KV_REAL_ADMISSION", "VLLM_NEURON_SWA_REAL_ADMISSION"):
+        v = os.getenv(name)
+        if v is not None and v.strip() != "":
+            return bool(maybe_convert_bool(v))
+    return (os.getenv("VLLM_NEURON_KV_ADMIT") or "").strip() == "tokens"
+
+
 environment_variables: dict[str, Callable[[], Any]] = {
     # ================== Core System Variables ==================
     # Enable CPU fallback mode instead of using Neuron accelerators
@@ -347,9 +356,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Scheduler KV admission by real per-request peak blocks (see
     # vllm_neuron/vllm/core/kv_admission.py). Off: the worst-case count cap from
     # vLLM's get_max_concurrency_for_kv_cache_config, unchanged.
-    "VLLM_NEURON_SWA_REAL_ADMISSION": lambda: (
-        maybe_convert_bool(os.getenv("VLLM_NEURON_SWA_REAL_ADMISSION")) or False
-    ),
+    # Canonical name VLLM_NEURON_KV_REAL_ADMISSION (base-0.29-opt). Aliases, in
+    # order: VLLM_NEURON_SWA_REAL_ADMISSION (mistral / gemma3 lineage, staging
+    # #5450) and VLLM_NEURON_KV_ADMIT=tokens (Isaac05 270d797). Default off.
+    "VLLM_NEURON_SWA_REAL_ADMISSION": lambda: _real_admission_from_env(),
     # Early free of out-of-window SWA blocks at prefill end + decode-phase charge
     # (vllm_neuron/vllm/core/scheduler.py NeuronScheduler._swa_early_free). Needs
     # VLLM_NEURON_SWA_REAL_ADMISSION=1; off: unchanged.
