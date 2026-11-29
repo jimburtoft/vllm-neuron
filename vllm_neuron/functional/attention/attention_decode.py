@@ -14,6 +14,8 @@ from nkilib.experimental.transformer.attention_block_tkg_sharding import (
 
 from typing import Optional, Tuple
 
+import os
+
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
 from torch.distributed import ProcessGroup
@@ -1751,7 +1753,14 @@ def attention_decode(
     # _can_use_attention_block_kernel.
 
     if can_use_kernel:
-        if pos_ids is None and dcp_size == 1:
+        # VLLM_NEURON_GQA_MASK_FOLD=0: the caller already builds the mask in the
+        # folded layout (gemma3 dee952e GEMMA3_MASK_FOLD_KV=1). Folding twice is
+        # wrong at odd batches with kv_heads > 1, and nothing fails.
+        if (
+            pos_ids is None
+            and dcp_size == 1
+            and os.environ.get("VLLM_NEURON_GQA_MASK_FOLD", "1") != "0"
+        ):
             attention_mask = _fold_gqa_block_kv_mask(
                 attention_mask, X, W_qkv, V_cache, active_blocks_table
             )
