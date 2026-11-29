@@ -1171,10 +1171,15 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         # full-prefill flash attention reads only its own K/V, so the earlier
         # chunks are silently ignored (task 034: unpacked FP8 KV at mml 16384 /
         # mnbt 8192 lost the needle at 15k tokens). Refuse to start instead.
+        # With VLLM_NEURON_SWA_RING=1 the ring refuses, at run time, any prefill
+        # chunk that does not start at position 0 (_apply_swa_ring_slot_mapping),
+        # so a server whose prompts all fit max_num_batched_tokens may keep
+        # max_model_len above it (the gemma3 / mellum recipes).
         if (
             segmented_off
             and self.max_num_batched_tokens < self.max_model_len
             and getattr(vllm_config.scheduler_config, "enable_chunked_prefill", True)
+            and not envs.VLLM_NEURON_SWA_RING
         ):
             raise ValueError(
                 _segmented_prefill_required_msg(
