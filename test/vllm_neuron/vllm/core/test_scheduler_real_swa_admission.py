@@ -16,7 +16,7 @@ import pytest
 
 from vllm_neuron.vllm.core import kv_admission as ka
 
-from test.vllm_neuron.vllm.core.conftest import (
+from test.vllm_neuron.vllm.core.swa_test_config import (
     _make_mock_observability_config,
     _make_mock_vllm_config,
 )
