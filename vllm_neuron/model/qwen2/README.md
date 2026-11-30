@@ -10,7 +10,7 @@
 | `head_dim` | derived | Qwen2 configs have no `head_dim`; the factory sets `hidden_size // num_attention_heads` (the Llama config default would otherwise be used) |
 | Packed prefill | yes | `VLLM_NEURON_MAX_PREFILLS_PER_BATCH` |
 | Fused decode norms | yes | `VLLM_NEURON_FUSE_DECODE_NORMS=1` |
-| FP8 ROW MLP | TP4 only | accurate at TP4; at TP2 the output is wrong (GSM8K 0.75 %). Do not use below TP4 |
+| FP8 ROW MLP | yes (TP2 needs the ROW scale-offset fix in `functional/mlp.py`) | GSM8K-400 TP4 90.5 %, TP2 91.75 %. Without the fix TP2 is 0.75 %: I/rank 9472 turns TKG column tiling off, and nkilib's non-tiled ROW down projection then reads the wrong scales for its last PSUM tile |
 | FP8 KV cache | **no** | the K bias reaches several hundred in some layers; with scale 1.0 the FP8 K cache destroys accuracy |
 | Sliding window | no | `use_sliding_window: true` is rejected |
 | rope scaling (YaRN) | no | rejected |
