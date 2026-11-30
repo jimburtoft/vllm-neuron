@@ -6,8 +6,9 @@ port branches of this fork. Start new 0.29 ports from this branch, not from a si
 - Every lever is behind a flag. A flag that changes numerics or memory is **off** by default. Only fixes
   that make a stock path compile or stop a silent fallback are on by default.
 - Model-specific code (Gemma3, Mellum, GPT-OSS MoE / FP8 experts, Phi-3, Ministral 3, Muse) is **not** here.
-  Those ports keep it on their own branches. Mistral (`MistralForCausalLM` on llama3, no sliding window) and
-  Qwen3 packed-prefill opt-in are included because each is a registration or one guard.
+  Those ports keep it on their own branches. Mistral (`MistralForCausalLM` on llama3, no sliding window),
+  Qwen2 (`Qwen2ForCausalLM` on llama3 with a fused Q/K/V bias) and the Qwen3 packed-prefill opt-in are included
+  because each is a registration, one guard or one optional parameter.
 - Each lever cites its champion commit (the commit cherry-picked here, `-x` trailers on each commit) and the
   project branch it came from. The other copies of a lever are listed so they can be retired.
 
@@ -68,6 +69,13 @@ Each project's own recipe, NKI Library branch and accuracy gate; fresh compile c
 | Mistral-7B-Instruct-v0.3 (dense) | this branch, `vllm_neuron/model/mistral/README.md`-style 10k recipe + real-peak admission | GSM8K-400 61.5 % / 59.6-60.9 % (1319) | 1k/1k plateau (c128-512) 3,172 / 3,164 tok/s |
 | gemma-3-12b-it (SWA) | + Gemma3 model from gemma3-trn2-perf-0.29 `48d3630`, `tools/gemma3/run.sh offline-2k`, `VLLM_NEURON_GQA_MASK_FOLD=0` | fp32 first-divergence gate PASS, max gap 0.218 / 0.218; 83/83 requests match the gated rows | 2k/2k b83 1,825 / 1,832 tok/s |
 | Mellum2.1-12B-A2.5B (MoE + SWA) | + Mellum model from mellum-trn2-0.29 `f00fec2`, `tools/mellum/preset.sh throughput`, `VLLM_NEURON_PACKED_PREFILL_MAX_TOKENS=8192` | GSM8K-1319 @512 95.2 % / 95.2-95.5 % | 1k/1k c512 4,884 / 4,873 tok/s |
+
+Re-check after the `head_dim` derivation (`2fa5753a`, trn2.3xlarge, SDK 2.33 DLAMI, 2026-11-30, fresh caches):
+
+| Model | Arm | GSM8K-400 (now / recorded) | 1k/1k c256 output tok/s (now / recorded) |
+|---|---|---|---|
+| Qwen2.5-7B-Instruct (no `head_dim` in config) | `vllm_neuron/model/qwen2/README.md` recipe, `serve_bench` | 91.25 % / 90.25 % (HF BF16 91.0 %) | 6,472 / 6,486 (-0.2 %) |
+| Mistral-7B-Instruct-v0.3 | 10k recipe above, `vllm bench serve` | 61.75 % / 61.5 % | 3,163 / 3,172 (-0.3 %) |
 
 Porting notes from the regression:
 - A model that builds its own GQA-folded decode mask (Gemma3 `dee952e`) must set `VLLM_NEURON_GQA_MASK_FOLD=0`,
