@@ -746,6 +746,29 @@ class SafetensorsCheckpoint:
                 for key in self._open_safetensor_files[file_path].keys():
                     self._tensor_name_to_file[key] = file_path
 
+    def get_tensor_shape(self, name: str) -> list[int] | None:
+        """Shape of tensor ``name`` without reading its data (None if absent).
+
+        Opens files in order only until one holds ``name``, so a key in the
+        first shard costs one header read.
+        """
+        if name not in self._tensor_name_to_file:
+            for file_name in self._safetensor_file_names:
+                self._source.download_file(file_name)
+                file_path = self._source.get_file_path(file_name)
+                if file_path in self._open_safetensor_files:
+                    continue
+                self._open_safetensor_files[file_path] = safe_open(
+                    file_path, framework="pt", device="cpu"
+                )
+                for key in self._open_safetensor_files[file_path].keys():
+                    self._tensor_name_to_file[key] = file_path
+                if name in self._tensor_name_to_file:
+                    break
+        if name not in self._tensor_name_to_file:
+            return None
+        return list(self._get_slice(name).get_shape())
+
     def get_tensor_names(self) -> set[str]:
         """Return the set of tensor names available in the checkpoint."""
         self._ensure_indexed()

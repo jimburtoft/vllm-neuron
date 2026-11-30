@@ -37,7 +37,10 @@ class LlamaConfig:
     num_hidden_layers: int = 16
     num_attention_heads: int = 32
     num_key_value_heads: int = 8
-    head_dim: int = 64
+    # None: derived as hidden_size // num_attention_heads (HF configs such as
+    # Qwen2 carry no head_dim). Same value as the old fixed default (64) for
+    # the dataclass defaults.
+    head_dim: int | None = None
     max_position_embeddings: int = 131072
     rms_norm_eps: float = 1e-5
     rope_parameters: dict = field(
@@ -114,6 +117,15 @@ class LlamaConfig:
             for key in ("draft_vocab_size", "norm_before_residual", "norm_before_fc"):
                 if key in config_dict and key in field_names:
                     filtered_dict[key] = config_dict[key]
+
+        # A config without head_dim (or with head_dim: null) derives it from
+        # hidden_size / num_attention_heads, never from the dataclass default.
+        if filtered_dict.get("head_dim") is None:
+            filtered_dict.pop("head_dim", None)
+            hidden = filtered_dict.get("hidden_size")
+            heads = filtered_dict.get("num_attention_heads")
+            if hidden is not None and heads:
+                filtered_dict["head_dim"] = hidden // heads
 
         if "torch_dtype" in filtered_dict and isinstance(
             filtered_dict["torch_dtype"], str

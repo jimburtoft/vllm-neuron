@@ -469,6 +469,44 @@ def _fp8_row_quantize_kn(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return q, scale.expand(_FP8_ROW_PMAX, scale.shape[1]).contiguous()
 
 
+def check_attention_shapes(config: "LlamaConfig", checkpoint, layer_id: int = 0) -> None:
+    """Fail at load when the config's attention shape disagrees with the checkpoint.
+
+    Compares ``num_attention_heads * head_dim`` and ``num_key_value_heads *
+    head_dim`` with the output dim of layer ``layer_id``'s ``q_proj`` / ``k_proj``
+    weights. A wrong ``head_dim`` otherwise loads silently (every per-rank shape
+    stays consistent) and the model emits garbage. Skipped for quantized
+    checkpoints (packed layouts) and when the keys are absent.
+
+    Example:
+        >>> class _Cfg: num_attention_heads, num_key_value_heads, head_dim, quant_spec = 2, 1, 4, None
+        >>> class _Ck:
+        ...     def get_tensor_shape(self, name): return [8, 16] if "q_proj" in name else [4, 16]
+        >>> check_attention_shapes(_Cfg(), _Ck())
+    """
+    if getattr(config, "quant_spec", None) is not None:
+        return
+    get_shape = getattr(checkpoint, "get_tensor_shape", None)
+    if get_shape is None:
+        return
+    prefix = f"model.layers.{layer_id}.self_attn"
+    expected = {
+        "q_proj": config.num_attention_heads * config.head_dim,
+        "k_proj": config.num_key_value_heads * config.head_dim,
+    }
+    for proj, want in expected.items():
+        shape = get_shape(f"{prefix}.{proj}.weight")
+        if shape is None or len(shape) != 2:
+            continue
+        if shape[0] != want:
+            raise ValueError(
+                f"{prefix}.{proj}.weight has {shape[0]} output rows but the config "
+                f"gives {want} (num_attention_heads={config.num_attention_heads}, "
+                f"num_key_value_heads={config.num_key_value_heads}, "
+                f"head_dim={config.head_dim}). Check head_dim in the HF config."
+            )
+
+
 def _fp8_row_wrap(loader: SafetensorsWeightLoader, want: str) -> SafetensorsWeightLoader:
     """Quantize the [K, N] output of a BF16 loader: ``want`` "q" (weight) or "s" (scale)."""
     base = loader.transform or (lambda slices, rank: slices[0][:])
@@ -2643,6 +2681,7 @@ class LlamaForCausalLM(nn.Module, SupportsEagle3):
             mappings["lm_head.weight_scale"] = "lm_head.weight"
 
         checkpoint = SafetensorsCheckpoint(checkpoint_path, cache_dir)
+        check_attention_shapes(self.config, checkpoint)
         rank_sharded = checkpoint.load_sharded_pipelined(
             tp_rank, tp_size, self, mappings, device
         ).state_dict
