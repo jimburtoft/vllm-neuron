@@ -83,6 +83,56 @@ def _patch_nkilib_cte_row_scale_footprint() -> None:
 
 _patch_nkilib_cte_row_scale_footprint()
 
+
+_TKG_ROW_DOWN_SCALE_BAD = (
+    "start=psum_tiles.index * psum_tiles.size, end=(psum_tiles.index + 1) * psum_tiles.size"
+)
+_TKG_ROW_DOWN_SCALE_FIX = "start=psum_tiles.start_offset, end=psum_tiles.end_offset"
+
+
+def _patch_nkilib_tkg_row_down_scale_offset() -> None:
+    """Fix the ROW down-projection scale offset in nkilib's non-column-tiled TKG MLP.
+
+    ``down_projection_lhs_rhs_swap`` (``use_tkg_down_proj_column_tiling=False``) copies
+    PSUM to SBUF in ``TiledRange(H1_shard, perBankT)`` tiles, ``perBankT = 512 // T``.
+    For ROW quantization it slices the per-channel scales at
+    ``psum_tiles.index * psum_tiles.size``. That is the tile's offset only when every
+    tile is full. When ``H1_shard % perBankT != 0`` the last tile is shorter and reads
+    the wrong channels' scales, so 1/3 or more of the hidden channels come out
+    mis-scaled. No error: the shapes are valid. Example: Qwen2.5-7B (H=3584,
+    H1_shard=14 at LNC2) at decode T=64 (perBankT=8, tiles 8 + 6), which is the TP2
+    path because I/rank 9472 turns column tiling off (_MLP_TKG_COLUMN_TILING_MAX_I in
+    llama3): rel. error 0.75 and GSM8K 0.75 %. Re-creates the function from its
+    source with ``start_offset``/``end_offset`` and rebinds it where the MLP TKG kernel
+    imports it. No-op if nkilib is already fixed. Idempotent.
+
+    Example:
+        >>> _patch_nkilib_tkg_row_down_scale_offset()  # doctest: +SKIP
+    """
+    import inspect
+    import textwrap
+
+    from nkilib.core.mlp.mlp_tkg import mlp_tkg_down_projection as _dp
+    from nkilib.core.mlp.mlp_tkg import mlp_tkg_down_projection_lhs_rhs_swap as _swap
+
+    fn = _dp.down_projection_lhs_rhs_swap
+    if getattr(fn, "_row_scale_offset_fixed", False):
+        return
+    src = textwrap.dedent(inspect.getsource(fn))
+    if _TKG_ROW_DOWN_SCALE_BAD not in src:
+        return
+    ns: dict = {}
+    code = compile(src.replace(_TKG_ROW_DOWN_SCALE_BAD, _TKG_ROW_DOWN_SCALE_FIX),
+                   inspect.getsourcefile(fn), "exec")
+    exec(code, _swap.__dict__, ns)
+    fixed = ns[fn.__name__]
+    fixed._row_scale_offset_fixed = True
+    _swap.down_projection_lhs_rhs_swap = fixed
+    _dp.down_projection_lhs_rhs_swap = fixed
+
+
+_patch_nkilib_tkg_row_down_scale_offset()
+
 # MX weight-packing tile geometry (shared MX kernel layout, NOT model-specific).
 # The H_X4_* / MX_CONTIGUOUS swizzles tile the contraction dim into 512-element
 # tiles of 128 partitions x 4 x4-packed fp8 bytes. The per-model MX weight loaders
