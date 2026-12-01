@@ -4,6 +4,12 @@ The vLLM Neuron plugin is the recommended serving solution for large language mo
 
 > **If you are using vLLM with NxD Inference (0.5.x plugin version),** see the [release-0.5.3 branch](https://github.com/aws-neuron/private-vllm-neuron/tree/release-0.5.3) and the [NxD Inference + vLLM documentation](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/libraries/nxd-inference/index.html). To migrate to the plugin based on 0.21.0+, see the [migration guide](docs/getting-started/migration-nxdi-to-vllm-neuron.md).
 
+## Qwen3-ASR on this branch
+
+This branch adds Qwen3-ASR fixes and serving settings; see [QWEN3_ASR_FIXES.md](QWEN3_ASR_FIXES.md). For the
+highest throughput on one trn2.3xlarge, use the full LNC=1 command in
+[Full command for the highest-throughput layout](QWEN3_ASR_FIXES.md#full-command-for-the-highest-throughput-layout-lnc1-8-replicas-fp8-kv).
+
 ## Installation
 
 ```bash

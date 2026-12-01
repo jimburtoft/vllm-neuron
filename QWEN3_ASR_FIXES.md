@@ -103,6 +103,29 @@ vllm serve Qwen/Qwen3-ASR-1.7B --tensor-parallel-size 1 --data-parallel-size 4 -
 # LNC=1, 8 replicas: NEURON_LOGICAL_NC_CONFIG=1 VLLM_NEURON_RESERVED_HEADROOM_GIB=2 VLLM_NEURON_DISABLE_PARALLEL_TRACE=1, --data-parallel-size 8
 ```
 
+### Full command for the highest-throughput layout (LNC=1, 8 replicas, FP8 KV)
+
+The block above lists the LNC=1 and FP8 KV changes as additions to the LNC=2 command. Here they are written out as one
+complete command, so that it can be copied as is. The settings are the same as above; nothing else changes. This is
+the layout behind the 2,429–2,462 RTFx row in Results.
+
+```bash
+source vllm-neuron/qwen3_asr/setup_champion.sh $PWD/nki-library   # OMP_NUM_THREADS=1, UNSAFE_FP8FNCAST=1, low-latency completion off
+export NEURON_LOGICAL_NC_CONFIG=1 VLLM_NEURON_RESERVED_HEADROOM_GIB=2 VLLM_NEURON_DISABLE_PARALLEL_TRACE=1
+vllm serve Qwen/Qwen3-ASR-1.7B --tensor-parallel-size 1 --data-parallel-size 8 --max-num-seqs 48 \
+  --kv-cache-dtype fp8_e4m3 --max-model-len 1024 --max-num-batched-tokens 1024 --no-enable-prefix-caching --dtype bfloat16 \
+  --additional-config '{"neuron_config":{"quantization":"bf16","num_batched_tokens_buckets":[128,256,416,512,1024],"num_seqs_buckets":[1,2,4,8,16,32,48],"decode_context_length_buckets":[512],"fp8_packed_kv":true},"encoder_neuron_config":{"num_encoder_input_buckets":[1,2,4],"encoder_attention_block_size":128,"dp_size":1}}'
+```
+
+- **Short clips:** match the buckets to your prompt length (prompt = 13 + 13 × seconds tokens). For 8 s clips use
+  `"num_batched_tokens_buckets":[128,256,512,1024]` and `"decode_context_length_buckets":[256,512]` (see "8 s clips" in
+  Results); the same buckets were used for 2 s clips.
+- **Benchmarks with repeated audio:** add `--mm-processor-cache-gb 0`, so that the multimodal processor cache does
+  not skip audio processing for clips it has already seen. Live audio never hits that cache.
+- **LNC=2 command above:** `VLLM_NEURON_DISABLE_PARALLEL_TRACE=1` is also needed there in some environments. On the
+  public SDK 2.33 DLAMI venv, the TP1 × DP4 LNC=2 server failed at startup without it (StableHLO lowering error in
+  the audio encoder trace).
+
 ## Long audio, other languages, streaming output
 
 - **Audio longer than 30 s** works two ways. Either send the whole file (vLLM splits it at an energy minimum with
