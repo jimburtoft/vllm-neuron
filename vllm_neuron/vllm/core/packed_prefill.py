@@ -31,8 +31,9 @@ Layout of a packed step (T = the bucket for the total real token count)::
 Only models that declare ``supports_packed_prefill = True`` take this path, and
 only configurations where every prefill is a single-shot, position-0 prefill
 (no prefix caching, no segmented prefill, no speculation, no KV transfer).
-Requests with multimodal inputs, structured output, prompt embeddings or LoRA
-are never packed with others.
+Requests with structured output, prompt embeddings or LoRA are never packed with
+others. Requests with multimodal inputs are packed only with
+``VLLM_NEURON_PACK_MULTIMODAL=1`` and a model that sizes its encoder budget per step.
 """
 
 from __future__ import annotations
@@ -50,6 +51,22 @@ BUDGET_ENV = "VLLM_NEURON_PACKED_PREFILL_MAX_TOKENS"
 BOUND_MIN_KEY = "packed_bound_min"
 BOUND_MAX_KEY = "packed_bound_max"
 REAL_TOKENS_KEY = "packed_real_tokens"
+
+
+MM_ENV = "VLLM_NEURON_PACK_MULTIMODAL"
+
+
+def pack_multimodal() -> bool:
+    """VLLM_NEURON_PACK_MULTIMODAL=1: requests with multimodal items may share a packed
+    prefill step (their encoder inputs run in one encoder call before the step). Needs a
+    model whose encoder budget and per-step cache-block window are sized per step
+    (see ``mm_rows_per_step``). Port of ministral3 231ae8f."""
+    return (os.getenv(MM_ENV) or "").strip() == "1"
+
+
+def mm_rows_per_step() -> int:
+    """Requests whose multimodal items one prefill step may hold (1 = no packing)."""
+    return requested_max_prefills() if pack_multimodal() else 1
 
 
 def requested_max_prefills() -> int:
@@ -103,6 +120,19 @@ def _model_supports(vllm_config: "VllmConfig") -> bool:
     )
 
 
+def _dp_has_collectives(vllm_config: "VllmConfig") -> bool:
+    """True when DP ranks talk to each other in a step (expert parallelism or a component DP).
+
+    Mirrors ``NeuronModelRunner._dp_collectives_active``: plain DP replicas run no
+    cross-DP collective, so packing on one replica never has to match another.
+    """
+    if getattr(vllm_config.parallel_config, "enable_expert_parallel", False):
+        return True
+    nc = (vllm_config.additional_config or {}).get("neuron_config", {}) or {}
+    keys = ("attention_dp_size", "embedding_dp_size", "mlp_dp_size", "draft_mlp_dp_size", "lm_head_dp_size")
+    return any(int(nc.get(k) or 1) > 1 for k in keys)
+
+
 def unsupported_reason(vllm_config: "VllmConfig") -> str | None:
     """Why packed prefill cannot run with this configuration, or None if it can."""
     mc = vllm_config.model_config
@@ -126,8 +156,11 @@ def unsupported_reason(vllm_config: "VllmConfig") -> str | None:
         return "speculative decoding is configured"
     if vllm_config.kv_transfer_config is not None:
         return "a KV connector is configured"
-    if getattr(pc, "data_parallel_size", 1) > 1:
-        return "data parallelism is enabled"
+    if getattr(pc, "data_parallel_size", 1) > 1 and _dp_has_collectives(vllm_config):
+        # Plain DP replicas (no expert parallelism, no component DP) run no
+        # cross-DP collectives, so each engine packs on its own. With EP or a
+        # component DP, the idle-rank dummy batch must match a packed prefill.
+        return "data parallelism with cross-DP collectives (expert or component DP) is enabled"
     if getattr(pc, "decode_context_parallel_size", 1) > 1:
         return "decode context parallelism is enabled"
     if getattr(vllm_config.cache_config, "enable_prefix_caching", False):

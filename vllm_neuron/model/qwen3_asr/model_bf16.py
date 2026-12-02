@@ -566,9 +566,14 @@ class Qwen3ASRTextAttention(nn.Module):
         )
 
         # Static per graph: full prefill and a token count that is whole blocks.
+        # A packed prefill step (packed_bound_min set) holds several prompts back to
+        # back; a later prompt starts mid-block, so the whole-block write would put its
+        # tokens into the previous prompt's blocks. Packed steps keep the per-slot write.
+        packed_step = attn_metadata[layer_name].get("packed_bound_min") is not None
         kv_block_write = (
             self.prefill_kv_block
             and not kv_segment_size
+            and not packed_step
             and tokens % block_size == 0
             and self.v_cache.shape[-2] == block_size
         )
@@ -635,6 +640,20 @@ class Qwen3ASRTextAttention(nn.Module):
             k_flash = k.transpose(1, 2)
             v_flash = v
 
+            # Packed prefill (several prompts back to back, see
+            # vllm_neuron/vllm/core/packed_prefill.py): per-token [start, end)
+            # bounds make the causal attention block-diagonal. Same pattern as
+            # the qwen3 opt-in (7ca0060).
+            bounds = {}
+            bmin = attn_metadata[layer_name].get("packed_bound_min")
+            if bmin is not None:
+                bmax = attn_metadata[layer_name]["packed_bound_max"]
+                nh = q_flash.shape[0]
+                bounds = dict(
+                    bound_min=bmin.view(1, tokens, 1).expand(nh, tokens, 1).contiguous(),
+                    bound_max=bmax.view(1, tokens, 1).expand(nh, tokens, 1).contiguous(),
+                )
+
             attn_output = NF.flash_attention(
                 q_flash,
                 k_flash,
@@ -642,6 +661,7 @@ class Qwen3ASRTextAttention(nn.Module):
                 scale=self.scaling,
                 tp_q=False,
                 tp_out=True,
+                **bounds,
             )
 
         # Step 5: Output projection
