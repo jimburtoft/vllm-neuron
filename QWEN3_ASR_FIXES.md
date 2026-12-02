@@ -30,9 +30,10 @@ Run inside an SDK 2.33 vLLM environment, either the DLAMI venv `/opt/aws_neuronx
 | Async prefill→decode reorder for Qwen3-ASR | The first decode after an admission still read the prefill's sampled id back to the host: the prefill future has 1 row and the decode bucket has many, so the reorder declined, and the step did a blocking read plus a second input prep. The decode graph now takes one more input, `async_reorder_future_ext` (1 slot), which the forward appends after the decode future. The permutation points the admitted request at it, so no host read is needed. Default on; `VLLM_NEURON_ASYNC_PREFILL_REORDER=0` restores the host path | **+1.6 % RTFx** (2,152 vs 2,119, 6 interleaved reps); device busy 97.8 → **99.8 %**, PRE→DEC gap 5.4 → 0.075 ms; TPOT p50 −2 %, E2E p50 −1.6 %. WER 5.98 % both; 341/341 transcripts identical at concurrency 1 |
 | Prefill bucket 416 for 30 s clips (config) | A 30 s clip is a 403-token prompt (390 audio + 13 text tokens), so the default bucket 512 pads it by 27 %. Nothing on the TP1 full-prefill path needs a multiple of 128 (bucket validator, QKV / o_proj / MLP CTE kernels, causal attention_cte, the per-token KV write), so `"num_batched_tokens_buckets": [128,256,416,512,1024]` compiles and runs. Only the segmented-prefill path (prefix caching / DCP) needs multiples of 128 | Prefill graph 39.2 → 35.0 ms per 30 s admission; **+3.9 % RTFx** (2,245 vs 2,161, 3 interleaved reps), TPOT p50 −4 %. WER 6.02 % (base 5.97 %); any prefill bucket change (also 640 or 1024) moves the same ~40 long-clip transcripts by bf16 rounding, WER 5.97–6.07 % |
 | Prefill KV write in whole blocks | The full-prefill path wrote the KV cache one token at a time: a V scatter of 3,328 rows of 128 B and, for the packed FP8 K, a gather of the stored pairs plus a scatter of 3,328 rows of 256 B. These ran with the tensor engine idle in front of every layer's attention (4.8 ms of the 33 ms PRE-416 graph). The full prefill starts at position 0, so each 32-token chunk of the prompt is one whole cache block: write V and the packed K as one row per block (13 rows of 32 KB at 416 tokens), with no read of the stored values. Same bytes in the same slots. Default on; `VLLM_NEURON_QWEN3_ASR_PREFILL_OPT=none` restores the per-token write (the variable also takes the opt-in experiments `mlpfuse` and `gqa`, which were neutral) | Prefill graph 34.9 → **31.2 ms** per 30 s admission (DP8 serving trace); **+3.3 % RTFx** (2,449 vs 2,370, 3 interleaved reps of 4,096 requests), TPOT p50 −3.3 %. WER 6.01 % (base 6.02 %); 340/341 transcripts identical |
+| Packed prefill for short clips (opt-in) | Several whole short prompts share one prefill step (`VLLM_NEURON_MAX_PREFILLS_PER_BATCH`), with per-token segment bounds in the prefill attention. Audio requests may share a step (`VLLM_NEURON_PACK_MULTIMODAL=1`), plain DP replicas may pack, and a step's clips run in encoder calls that fit the largest bucket. Off by default; see "Short clips: packed prefill" | **2 s clips: 319 -> 512 req/s (+60 %)** at budget 256; 8 s / 30 s unchanged. FLEURS en/de/fr/zh within 0.08 pt |
 | API-server listeners | Each internal-DP API worker binds its own SO_REUSEPORT listener (`VLLM_NEURON_API_SERVER_REUSEPORT`, default on) | Removes the random up-to-30 % throughput drops where one API process took most connections |
 
-Files: `vllm_neuron/functional/{argmax,merge_multimodal_embeddings}.py`, `vllm_neuron/vllm/worker/neuron_model_runner.py` (`_use_async_reorder`, `_build_async_reorder_kwargs`), `vllm_neuron/model/qwen3_asr/model_bf16.py`, `vllm_neuron/functional/attention/{attention_cte,qkv,o_proj}.py`, `vllm_neuron/model/qwen3_asr/audio_encoder_bf16.py`, `vllm_neuron/envs.py`, `vllm_neuron/vllm/patches/dp_load_balancer_patch.py`.
+Files: `vllm_neuron/functional/{argmax,merge_multimodal_embeddings}.py`, `vllm_neuron/vllm/worker/neuron_model_runner.py` (`_use_async_reorder`, `_build_async_reorder_kwargs`), `vllm_neuron/model/qwen3_asr/model_bf16.py`, `vllm_neuron/functional/attention/{attention_cte,qkv,o_proj}.py`, `vllm_neuron/model/qwen3_asr/audio_encoder_bf16.py`, `vllm_neuron/envs.py`, `vllm_neuron/vllm/patches/dp_load_balancer_patch.py`, `vllm_neuron/vllm/core/{packed_prefill,scheduler}.py`, `vllm_neuron/vllm/worker/neuron_model_runner_v2.py`, `vllm_neuron/model/qwen3_asr/factory.py`.
 
 ## Results
 
@@ -126,30 +127,42 @@ vllm serve Qwen/Qwen3-ASR-1.7B --tensor-parallel-size 1 --data-parallel-size 8 -
   public SDK 2.33 DLAMI venv, the TP1 × DP4 LNC=2 server failed at startup without it (StableHLO lowering error in
   the audio encoder trace).
 
-## Short clips: packed prefill (branch `qwen3-asr/packed-prefill`, opt-in)
+## Short clips: packed prefill (opt-in)
 
-For short audio (about 2-5 s per request), several requests can share one prefill step. A prefill step has a large
-fixed cost (a 2 s clip is about 39 prompt tokens but runs the 128-token prefill graph alone), so packing short
-requests together amortizes it. This branch (`jimburtoft/vllm-neuron@qwen3-asr/packed-prefill`) is the champion plus
-the packed-prefill lever from `base-0.29-opt` and a Qwen3-ASR opt-in. It is off unless the variables below are set.
+For short audio (up to about 10 s per request) several requests can share one prefill step. A prefill step has a
+large fixed cost: a 2 s clip is about 39 prompt tokens but runs the 128-token prefill graph alone. Packing short
+requests together shares that cost. It is off unless the variables below are set; with them unset the graphs and
+outputs are the same as before.
 
 ```bash
 # add to the LNC=1 highest-throughput command above
-export VLLM_NEURON_MAX_PREFILLS_PER_BATCH=16 VLLM_NEURON_PACK_MULTIMODAL=1 VLLM_NEURON_PACKED_PREFILL_MAX_TOKENS=1024
+export VLLM_NEURON_MAX_PREFILLS_PER_BATCH=16 VLLM_NEURON_PACK_MULTIMODAL=1 VLLM_NEURON_PACKED_PREFILL_MAX_TOKENS=256
 ```
 
-Measured on one trn2.3xlarge (TP1 x DP8 LNC1, FP8 KV, max_num_seqs 48, 16,384 x 2 s Earnings22 cuts, closed loop):
+`VLLM_NEURON_PACKED_PREFILL_MAX_TOKENS=256` packs only short prompts (prompt = 13 + 13 x seconds tokens, so up to about
+18 s of audio in total per step). Longer prompts run one per step as before. A larger budget also packs 30 s clips in
+pairs, which is slower (1024: -8 % at 30 s).
 
-| | req/s | RTFx | TTFT p50 | E2E p50 / p95 |
-|---|---|---|---|---|
-| without packing (C=768) | 319.2 | 638 | 1,331 ms | 2,331 / 3,053 ms |
-| **packed, K=16 (C=768)** | **505.2** | **1,010** | 874 ms | 1,372 / 1,841 ms |
+Measured on one trn2.3xlarge (TP1 x DP8 LNC1, FP8 KV, max_num_seqs 48, closed loop, same session):
 
-- K = 16-32 plateau at ~505 req/s; K = 4 / 8 give 441 / 426. `max_num_seqs` 96 is slower.
-- Accuracy (FLEURS test, 400 utterances each, forced language): en 4.67 -> 4.65 %, de 6.19 -> 6.27 %, fr 5.76 -> 5.75 %,
-  zh 4.25 -> 4.26 % CER. On 2,048 2 s clips, 2,020 transcripts were identical to unpacked (the rest are near-ties).
-- K > 32 needs a larger `encoder_cache_num_blocks` (each packed request reserves up to 4 encoder blocks).
-- Packing is for short requests; requests whose prompts together exceed the token budget (1,024 here) run as before.
+| clip | without packing | with packing (budget 256) |
+|---|---|---|
+| 2 s (16,384 req, C=768): req/s / RTFx | 319 / 638 | **512 / 1,024 (+60 %)** |
+| 2 s: TTFT p50 / E2E p50 / E2E p95 | 1,331 / 2,331 / 3,053 ms | 822 / 1,365 / 1,811 ms |
+| 8 s (4,096 req, C=384): RTFx | 1,787-1,792 | 1,793 |
+| 30 s (4,096 req, C=384): RTFx | 2,431-2,440 | 2,435 (not packed) |
+
+- K (`VLLM_NEURON_MAX_PREFILLS_PER_BATCH`) 16-32 plateau on 2 s; K 4 / 8 give 441 / 426 req/s. `max_num_seqs` 96 is
+  slower. K > 32 needs a larger `encoder_cache_num_blocks` (each packed request reserves up to 4 encoder blocks).
+- Accuracy (FLEURS test, 400 utterances each, forced language, packing at budget 256 vs off): en 4.68 vs 4.67 %,
+  de 6.29 vs 6.19 %, fr 5.74 vs 5.76 %, zh 4.24 vs 4.25 % CER (budget 1024: 4.65 / 6.27 / 5.75 / 4.26). On 2,048 2 s clips, 2,020 transcripts were identical to unpacked;
+  the others differ by near-tie words.
+- `VLLM_NEURON_QWEN3_ASR_ENC_CONV=nki` adds +0.5 % on top of packing (within noise).
+- Mechanism: the base `VLLM_NEURON_MAX_PREFILLS_PER_BATCH` packed prefill (several whole prompts per step, per-token
+  segment bounds in the prefill attention), plus three Qwen3-ASR pieces: audio requests may share a step
+  (`VLLM_NEURON_PACK_MULTIMODAL`, per-step encoder budget), plain DP replicas may pack (they run no cross-DP
+  collective), and a step's clips are split into encoder calls that fit the largest encoder bucket. A packed step
+  uses the per-slot prefill KV write and reads the first decode token on the host (no async prefill reorder).
 
 ## Long audio, other languages, streaming output
 
