@@ -126,6 +126,31 @@ vllm serve Qwen/Qwen3-ASR-1.7B --tensor-parallel-size 1 --data-parallel-size 8 -
   public SDK 2.33 DLAMI venv, the TP1 × DP4 LNC=2 server failed at startup without it (StableHLO lowering error in
   the audio encoder trace).
 
+## Short clips: packed prefill (branch `qwen3-asr/packed-prefill`, opt-in)
+
+For short audio (about 2-5 s per request), several requests can share one prefill step. A prefill step has a large
+fixed cost (a 2 s clip is about 39 prompt tokens but runs the 128-token prefill graph alone), so packing short
+requests together amortizes it. This branch (`jimburtoft/vllm-neuron@qwen3-asr/packed-prefill`) is the champion plus
+the packed-prefill lever from `base-0.29-opt` and a Qwen3-ASR opt-in. It is off unless the variables below are set.
+
+```bash
+# add to the LNC=1 highest-throughput command above
+export VLLM_NEURON_MAX_PREFILLS_PER_BATCH=16 VLLM_NEURON_PACK_MULTIMODAL=1 VLLM_NEURON_PACKED_PREFILL_MAX_TOKENS=1024
+```
+
+Measured on one trn2.3xlarge (TP1 x DP8 LNC1, FP8 KV, max_num_seqs 48, 16,384 x 2 s Earnings22 cuts, closed loop):
+
+| | req/s | RTFx | TTFT p50 | E2E p50 / p95 |
+|---|---|---|---|---|
+| without packing (C=768) | 319.2 | 638 | 1,331 ms | 2,331 / 3,053 ms |
+| **packed, K=16 (C=768)** | **505.2** | **1,010** | 874 ms | 1,372 / 1,841 ms |
+
+- K = 16-32 plateau at ~505 req/s; K = 4 / 8 give 441 / 426. `max_num_seqs` 96 is slower.
+- Accuracy (FLEURS test, 400 utterances each, forced language): en 4.67 -> 4.65 %, de 6.19 -> 6.27 %, fr 5.76 -> 5.75 %,
+  zh 4.25 -> 4.26 % CER. On 2,048 2 s clips, 2,020 transcripts were identical to unpacked (the rest are near-ties).
+- K > 32 needs a larger `encoder_cache_num_blocks` (each packed request reserves up to 4 encoder blocks).
+- Packing is for short requests; requests whose prompts together exceed the token budget (1,024 here) run as before.
+
 ## Long audio, other languages, streaming output
 
 - **Audio longer than 30 s** works two ways. Either send the whole file (vLLM splits it at an energy minimum with
