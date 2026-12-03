@@ -139,6 +139,27 @@ outputs are the same as before.
 export VLLM_NEURON_MAX_PREFILLS_PER_BATCH=16 VLLM_NEURON_PACK_MULTIMODAL=1 VLLM_NEURON_PACKED_PREFILL_MAX_TOKENS=256
 ```
 
+### Full command for short clips (LNC=1, 8 replicas, FP8 KV, packed prefill)
+
+The LNC=1 command above with the packing variables and the short-clip buckets, written out in full. This is the
+command behind the 511-512 req/s row below (2 s clips).
+
+```bash
+source vllm-neuron/qwen3_asr/setup_champion.sh $PWD/nki-library   # OMP_NUM_THREADS=1, UNSAFE_FP8FNCAST=1, low-latency completion off
+export NEURON_LOGICAL_NC_CONFIG=1 VLLM_NEURON_RESERVED_HEADROOM_GIB=2 VLLM_NEURON_DISABLE_PARALLEL_TRACE=1
+export VLLM_NEURON_MAX_PREFILLS_PER_BATCH=16 VLLM_NEURON_PACK_MULTIMODAL=1 VLLM_NEURON_PACKED_PREFILL_MAX_TOKENS=256
+vllm serve Qwen/Qwen3-ASR-1.7B --tensor-parallel-size 1 --data-parallel-size 8 --max-num-seqs 48 \
+  --kv-cache-dtype fp8_e4m3 --max-model-len 1024 --max-num-batched-tokens 1024 --no-enable-prefix-caching --dtype bfloat16 \
+  --additional-config '{"neuron_config":{"quantization":"bf16","num_batched_tokens_buckets":[128,256,512,1024],"num_seqs_buckets":[1,2,4,8,16,32,48],"decode_context_length_buckets":[256,512],"fp8_packed_kv":true,"on_device_sampling_config":{"all_greedy":true}},"encoder_neuron_config":{"num_encoder_input_buckets":[1,2,4],"encoder_attention_block_size":128,"dp_size":1,"encoder_cache_num_blocks":192}}'
+```
+
+- This is the exact configuration that was measured.
+- `"encoder_cache_num_blocks":192` sizes the on-device audio cache. Each packed request reserves up to 4 blocks, so
+  `VLLM_NEURON_MAX_PREFILLS_PER_BATCH` above 32 needs more. Packing was not tested without this setting.
+- `"on_device_sampling_config":{"all_greedy":true}` samples greedily on the device (the measured runs used
+  temperature 0). Remove it if requests need temperature > 0.
+- The benchmark also passed `--mm-processor-cache-gb 0`, because it repeats the same clips. Live audio does not need it.
+
 `VLLM_NEURON_PACKED_PREFILL_MAX_TOKENS=256` packs only short prompts (prompt = 13 + 13 x seconds tokens, so up to about
 18 s of audio in total per step). Longer prompts run one per step as before. A larger budget also packs 30 s clips in
 pairs, which is slower (1024: -8 % at 30 s).

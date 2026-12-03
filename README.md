@@ -6,9 +6,13 @@ The vLLM Neuron plugin is the recommended serving solution for large language mo
 
 ## Qwen3-ASR on this branch
 
-This branch adds Qwen3-ASR fixes and serving settings; see [QWEN3_ASR_FIXES.md](QWEN3_ASR_FIXES.md). For the
-highest throughput on one trn2.3xlarge, use the full LNC=1 command in
-[Full command for the highest-throughput layout](QWEN3_ASR_FIXES.md#full-command-for-the-highest-throughput-layout-lnc1-8-replicas-fp8-kv).
+This branch adds Qwen3-ASR fixes and serving settings; see [QWEN3_ASR_FIXES.md](QWEN3_ASR_FIXES.md). Full
+commands for one trn2.3xlarge:
+
+- Highest throughput (any clip length):
+  [Full command for the highest-throughput layout](QWEN3_ASR_FIXES.md#full-command-for-the-highest-throughput-layout-lnc1-8-replicas-fp8-kv).
+- Short clips (up to about 10 s; adds packed prefill, 2 s clips +60 %):
+  [Full command for short clips](QWEN3_ASR_FIXES.md#full-command-for-short-clips-lnc1-8-replicas-fp8-kv-packed-prefill).
 
 ## Installation
 
