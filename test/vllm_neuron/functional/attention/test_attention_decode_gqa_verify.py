@@ -30,9 +30,6 @@ from vllm_neuron.envs import get_compile_backend_name  # noqa: E402
 from vllm_neuron.functional.attention.attention_decode_mask import (  # noqa: E402
     gen_attention_decode_mask,
 )
-from vllm_neuron.model.qwen3_vl.utils.decode_kv import (  # noqa: E402
-    build_per_head_block_table,
-)
 
 
 def _has_device():
@@ -75,7 +72,14 @@ def test_gqa_verify_matches_reference(H, q_heads, kv_heads, B, S, num_blocks):
     table = (torch.arange(B * num_blocks, dtype=torch.int32) + 1).view(B, num_blocks)
     pos = (torch.arange(S) + s_ctx // 2).repeat(B).view(1, B * S).float()
     mask = gen_attention_decode_mask(
-        pos_ids=pos, bs=B, q_head=q_heads, s_active=S, s_prior=s_ctx, block_len=bl, **_MASK_KW
+        pos_ids=pos,
+        bs=B,
+        q_head=q_heads,
+        s_active=S,
+        s_prior=s_ctx,
+        block_len=bl,
+        kv_heads=kv_heads,
+        **_MASK_KW,
     )
     ref, _, _ = ad._torch_attention_decode_impl(
         X=X, W_qkv=W, K_cache=K, V_cache=V, active_blocks_table=table, attention_mask=mask
@@ -87,7 +91,8 @@ def test_gqa_verify_matches_reference(H, q_heads, kv_heads, B, S, num_blocks):
         W_qkv=W.to(dev),
         K_cache=K.to(dev),
         V_cache=V.to(dev),
-        active_blocks_table=build_per_head_block_table(table, kv_heads).to(dev),
+        # The shared 2D table: attention_decode builds the kernel's per-head one.
+        active_blocks_table=table.to(dev),
         attention_mask=mask.to(dev),
         update_cache=False,
     )[0].cpu()
