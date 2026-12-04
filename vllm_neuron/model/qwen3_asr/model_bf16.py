@@ -1296,6 +1296,77 @@ class Qwen3ASRForConditionalGeneration(nn.Module, SupportsEncoderWarmup):
         mm_hashes: list[str] | None = None,
         **kwargs,
     ) -> None:
+        """Encode audio clips into the on-device cache, in groups that fit one encoder bucket.
+
+        With multimodal packed prefill (VLLM_NEURON_PACK_MULTIMODAL) one step can carry the
+        clips of several requests. Their blocks together can exceed the largest
+        ``num_encoder_input_buckets`` entry, so the clips are split, in order, into groups
+        whose blocks fit the largest bucket, and each group runs one encoder call. With one
+        clip per call (no packing) this is the same single call as before.
+        """
+        if input_audio_features is None or mm_hashes is None or len(mm_hashes) <= 1:
+            return self._embed_multimodal_group(
+                input_audio_features, audio_feature_lengths, feature_attention_mask,
+                encoder_cache, mm_hashes, **kwargs,
+            )
+        if audio_feature_lengths is not None:
+            lens = [int(v) for v in audio_feature_lengths.flatten().tolist()]
+        elif feature_attention_mask is not None:
+            lens = [int(v) for v in feature_attention_mask.sum(-1).tolist()]
+        else:
+            return self._embed_multimodal_group(
+                input_audio_features, audio_feature_lengths, feature_attention_mask,
+                encoder_cache, mm_hashes, **kwargs,
+            )
+        ac = self.config.audio_config
+        anc = ac.neuron_config
+        max_blocks = max(anc.num_encoder_input_buckets)
+
+        def clip_blocks(mel_len: int) -> int:
+            return plan_audio_blocks(
+                [mel_len], block_size=anc.encoder_attention_block_size,
+                window_tokens=ac.window_tokens, n_window=ac.n_window,
+                n_window_infer=ac.n_window_infer, one_item_per_block=True, dp_size=1,
+            ).min_blocks
+
+        groups: list[list[int]] = []
+        used = 0
+        for i, n in enumerate(lens):
+            b = clip_blocks(n)
+            if groups and used + b <= max_blocks:
+                groups[-1].append(i)
+                used += b
+            else:
+                groups.append([i])
+                used = b
+        if len(groups) == 1:
+            return self._embed_multimodal_group(
+                input_audio_features, audio_feature_lengths, feature_attention_mask,
+                encoder_cache, mm_hashes, **kwargs,
+            )
+        offsets = [0]
+        for n in lens:
+            offsets.append(offsets[-1] + n)
+        for g in groups:
+            lo, hi = offsets[g[0]], offsets[g[-1] + 1]
+            self._embed_multimodal_group(
+                input_audio_features[:, lo:hi],
+                torch.tensor([lens[i] for i in g], dtype=torch.long),
+                None,
+                encoder_cache,
+                [mm_hashes[i] for i in g],
+                **kwargs,
+            )
+
+    def _embed_multimodal_group(
+        self,
+        input_audio_features: torch.Tensor | None = None,
+        audio_feature_lengths: torch.Tensor | None = None,
+        feature_attention_mask: torch.Tensor | None = None,
+        encoder_cache=None,
+        mm_hashes: list[str] | None = None,
+        **kwargs,
+    ) -> None:
         """Encode audio clips and allocate+write into the on-device cache.
 
         The runner groups mm_kwargs by modality, so one call carries only audio items.
