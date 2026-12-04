@@ -166,6 +166,21 @@ class NeuronScheduler(Scheduler):
         self.max_model_len = vllm_config.model_config.max_model_len
         self.model_name = vllm_config.model_config.model
         self._align_cut_prefill_chunks = self._needs_chunk_alignment(vllm_config)
+        # Without segmented prefill, a prefill attends only the tokens of its own
+        # step, so the scheduler must never split a prompt. See
+        # _try_schedule_encoder_inputs.
+        self._single_shot_prefill = self._is_single_shot_prefill(vllm_config)
+        if (
+            self._single_shot_prefill
+            and vllm_config.scheduler_config.long_prefill_token_threshold > 0
+        ):
+            logger.warning(
+                "long_prefill_token_threshold=%d splits prompts into chunks, but "
+                "segmented prefill is off, so a later chunk cannot attend the "
+                "earlier ones and the output is wrong. Set kv_segment_size_buckets "
+                "in neuron_config, or unset long_prefill_token_threshold.",
+                vllm_config.scheduler_config.long_prefill_token_threshold,
+            )
 
         self._instrument_encoder_cache_manager()
         self._cap_encoder_budget_to_bucket(vllm_config)
@@ -798,6 +813,10 @@ class NeuronScheduler(Scheduler):
             encoder_compute_budget,
             shift_computed_tokens,
         )
+        if self._single_shot_prefill:
+            return self._defer_split_single_shot_prompt(
+                request, num_computed_tokens, num_new_tokens, encoder_compute_budget, result
+            )
         if not self._align_cut_prefill_chunks:
             return result
         extra_budget = 0
@@ -913,6 +932,62 @@ class NeuronScheduler(Scheduler):
             model_config.max_model_len,
             vllm_config.cache_config.cache_dtype,
         )
+
+    @staticmethod
+    def _is_single_shot_prefill(vllm_config: "VllmConfig") -> bool:
+        """Return True if every prompt must prefill in one step.
+
+        Without segmented prefill (the model runner's choice, mirrored by
+        ``segmented_prefill_enabled``), a prefill step attends only its own
+        tokens. An encoder-only engine runs no prefill.
+        """
+        model_config = vllm_config.model_config
+        multimodal_config = getattr(model_config, "multimodal_config", None)
+        if getattr(multimodal_config, "mm_encoder_only", False):
+            return False
+        from vllm_neuron.utils.bucket_utils import segmented_prefill_enabled
+
+        return not segmented_prefill_enabled(
+            (vllm_config.additional_config or {}).get("neuron_config") or {},
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            model_config.max_model_len,
+            vllm_config.cache_config.cache_dtype,
+        )
+
+    def _defer_split_single_shot_prompt(
+        self,
+        request: Request,
+        num_computed_tokens: int,
+        num_new_tokens: int,
+        encoder_compute_budget: int,
+        result: tuple,
+    ) -> tuple:
+        """Defer a prompt instead of splitting it when prefill is single-shot.
+
+        When the encoder cache or the encoder budget cannot take a multimodal
+        item yet, upstream schedules only the text tokens in front of it, and
+        the rest of the prompt runs as a second chunk. Without segmented
+        prefill, that second chunk attends only its own tokens, so the request
+        decodes from a corrupted context (Model Runner V2 refuses the chunk).
+        Schedule nothing for the request this step; it runs whole once the
+        cache has room.
+        """
+        scheduled_tokens = result[1]
+        if (
+            0 < scheduled_tokens < num_new_tokens
+            and num_computed_tokens + num_new_tokens >= request.num_prompt_tokens
+            and num_computed_tokens < request.num_prompt_tokens
+        ):
+            logger.debug(
+                "Deferring prefill of request %s: the encoder cache cannot take its "
+                "multimodal input yet, and splitting the prompt needs segmented "
+                "prefill (%d of %d tokens would be scheduled).",
+                request.request_id,
+                scheduled_tokens,
+                num_new_tokens,
+            )
+            return ([], 0, encoder_compute_budget, *([[]] * (len(result) - 3)))
+        return result
 
     def _can_end_chunk_at(self, request: Request, cut_item: int, aligned: int) -> bool:
         """Return True if a prefill chunk can end at ``aligned`` and still progress.
