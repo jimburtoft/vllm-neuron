@@ -75,7 +75,7 @@ _TABLES_DEINT_ARITH = os.environ.get("VLLM_NEURON_GEMMA4_MOE_ITEMLOOP_DEINT_ARIT
 _TABLES_ONE_GATHER = os.environ.get("VLLM_NEURON_GEMMA4_MOE_ITEMLOOP_ONE_GATHER", "0") == "1"
 _TABLES_ONEHOT = os.environ.get("VLLM_NEURON_GEMMA4_MOE_ITEMLOOP_TABLES_ONEHOT", "0") == "1"
 _TABLES_INDEX_COPY = os.environ.get("VLLM_NEURON_GEMMA4_MOE_ITEMLOOP_TABLES_INDEX_COPY", "0") == "1"
-# Kernel options (profile-driven, task 020): trips per loop iteration, gate_up
+# Kernel options (profile-driven): trips per loop iteration, gate_up
 # DMA pieces per item, and role B's loads on the Activation DMA queue.
 _UNROLL = int(os.environ.get("VLLM_NEURON_GEMMA4_MOE_ITEMLOOP_UNROLL", "2"))
 _GU_SPLIT = int(os.environ.get("VLLM_NEURON_GEMMA4_MOE_ITEMLOOP_GU_SPLIT", "2"))

@@ -231,7 +231,7 @@ class TestPolicyChoice:
         assert COST.choose(s, 10) == 15
 
     def test_cost_middle_acceptance(self):
-        """tau about 5: the cost model prefers 7 over 15 (measured 013 regime)."""
+        """tau about 5: the cost model prefers 7 over 15 (a measured regime)."""
         s = COST.new_state()
         s.steps = 1
         s.cond_accept = [0.8] * 15

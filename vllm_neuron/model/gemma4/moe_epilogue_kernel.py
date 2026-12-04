@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Fused Gemma4 MoE-layer decode epilogue (Task 058).
+"""Fused Gemma4 MoE-layer decode epilogue.
 
     d, m = both[:, :H], both[:, H:]                     # all-reduced dense / MoE partials
     t    = rms(d) * w1 + rms(m) * w2                    # post_feedforward_layernorm_1 / _2

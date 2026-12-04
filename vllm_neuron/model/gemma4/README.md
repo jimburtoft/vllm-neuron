@@ -68,8 +68,7 @@ pattern is read from the checkpoint's `layer_types` list, not assumed.
 
 ### Quick start
 
-The 31B example scripts and the model recipe come from the 31B branch. They are
-not on `neuron-staging` yet. For E4B, see [Gemma4 E4B](#gemma4-e4b).
+The 31B example scripts and the model recipe are not in a release yet. For E4B, see [Gemma4 E4B](#gemma4-e4b).
 
 ```bash
 python examples/vllm_neuron/models/gemma4/run.py \
@@ -292,8 +291,7 @@ test/models/gemma4/gemma4_e4b/bf16/e2e/
 └── test_logits.py                    # Gemma4-E4B logit validation, TP 1 and 2
 ```
 
-The Gemma4-31B tests below come from the 31B branch. They are not on
-`neuron-staging` yet.
+The Gemma4-31B tests below are not in a release yet.
 
 ```text
 test/models/gemma4/gemma4_31b/bf16/
@@ -471,7 +469,7 @@ vllm serve google/gemma-4-E4B-it \
 | Check | TP 1 | TP 2 |
 |-------|------|------|
 | Logit test, online seq1024 (`agg_sigma_ratio`, gate 1.25) | 0.97, pass | 0.96, pass |
-| Teacher-forced E2E vs HF fp32 (Step 11, 3 prompts x 32 tokens) | not run | 96/96 tokens |
+| Teacher-forced E2E vs HF fp32 (3 prompts x 32 tokens) | not run | 96/96 tokens |
 | Greedy chat prompts vs HF fp32 | 8 x 64 tokens: all identical | 8 x 128 tokens: 5 identical; 3 differ at a near-tie (fp32 gap 0.001 to 0.027, bf16 noise 0.38 to 0.51) |
 | Component equivalence (28 tests, CPU) | R = 1.000 (max 1.0004) | |
 | Prefix caching | | 2752 of 2784 prompt tokens hit on a repeat; repeat output identical |

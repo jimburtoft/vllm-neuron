@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Gather rows of a KV cache by row index (Task 037 B, packed-K pair read).
+"""Gather rows of a KV cache by row index (packed-K pair read).
 
 Same function as vllm_neuron._kernels.state_cache.recurrent_state_rows.read_rows,
 but SBUF tiles are auto-allocated: the state-cache kernel pins its buffers at a
@@ -57,7 +57,7 @@ def kv_pair_read(cache: torch.Tensor, row_index: torch.Tensor, width: int) -> to
 
 
 # ---------------------------------------------------------------------------
-# Packed-K decode write as ONE aliased NKI call (Task 037 B, round 3).
+# Packed-K decode write as ONE aliased NKI call.
 # Any XLA-side read or scatter of the pooled K buffer next to the attention
 # NKI calls made neuronx-cc copy the whole pool (126.9 MB) once per global
 # layer. Here the pair rows are read, merged and written inside one kernel

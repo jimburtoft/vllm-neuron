@@ -34,10 +34,10 @@ from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
 from vllm_neuron.utils.dtype_utils import FP8_CLAMP_MAX
 
 _FP8_KV_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
-# Task 059: sliding draft layers read only their window's block frame
+# Sliding draft layers read only their window's block frame
 # (VLLM_NEURON_DFLASH_SWA_TRIM=1); off by default.
 _DFLASH_SWA_TRIM = os.environ.get("VLLM_NEURON_DFLASH_SWA_TRIM", "0") == "1"
-# Task 059: LM head + argmax only on the verified draft rows (exact).
+# LM head + argmax only on the verified draft rows (exact).
 _DFLASH_TRIM_HEAD = os.environ.get("VLLM_NEURON_DFLASH_TRIM_HEAD", "0") == "1"
 # Headroom over the analytic |K| / |V| bounds (bf16 rounding of the normed inputs).
 _FP8_KV_BOUND_MARGIN = 1.125
@@ -272,7 +272,7 @@ class DFlashQwen3Model(nn.Module):
                 window = mode[0]
                 meta = layer0_meta
                 if window is not None and _DFLASH_SWA_TRIM:
-                    # Task 059: a sliding layer reads only the frame of blocks
+                    # A sliding layer reads only the frame of blocks
                     # that holds (p - window, p] of its queries, as the target's
                     # SWA decode does, instead of the full context bucket.
                     if window not in trimmed:
@@ -837,7 +837,7 @@ class DFlashQwen3ForCausalLM(nn.Module):
             per_layer["slot_mapping"] = block_slot_mapping
 
         # Used during sampling to select only draft positions from the block output.
-        # Task 059 (VLLM_NEURON_DFLASH_TRIM_HEAD=1): only the num_drafts verified
+        # With VLLM_NEURON_DFLASH_TRIM_HEAD=1, only the num_drafts verified
         # rows go through the LM head and argmax (both row-wise, so the kept
         # drafts are the same tokens); the rest of the block still runs.
         n_keep = num_drafts if (_DFLASH_TRIM_HEAD and num_drafts < block_len - 1) else block_len - 1

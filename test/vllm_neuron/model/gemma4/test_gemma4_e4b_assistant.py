@@ -121,7 +121,7 @@ def _vllm_masks(shared):
     HF's assistant builds its sliding mask with sliding_window_bidirectional_overlay,
     which is inclusive (|q - kv| <= W), so it attends W + 1 keys. Its own causal
     sliding window, the target, upstream vLLM and this port attend W keys. The
-    reference follows vLLM, which is the GPU baseline of the port.
+    reference follows the vLLM reference implementation.
     """
     kv_len = shared["sliding_attention"][0].shape[2]
     window = TARGET.sliding_window

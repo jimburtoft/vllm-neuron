@@ -1288,7 +1288,7 @@ def _apply_neuron_policy_patch(vllm_config_cls: type) -> None:
 def _allow_mixed_dflash_drafts_on_v1(vllm_config_cls: type) -> None:
     """Accept a DFlash draft with mixed sliding and full layers on Model Runner V1.
 
-    Upstream vLLM rejects these drafts on V1, because its GPU draft needs one
+    Upstream vLLM rejects these drafts on V1, because its draft needs one
     KV-cache group per attention type, which only V2 has. The Neuron DFlash
     draft keeps one full-length KV cache for every layer and applies each
     layer's sliding window in its attention mask

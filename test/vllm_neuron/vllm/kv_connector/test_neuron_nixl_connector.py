@@ -938,7 +938,7 @@ class TestHandshakeValidation:
 
 class TestEmptyLocalRead:
     def _worker_for_empty_local(self):
-        # Our production DI topology: P_TP4 -> D_TP8, head_ratio=2, DCP=1.
+        # A typical DI topology: P_TP4 -> D_TP8, head_ratio=2, DCP=1.
         worker = _build_worker(0, D_TP=8, D_DCP=1, P_TP=4, P_DCP=1)
         _do_handshake(worker, P_TP=4, P_DCP=1)
         return worker
@@ -1111,7 +1111,7 @@ class TestZeroReadDcpRankCompletion:
 # Front-aligning would load the cached prefix's KV into the tail slots so decode
 # attends the wrong tokens (regurgitates a shared few-shot exemplar instead of
 # answering the real question). Must match upstream _apply_prefix_caching's
-# ``remote[-num_local:]`` end-trim. Regression guard for P460501307.
+# ``remote[-num_local:]`` end-trim. Regression guard for that front-alignment issue.
 # ═══════════════════════════════════════════════════════════════════════════
 
 

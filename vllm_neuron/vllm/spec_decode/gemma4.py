@@ -15,7 +15,7 @@ Mirrors ``EagleProposer`` but for the Gemma4 Multi-Token-Prediction draft head
   single group, so ``validate_same_kv_cache_group`` is relaxed to a per-layer
   type-match.
 - The drafter's input embedding is the **target's** backbone-dim embedding
-  (shared post-load), matching the GPU ``Gemma4MTP.embed_input_ids``.
+  (shared post-load), matching upstream vLLM ``Gemma4MTP.embed_input_ids``.
 """
 
 import contextlib
@@ -112,7 +112,7 @@ class Gemma4Proposer(SpecProposer):
 
     def _setup_kv_sharing(self) -> None:
         """Map each draft layer to the last non-KV-shared TARGET layer of the
-        same attention type (mirrors GPU ``_setup_gemma4_kv_sharing``).
+        same attention type (mirrors upstream vLLM ``_setup_gemma4_kv_sharing``).
 
         Populates ``self._kv_share_map`` and the drafter's ``_kv_share_map`` so
         ``bind_kv_cache`` can alias the target's cache tensors.
@@ -144,7 +144,7 @@ class Gemma4Proposer(SpecProposer):
     def _share_target_embedding(self, target_model: nn.Module) -> None:
         """Wire the TARGET's backbone-dim embedding into the drafter as the
         input embedding, plus the sqrt(backbone_hidden) normalizer. Mirrors the
-        GPU base proposer's _maybe_share_embeddings + Gemma4MTP.embed_input_ids.
+        upstream vLLM base proposer's _maybe_share_embeddings + Gemma4MTP.embed_input_ids.
         """
         inner = getattr(target_model, "model", target_model)
         target_embed = getattr(inner, "embed_tokens", None)

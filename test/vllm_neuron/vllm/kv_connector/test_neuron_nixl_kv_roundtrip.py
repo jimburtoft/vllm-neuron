@@ -19,7 +19,7 @@ pairing) end to end. It does NOT exercise real NIXL RDMA — a bug strictly insi
 runtime/RDMA layer (below `make_prepped_xfer`) is out of reach here. It DOES catch
 any mismatch in what the connector tells NIXL to move.
 
-Validation methodology (mirrors the reviewer's guidance): first prove the harness on
+Validation methodology: first prove the harness on
 the KNOWN-GOOD standard per-layer (non-GK, non-stacked) registration; only then apply
 the same harness to the GK stacked per-buffer registration.
 """

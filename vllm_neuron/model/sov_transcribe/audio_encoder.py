@@ -66,7 +66,8 @@ def gelu(x: torch.Tensor) -> torch.Tensor:
 
     With ``VLLM_NEURON_SOV_TRANSCRIBE_FP32_GELU`` the GELU is computed in fp32 and
     the result is cast back to the input dtype. In bf16, ``1 + erf(x)`` loses
-    most of its digits for x below approximately -2 (the Qwen3-ASR fix #5183).
+    most of its digits for x below approximately -2 (the same fp32 GELU fix as the Qwen3-ASR
+    audio encoder).
     """
     if envs.VLLM_NEURON_SOV_TRANSCRIBE_FP32_GELU:
         xf = x.float()

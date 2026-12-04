@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Gemma4-E4B-it BF16 End-to-End Logit Validation Tests.
 
-Follows the Gemma4-31B test (feat/gemma4-neuron-staging) and the start_server /
+Follows the Gemma4-31B test and the start_server /
 get_goldens_with_cache / multi_prompt_logit_validation pattern of the other
 dense models.
 

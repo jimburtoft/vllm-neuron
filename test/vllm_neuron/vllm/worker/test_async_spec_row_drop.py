@@ -529,7 +529,7 @@ def _device_op_guard():
 class TestPlaceholderRowDeviceOps:
     """The placeholder row must use only ops that the Neuron device supports.
 
-    CI run 39846163293 failed on the device in each row-drop arm.
+    A device run failed in each row-drop arm.
     ``first.repeat(1 + n_draft)`` on the device of the cached rows raised
     "Expected self.is_contiguous() to be true". The CPU tests passed because
     every tensor was on the CPU.

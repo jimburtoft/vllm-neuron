@@ -134,7 +134,7 @@ SWA_BATCH_SHARD_SPRIOR_MAX = 2048
 # per launch; the model falls back to the unfused kernel above it.
 FUSED_OPROJ_MAX_ROWS = 128
 
-# Task 058: fused decode epilogue of the MoE layers (VLLM_NEURON_GEMMA4_MOE_EPILOGUE_KERNEL=1).
+# Fused decode epilogue of the MoE layers (VLLM_NEURON_GEMMA4_MOE_EPILOGUE_KERNEL=1).
 MOE_EPILOGUE_KERNEL = os.environ.get("VLLM_NEURON_GEMMA4_MOE_EPILOGUE_KERNEL", "0") == "1"
 _MOE_EPI_WRAPPED = None
 if MOE_EPILOGUE_KERNEL:
@@ -167,7 +167,7 @@ if DECODE_NORM_KERNEL:
 
 
 def _decode_rmsnorm(norm, x, out_cols=0):
-    """Decode RMSNorm on the NKI kernel (Task 058); torch Gemma4RMSNorm otherwise."""
+    """Decode RMSNorm on the NKI kernel; torch Gemma4RMSNorm otherwise."""
     if not (DECODE_NORM_KERNEL and x.dim() == 2 and can_run_kernel(x)):
         y = norm(x)
         if out_cols and out_cols > y.shape[-1]:
@@ -451,7 +451,7 @@ class Gemma4Attention(nn.Module):
             rows.reshape(-1, canon_dim),
         )
 
-    # Task 037 B: packed FP8 K cache (VLLM_NEURON_GEMMA4_FP8_PACKED_K=1). Each
+    # Packed FP8 K cache (VLLM_NEURON_GEMMA4_FP8_PACKED_K=1). Each
     # (block, head) slab of block_len x head_dim fp8 bytes is stored as
     # [block_len // 2, head_dim, 2]: positions 2p and 2p+1 interleaved per channel,
     # the layout nkilib attention_tkg reads with fp8_packed=True (one DMA transpose
@@ -629,7 +629,7 @@ class Gemma4Attention(nn.Module):
         _, d1, d2, _ = cache.shape
         flat = (idx[0] * d1 + idx[1]) * d2 + idx[2]
         # Pass the bound cache itself: a dtype view of a pooled buffer as an
-        # NKI operand makes neuronx-cc copy the whole buffer (Task 025).
+        # NKI operand makes neuronx-cc copy the whole buffer.
         _rd = (
             kv_pair_read
             if os.environ.get("VLLM_NEURON_GEMMA4_PACKED_K_READ", "own") == "own"
@@ -638,7 +638,7 @@ class Gemma4Attention(nn.Module):
         old = (
             # Same operand shape as the attention call ([rows, block, dim]):
             # differently shaped operands of one pooled buffer make neuronx-cc
-            # copy the whole buffer per call (Task 025).
+            # copy the whole buffer per call.
             _rd(cache.reshape(-1, d2, cdim), flat, width=cdim)
             .view(u8)
             .reshape(n, d, 2)
@@ -1810,7 +1810,7 @@ class Gemma4Attention(nn.Module):
         # Step 6: Generate attention mask
         q_heads_per_kv = self.num_key_value_groups
         pos_ids = positions.view(1, B * S_decode)
-        # ARM B (SWA mask-offset fix). The runner trims the SWA decode block table to
+        # SWA mask-offset fix. The runner trims the SWA decode block table to
         # the last `num_swa_blocks` blocks, so prior slot `i` in the kernel's frame is
         # ABSOLUTE position `i + swa_kv_pos_offset`. The kernel builds its prior mask as
         # `iota < rope_pos_ids` with `iota` frame-local and `pos_ids` absolute, so
@@ -1842,7 +1842,7 @@ class Gemma4Attention(nn.Module):
         # and no [s_prior,B,H,s_active] mask tensor in HBM.
         attention_mask = None
         pregen = os.environ.get("VLLM_NEURON_GEMMA4_PREGEN_MASK", "0") == "1"
-        # Task 063: the dynamic-FA early exit (max_context_len) needs the in-kernel
+        # The dynamic-FA early exit (max_context_len) needs the in-kernel
         # (append) mask, so it cannot share the pre-generated mask. FA_DYNAMIC=global
         # keeps pregen on the SWA layers and puts the full-attention layers on the
         # append path so they can take FA tiling + the early exit, which measured
@@ -2059,7 +2059,7 @@ class Gemma4Attention(nn.Module):
                     k_cache = self.k_cache
                     v_cache = self.v_cache
 
-                # Task 063: max_context_len = max frame-local position + s_active across
+                # max_context_len = max frame-local position + s_active across
                 # the batch, as an int32 [1, 1] device tensor. The FA tile loop then runs
                 # ceil(mcl / tile) tiles instead of every tile of the bucket.
                 _mcl = None
@@ -2082,7 +2082,7 @@ class Gemma4Attention(nn.Module):
                     d_head=self.head_dim,
                     block_len=block_size,
                     softmax_scale=softmax_scale,
-                    # ARM B: the kernel's internal prior mask is `iota < rope_pos_ids` with
+                    # SWA mask-offset fix: the kernel's internal prior mask is `iota < rope_pos_ids` with
                     # iota in the TRIMMED frame, so it must receive the frame-local
                     # positions. RoPE was already applied at Step 4 on the ABSOLUTE
                     # positions and the kernel runs with fuse_rope=False, so despite the
@@ -2341,7 +2341,7 @@ def _moe_cte_block_size(num_tokens: int) -> int:
         return MOE_CTE_BLOCK_SIZE
     if num_tokens <= _MOE_CTE_SMALL_BLOCK_MAX_TOKENS:
         return 128
-    # Task 058: large prefills (mean routed tokens per expert = T * top_k / E,
+    # Large prefills (mean routed tokens per expert = T * top_k / E,
     # 512 at T 8192) can use bigger blocks (fewer block iterations).
     if _MOE_CTE_LARGE_BLOCK and num_tokens >= _MOE_CTE_LARGE_BLOCK_MIN_TOKENS:
         return _MOE_CTE_LARGE_BLOCK
@@ -2383,7 +2383,7 @@ MOE_ROUTED_ZERO_PAD = os.environ.get("VLLM_NEURON_GEMMA4_MOE_ROUTED_ZERO_PAD", "
 # also runs the dedup kernel in the same graph and takes its output for the
 # whole step when any expert overflows (static graph: the dedup call runs every
 # step, so a guarded routed layer costs routed + dedup). It keeps the default
-# exact; a throughput arm that sets GUARD=0 (the 050 recipe) accepts the drop
+# exact; a throughput config that sets GUARD=0 accepts the drop
 # risk for steps where one expert gets more than NP rows (duplicate real rows).
 # The two other exact settings: OVERFLOW_PASSES >= 1 (second kernel call), or
 # NP_MAX/NP_MIN >= the step's rows.
@@ -3557,7 +3557,7 @@ class Gemma4DecoderLayer(nn.Module):
                 return_both=fused_epi,
             )
             if fused_epi:
-                # Task 058: post_ff_1/_2 norms, their sum, post_ff norm, residual add
+                # Fused epilogue: post_ff_1/_2 norms, their sum, post_ff norm, residual add
                 # and layer_scalar in one NKI kernel (was ~10 Vector/ACT passes).
                 return _moe_epilogue(
                     hidden_states.to(residual.dtype),
@@ -3966,7 +3966,7 @@ class Gemma4ForCausalLM(nn.Module, SupportsEagle3):
         # with an all_gather(dim=1) instead of forcing gather_output=True upstream.
         #
         # E-variants (per-layer inputs) use the gathered path unless the flag is set
-        # explicitly. On neuron-staging, the sharded path gives wrong tokens for
+        # explicitly. The sharded path gives wrong tokens for
         # Gemma4-E4B at TP 2 (131072-wide shards): a decode step after the first
         # token gives <unused1> loops. The gathered path gives the HF tokens.
         _explicit = envs.is_set("VLLM_NEURON_GEMMA4_SHARDED_SAMPLER")

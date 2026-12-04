@@ -14,7 +14,7 @@ import nki.language as nl
 import torch
 from torch import Tensor
 
-# ToT migration: use the nkilib core attention_tkg kernel (+ its utils/allocator)
+# Use the nkilib core attention_tkg kernel (+ its utils/allocator)
 # instead of the pre-branch vendored copy under vllm_neuron.nki.kernels. The core
 # kernel is the upstream of that vendored fork; the only functional delta is that
 # it has NO `lse_out` param (the vendored copy added one for the split-KV /
@@ -32,7 +32,7 @@ _BHSD = _os.environ.get("NKILIB_ATTN_TKG_BHSD", "0") == "1"
 _BHSD_MIN_D = int(_os.environ.get("NKILIB_ATTN_TKG_BHSD_MIN_D", "256"))
 
 if _os.environ.get("NKILIB_ATTN_TKG_GROUP_KTP", "0") == "1":
-    # Task 037 A: vendored attention_tkg with batched K-transpose PSUM eviction.
+    # Vendored attention_tkg with batched K-transpose PSUM eviction.
     attention_tkg = _attention_tkg_vendored
 else:
     from nkilib.core.attention.attention_tkg import attention_tkg
@@ -103,7 +103,7 @@ def _attention_tkg_raw_kernel(
         k_cache = k_cache.reshape((n_blocks, block_len, d_head))
         v_cache = v_cache.reshape((n_blocks, block_len, d_head))
     if fp8_packed:
-        # Task 037 B: packed FP8 K, [blocks, block_len // 2, d_head, 2] (same bytes).
+        # Packed FP8 K, [blocks, block_len // 2, d_head, 2] (same bytes).
         k_cache = k_cache.reshape((k_cache.shape[0], block_len // 2, d_head, 2))
 
     sbm = SbufManager(
@@ -141,7 +141,7 @@ def _attention_tkg_raw_kernel(
         )
 
     # Allocate output in HBM (returned as kernel output, not input mutation)
-    # Task 057 (NKILIB_ATTN_TKG_BHSD=1, verify s_active > 1, d_head 512): the vendored kernel
+    # BHSD store (NKILIB_ATTN_TKG_BHSD=1, verify s_active > 1, d_head 512): the vendored kernel
     # stores [B, H, S, d] rows (d contiguous) instead of the 2-byte-strided
     # [B, H, d, S] store; the torch wrapper returns a [B, H, d, S] view.
     bhsd = _BHSD and s_active > 1 and d_head >= _BHSD_MIN_D
@@ -176,7 +176,7 @@ def _attention_tkg_raw_kernel(
         fp8_packed=bool(fp8_packed),
     )
 
-    # fp8_packed with d_head > 128 exists only in the vendored copy (Task 037 B).
+    # fp8_packed with d_head > 128 exists only in the vendored copy.
     _attn = _attention_tkg_vendored if (fp8_packed or bhsd) else attention_tkg
     _attn(
         q=q_sb,
@@ -250,7 +250,7 @@ def attention_tkg_raw(
         output: [B, q_head, d_head, s_active]
 
     NOTE: The split-KV / flash-decoding LSE-export path (return_lse) was dropped
-    in the ToT migration — the nkilib core attention_tkg kernel has no lse_out
+    in the move to the nkilib core kernel — the nkilib core attention_tkg kernel has no lse_out
     param, and the balanced Gemma4 config rejected split-KV. Re-add via nkilib if
     flash-decoding is ever revived.
     """
@@ -335,7 +335,7 @@ def attention_tkg_raw(
         # batch / s_prior sharding from nl.num_programs(); when neither applies
         # (bs=1 with a short prior) both programs compute the full result. A grid
         # of 1 inside an LNC=2 graph is rejected by neuronx-cc 2.0.40x
-        # (NCC_EVRF066), which broke every seq<=512 bs=1 logit test in CI.
+        # (NCC_EVRF066), which broke every seq<=512 bs=1 logit test.
         lnc = get_logical_nc_config()
 
         wrapped = wrap_nki(_attention_tkg_raw_kernel)
@@ -359,7 +359,7 @@ def attention_tkg_raw(
             use_pos_id=1 if use_pos_id else 0,
             v_dma_cap=gemma4_v_dma_cap(),
             fp8_packed=1 if fp8_packed else 0,
-            # Task 062: dynamic FA early-exit (nki 0.8). Skips KV tiles past the
+            # Dynamic FA early-exit (nki 0.8). Skips KV tiles past the
             # real max context across the batch. Needs use_pos_id (append mask).
             max_context_len=max_context_len if use_pos_id else None,
         )

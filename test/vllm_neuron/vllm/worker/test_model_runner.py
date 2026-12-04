@@ -5152,8 +5152,8 @@ class TestSegmentedPrefillDefault:
         which broke every config with max_model_len > 8192: the value is clamped
         up to max_model_len, and vLLM requires max_num_batched_tokens >=
         max_model_len when chunked prefill is off, so those configs could not
-        lower it. Configs at 16384 had in fact been running on hardware since
-        #2456, so nothing should be flagged here at all.
+        lower it. Configs at 16384 had in fact been running on hardware already,
+        so nothing should be flagged here at all.
         """
         from vllm_neuron.vllm.worker.neuron_model_runner import NeuronModelRunner
 

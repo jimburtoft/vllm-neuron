@@ -1,6 +1,5 @@
-# Vendored from nkilib.core.attention.attention_tkg (SDK 2.33 staging image
-# plugin-887c35eb, neuronx-cc 2.0.431068) for Task 037 A: batched PSUM eviction of
-# the PE-transposed K prior (NKILIB_ATTN_TKG_GROUP_KTP=1), and Task 037 B: fp8_packed K with
+# Vendored from nkilib.core.attention.attention_tkg (SDK 2.33) for two additions:
+# batched PSUM eviction of the PE-transposed K prior (NKILIB_ATTN_TKG_GROUP_KTP=1), and fp8_packed K with
 # d_head > 128 (one indirect DMA transpose per 128-wide d-tile, MM1 and k_active stitching per
 # d-tile; QK swap stays off). With the env var unset and fp8_packed=False the kernel is the original.
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
@@ -1518,7 +1517,7 @@ def _compute_tile_params(
         (sizeinbytes(atp.k_prior_load_type) == 2)
         and (not atp.is_fp8_kv or cfg.fp8_packed)
         and (cfg.d_head <= 128 or (cfg.fp8_packed and cfg.d_head % 128 == 0))
-    )  # Task 037 B: fp8_packed with d_head > 128 takes one DMA transpose per 128-wide d-tile  # use_dma_transpose may be further disabled in _setup_block_kv_cache for small block_len configs
+    )  # fp8_packed with d_head > 128 takes one DMA transpose per 128-wide d-tile  # use_dma_transpose may be further disabled in _setup_block_kv_cache for small block_len configs
     atp.io_type = q.dtype
     atp.inter_type = nl.float32
     atp.bs_full = cfg.bs
@@ -1583,7 +1582,7 @@ def _compute_tile_params(
 
     # Flash attention parameters
     # Enable FA when s_prior exceeds the tile size threshold
-    # Task 063: nkilib gates FA on s_prior > _FA_TILE_SIZE (8192), which never fires at our
+    # nkilib gates FA on s_prior > _FA_TILE_SIZE (8192), which never fires at our
     # <= 8192 buckets, so neither FA tiling nor the dynamic-FA early exit ever engaged.
     # NKILIB_ATTN_TKG_FA_TILE=<T> lowers both the threshold and the tile to T. Measured on
     # trn2 (d512, block 32, LNC2): 8192/B16 0.644 -> 0.270 ms, 4096/B32 0.797 -> 0.539 ms
@@ -5584,7 +5583,7 @@ def _gather_and_store_output(
                 and out.shape[1] == 1
                 and out.shape[3] == 1
             )
-            # Task 057: out given as [B, H, S_active, d] (d contiguous; the wrapper returns a
+            # BHSD store: out given as [B, H, S_active, d] (d contiguous; the wrapper returns a
             # [B, H, d, S] view). res columns are (b, h, s) b-major; transpose each 128-column
             # chunk to rows (b, h, s) x d and store d-contiguous rows. The [B, H, d, S] store
             # writes 16-byte runs (one descriptor per S run): 237 of 843 us at d 512, B 32.

@@ -957,7 +957,7 @@ class Gemma4AssistantForCausalLM(nn.Module):
 
         Token embedding uses the TARGET's backbone-dim embedding (wired by the
         proposer as ``self.input_embed``), scaled by sqrt(backbone_hidden_size)
-        — matching the GPU ``Gemma4MTP.embed_input_ids``.
+        — matching upstream vLLM ``Gemma4MTP.embed_input_ids``.
         """
         from vllm_neuron.model.llama3.eagle3_model import extract_accepted_tokens
 
@@ -1092,7 +1092,7 @@ class Gemma4AssistantForCausalLM(nn.Module):
         """Alias the TARGET's paged KV cache into each drafter layer.
 
         Each drafter layer maps to the last non-KV-shared TARGET layer of the
-        SAME attention type (mirrors the GPU ``_setup_gemma4_kv_sharing``). The
+        SAME attention type (mirrors upstream vLLM ``_setup_gemma4_kv_sharing``). The
         proposer populates ``self._kv_share_map`` (draft layer idx -> target
         layer name) before calling this. Read-only: the drafter never writes.
         """

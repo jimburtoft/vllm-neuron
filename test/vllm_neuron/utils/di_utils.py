@@ -15,7 +15,7 @@ def detect_di_role(
     """Detect MPI role for xPyD topologies (works for single-node and multi-node).
 
     Single-node MPI: All ranks share the one pod address.
-    Multi-node Kaizen: Discovers the address of each node from the pod hostname.
+    Multi-node: Discovers the address of each node from the pod hostname.
 
     The rank comes from the position of this node in the discovered address
     list, so the rank and the address list are the same fact. ``prefill_ips[0]``

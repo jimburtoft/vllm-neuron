@@ -291,9 +291,10 @@ def test_factory_cache_layout_and_registry():
         SovereignAITranscribeForConditionalGeneration as Factory,
     )
 
-    assert dict(registry.get_model_paths())[
-        "SovereignAITranscribeForConditionalGeneration"
-    ].endswith(":SovereignAITranscribeForConditionalGeneration")
+    assert (
+        dict(registry.get_models())["SovereignAITranscribeForConditionalGeneration"]
+        is Factory
+    )
     assert supports_multimodal(Factory) and supports_transcription(Factory)
     assert hasattr(Factory, "_processor_factory")
     hf = SimpleNamespace(
