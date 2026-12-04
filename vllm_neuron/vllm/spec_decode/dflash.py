@@ -72,22 +72,16 @@ def validate_dflash_config(
 
     Args:
         num_speculative_tokens: Configured drafts per step ``K``.
-        max_num_seqs: Largest number of decode rows per step.
+        max_num_seqs: Largest number of decode rows per step (not limited).
         draft_hf_config: Draft model Hugging Face configuration.
 
     Raises:
-        AssertionError: If one step verifies more than 256 tokens.
         ValueError: If ``K`` differs from the checkpoint's ``block_size - 1``.
     """
-    num_verify_tokens = max_num_seqs * (num_speculative_tokens + 1)
-    # TODO: Remove this guard once the distributed argmax kernel supports
-    # more than 256 verification rows.
-    assert num_verify_tokens <= 256, (
-        "DFlash currently supports at most 256 verification tokens; "
-        f"max_num_seqs={max_num_seqs} with "
-        f"num_speculative_tokens={num_speculative_tokens} would verify "
-        f"{num_verify_tokens} tokens at once"
-    )
+    # No cap on max_num_seqs * (K + 1) verification rows: the distributed argmax
+    # uses torch.max when the rows exceed the NKI kernel limit
+    # (argmax._can_use_nki_max). max_num_seqs is kept for the signature.
+    del max_num_seqs
     checkpoint_block_size = dflash_checkpoint_block_size(draft_hf_config)
     checkpoint_draft_width = checkpoint_block_size - 1
     if num_speculative_tokens != checkpoint_draft_width:
