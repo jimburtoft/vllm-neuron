@@ -3569,9 +3569,17 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
               (block_id * block_size + offset) per batch position, like the KV
               cache slot_mapping. A text position holds num_blocks * block_size.
         """
-        # A packed prefill step (several text prompts) has no multimodal items; the
-        # loop below then fills nothing. Multimodal requests are never packed.
-        assert (
+        # A packed prefill step holds several prompts. Without
+        # VLLM_NEURON_PACK_MULTIMODAL they are text-only; with it, multimodal
+        # requests can share the step. The per-token slot mapping below covers
+        # every request of the step (req_batch_offset), so no window is sized.
+        from vllm_neuron.vllm.core import packed_prefill as _pp
+
+        n_mm = sum(1 for r in req_ids if self.requests[r].mm_features)
+        if n_mm > 1 and not getattr(self, "_logged_mm_pack", False):
+            self._logged_mm_pack = True
+            logger.info("Packed multimodal prefill: %d multimodal requests in one step", n_mm)
+        assert _pp.pack_multimodal() or (
             sum(1 for r in req_ids if self.requests[r].mm_features) <= 1
             and (len(req_ids) == 1 or not any(self.requests[r].mm_features for r in req_ids))
         ), (

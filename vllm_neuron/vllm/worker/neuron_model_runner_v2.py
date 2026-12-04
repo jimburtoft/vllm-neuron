@@ -7572,7 +7572,18 @@ class NeuronModelRunnerV2:
                 # One graph signature for every prefill bucket: a window
                 # without multimodal tokens still passes the operands, with
                 # every row at the sentinel.
-                if num_active:
+                if num_active and packed:
+                    # Packed prefill: each prompt reads the clips of its own
+                    # token range (VLLM_NEURON_PACK_MULTIMODAL).
+                    encoder_operands = self._encoder_runner.packed_prefill_operands(
+                        [
+                            (row_req_ids[r], int(num_computed[r]), int(query_lens[r]))
+                            for r in range(num_active)
+                        ],
+                        padded_num_tokens,
+                        device,
+                    )
+                elif num_active:
                     encoder_operands = self._encoder_runner.prefill_operands(
                         row_req_ids[0],
                         int(num_computed[0]),

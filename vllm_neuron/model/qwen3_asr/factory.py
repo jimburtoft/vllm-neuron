@@ -39,6 +39,11 @@ class Qwen3ASRForConditionalGeneration(
 ):
     """Factory that validates the config and selects the Qwen3-ASR implementation."""
 
+    # Several whole prompts per prefill step (vllm_neuron/vllm/core/packed_prefill.py):
+    # the full-prefill attention takes per-token segment bounds. Audio requests are
+    # packed only with VLLM_NEURON_PACK_MULTIMODAL=1.
+    supports_packed_prefill = True
+
     def __init__(
         self,
         hf_config: PretrainedConfig,
@@ -102,7 +107,12 @@ class Qwen3ASRForConditionalGeneration(
         tokens_per_block = get_max_real_tokens_per_block(
             hf_config, encoder_neuron_config.encoder_attention_block_size
         )
-        return max(buckets) * tokens_per_block
+        # Multimodal packed prefill (VLLM_NEURON_PACK_MULTIMODAL): one step encodes the
+        # clips of every packed request, so the step budget is the largest bucket times the
+        # prompts per step.
+        from vllm_neuron.vllm.core.packed_prefill import mm_rows_per_step
+
+        return max(buckets) * tokens_per_block * mm_rows_per_step()
 
     @classmethod
     def get_encoder_cache_block_size(

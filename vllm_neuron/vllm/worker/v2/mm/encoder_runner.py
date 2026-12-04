@@ -11,6 +11,7 @@ from __future__ import annotations
 import threading
 import time
 from contextlib import contextmanager
+from collections.abc import Sequence
 from typing import Any
 
 import torch
@@ -281,20 +282,66 @@ class NeuronEncoderRunner:
         Example:
             >>> buf, slots = runner.prefill_operands("r0", 0, 512, 1024, dev)  # doctest: +SKIP
         """
-        from vllm_neuron.vllm.worker.neuron_ec_connector_model_runner_mixin import (
-            ECLoadFailure,
-            EncoderCacheReadError,
-        )
-        from vllm_neuron.vllm.worker.neuron_model_runner import (
-            encoder_cache_item_rows,
-        )
-
         cache = self.encoder_cache.blocks
         features = (
             self.encoder_cache.mm_features.get(req_id, []) if req_id is not None else []
         )
         if not features:
             return self.synthetic_prefill_operands(num_tokens, device)
+        self._wait_for_ec_load()
+        slot_mapping = torch.full(
+            (num_tokens,), cache.num_blocks * cache.block_size, dtype=torch.int32
+        )
+        self._fill_window_slots(
+            slot_mapping, req_id, num_computed, num_scheduled, num_tokens, 0
+        )
+        return cache.buffer, slot_mapping.to(cache.buffer.device)
+
+    def packed_prefill_operands(
+        self,
+        rows: Sequence[tuple[str | None, int, int]],
+        num_tokens: int,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Build the encoder operands of a packed prefill step.
+
+        A packed step (``vllm_neuron/vllm/core/packed_prefill.py``) lays its
+        whole prompts back to back from token 0. Each row fills the slots of its
+        own token range, as :meth:`prefill_operands` does for one row.
+
+        Args:
+            rows: ``(req_id, num_computed, num_scheduled)`` of each row, in
+                step order.
+            num_tokens: Token width of the prefill graph.
+            device: Device of the step operands.
+
+        Returns:
+            The encoder buffer and the ``[num_tokens]`` int32 slot mapping.
+        """
+        cache = self.encoder_cache.blocks
+        with_features = [
+            r for r in rows if r[0] is not None and self.encoder_cache.mm_features.get(r[0])
+        ]
+        if not with_features:
+            return self.synthetic_prefill_operands(num_tokens, device)
+        self._wait_for_ec_load()
+        slot_mapping = torch.full(
+            (num_tokens,), cache.num_blocks * cache.block_size, dtype=torch.int32
+        )
+        offset = 0
+        for req_id, num_computed, num_scheduled in rows:
+            if req_id is not None and self.encoder_cache.mm_features.get(req_id):
+                self._fill_window_slots(
+                    slot_mapping, req_id, num_computed, num_scheduled, num_tokens, offset
+                )
+            offset += num_scheduled
+        return cache.buffer, slot_mapping.to(cache.buffer.device)
+
+    def _wait_for_ec_load(self) -> None:
+        """On an EC consumer, wait for this step's NIXL reads."""
+        from vllm_neuron.vllm.worker.neuron_ec_connector_model_runner_mixin import (
+            ECLoadFailure,
+        )
 
         # A request without features has no remote items, so only a request
         # with features waits for the reads.
@@ -304,6 +351,31 @@ class NeuronEncoderRunner:
             if failed:
                 raise ECLoadFailure(failed)
 
+    def _fill_window_slots(
+        self,
+        slot_mapping: torch.Tensor,
+        req_id: str,
+        num_computed: int,
+        num_scheduled: int,
+        num_tokens: int,
+        batch_offset: int,
+    ) -> None:
+        """Write the cache rows of one request window into ``slot_mapping``.
+
+        The window ``[num_computed, num_computed + num_scheduled)`` starts at
+        batch position ``batch_offset``.
+        """
+        from vllm_neuron.vllm.worker.neuron_ec_connector_model_runner_mixin import (
+            ECLoadFailure,
+            EncoderCacheReadError,
+        )
+        from vllm_neuron.vllm.worker.neuron_model_runner import (
+            encoder_cache_item_rows,
+        )
+
+        cache = self.encoder_cache.blocks
+        features = self.encoder_cache.mm_features.get(req_id, [])
+        ec = self.ec_connector
         block_size = cache.block_size
         # Per-item (rows, positions) chunks, concatenated after the loop.
         row_chunks: list[torch.Tensor] = []
@@ -323,7 +395,7 @@ class NeuronEncoderRunner:
             overlap_end = min(mm_end, window_end)
             tensor_start = overlap_start - mm_start
             tensor_end = overlap_end - mm_start
-            batch_start = overlap_start - num_computed
+            batch_start = batch_offset + overlap_start - num_computed
 
             is_embed = feature.mm_position.is_embed
             embeds_start = embeds_end = 0
@@ -423,8 +495,4 @@ class NeuronEncoderRunner:
 
         # int32 matches the NKI indirect-DMA address pattern, so the graph has
         # no on-device cast.
-        slot_mapping = torch.full(
-            (num_tokens,), cache.num_blocks * block_size, dtype=torch.int32
-        )
         slot_mapping[gathered_positions] = rows.to(torch.int32)
-        return cache.buffer, slot_mapping.to(cache.buffer.device)
