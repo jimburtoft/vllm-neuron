@@ -236,6 +236,7 @@ def gen_attention_decode_mask(
     dcp_active_mask: Optional[Tensor] = None,
     is_causal: bool = True,
     kv_heads: int = 1,
+    use_kernel: bool = True,
 ) -> Tensor:
     """
     Generate an attention mask for token-generation (TKG).
@@ -269,6 +270,8 @@ def gen_attention_decode_mask(
                       ``False`` for bidirectional block attention.
         kv_heads:     KV heads of the decode KV cache on this rank. Must match
                       the cache the mask is used with.
+        use_kernel:   Set ``False`` to always build the mask with the PyTorch
+                      implementation (same values, same kv_heads layout).
 
     Returns:
         Tensor of shape [s_prior, bs, q_head, s_active] with values in {0, 1}.
@@ -372,7 +375,7 @@ def gen_attention_decode_mask(
     )
 
     # SWA + s_active > 1: NKI mask kernel now supports per-token start bounds.
-    if _can_use_kernel(pos_ids, bs, s_active, s_prior):
+    if use_kernel and _can_use_kernel(pos_ids, bs, s_active, s_prior):
         return _gen_mask_via_kernel(
             pos_ids,
             bs,
