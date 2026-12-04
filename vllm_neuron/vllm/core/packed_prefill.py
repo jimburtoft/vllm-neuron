@@ -107,14 +107,16 @@ SPEC_ENV = "VLLM_NEURON_PACKED_PREFILL_SPEC"
 
 
 def _spec_supported(spec, archs: list[str]) -> bool:
-    """EAGLE3 with GPT-OSS: the draft layer shares the target's attention metadata
+    """EAGLE3 with GPT-OSS or a llama3 target: the draft layer shares the target's attention metadata
     (llama3 full prefill honours the bounds), samples at each prompt's last real
     token and writes its own KV at the prompts' slots. Other methods (MTP, DFlash,
     P-EAGLE) are not adapted. ``VLLM_NEURON_PACKED_PREFILL_SPEC=0`` turns it off.
     """
     if (os.getenv(SPEC_ENV) or "1").strip() == "0":
         return False
-    return getattr(spec, "method", None) == "eagle3" and "GptOssForCausalLM" in archs
+    return getattr(spec, "method", None) == "eagle3" and bool(
+        {"GptOssForCausalLM", "LlamaForCausalLM", "MistralForCausalLM"} & set(archs)
+    )
 
 
 def unsupported_reason(vllm_config: "VllmConfig") -> str | None:
@@ -138,7 +140,7 @@ def unsupported_reason(vllm_config: "VllmConfig") -> str | None:
             return "llama3 packed prefill needs an unquantized (bf16) checkpoint"
     spec = vllm_config.speculative_config
     if spec is not None and not _spec_supported(spec, archs):
-        return "speculative decoding is configured (only EAGLE3 with GPT-OSS packs)"
+        return "speculative decoding is configured (only EAGLE3 with GPT-OSS / llama3 packs)"
     if vllm_config.kv_transfer_config is not None:
         return "a KV connector is configured"
     if getattr(pc, "data_parallel_size", 1) > 1:

@@ -252,3 +252,26 @@ def test_real_peak_admission_dense_model(monkeypatch):
     assert finished == 24
     assert sched._real_preemptions == 0
     assert sched._kv_high_water > sched._real_admission.legacy_cap
+
+
+def test_spec_gate_eagle3_llama3_and_gpt_oss(monkeypatch):
+    """EAGLE3 packs with a llama3 (Llama / Mistral) or GPT-OSS target; other
+    speculative methods and other targets stay unpacked."""
+    from unittest.mock import Mock
+
+    monkeypatch.setenv(pp.ENV, "8")
+    for arch in ("LlamaForCausalLM", "MistralForCausalLM"):
+        cfg = _vllm_config(16, 2048, 2048, [128, 256, 512, 1024, 2048])
+        cfg.model_config.architectures = [arch]
+        object.__setattr__(
+            cfg, "speculative_config", Mock(method="eagle3", num_speculative_tokens=3)
+        )
+        assert pp.resolve_max_prefills(cfg) == (8, None), arch
+        for method in ("mtp", "dflash", "ngram"):
+            cfg.speculative_config.method = method
+            n, reason = pp.resolve_max_prefills(cfg)
+            assert n == 1 and "speculative" in reason
+        cfg.speculative_config.method = "eagle3"
+        monkeypatch.setenv(pp.SPEC_ENV, "0")
+        assert pp.resolve_max_prefills(cfg)[0] == 1
+        monkeypatch.delenv(pp.SPEC_ENV)
