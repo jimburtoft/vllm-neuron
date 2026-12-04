@@ -1042,7 +1042,7 @@ class Qwen3ASRForConditionalGeneration(nn.Module, SupportsEncoderWarmup):
     # in-graph reorder arguments. The second flag lifts the runner's multimodal exclusion: the
     # audio enters only through the prefill graph (encoder cache gather by request), the decode
     # graph has no encoder inputs and the positions are plain 1-D, so the decode reorder does not
-    # touch multimodal bookkeeping. Runtime switch: VLLM_NEURON_MM_ASYNC_REORDER.
+    # touch multimodal bookkeeping. VLLM_NEURON_MM_ASYNC_REORDER=0 turns it off (default on).
     supports_async_reorder = True
     supports_async_reorder_multimodal = True
     # The decode reorder may also read the previous prefill step's future (one row) through
