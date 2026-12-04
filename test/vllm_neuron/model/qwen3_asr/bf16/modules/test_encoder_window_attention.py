@@ -8,7 +8,7 @@ CPU (torch fallback) checks:
   * Qwen3ASRAudioAttention forward with seg_factors matches the default path (random weights).
   * the backend env switch parses and rejects unknown values.
 
-The NKI kernel itself is checked in the simulator and on trn2 by the Task 028 harness, not here.
+The NKI kernel itself is checked in the simulator and on trn2 by a separate kernel harness, not here.
 """
 
 from __future__ import annotations

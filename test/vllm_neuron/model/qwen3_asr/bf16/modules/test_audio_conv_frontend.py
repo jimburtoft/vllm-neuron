@@ -8,7 +8,7 @@ CPU (torch fallback) checks:
   * Qwen3ASREncoder with ENC_CONV=nki gives the same encoder output as ENC_CONV=torch (same weights).
   * the backend env switch parses and rejects unknown values; the kernel gate rejects CPU tensors.
 
-The NKI kernel itself is checked in the simulator and on trn2 by the Task 030 harness, not here.
+The NKI kernel itself is checked in the simulator and on trn2 by a separate kernel harness, not here.
 """
 
 from __future__ import annotations

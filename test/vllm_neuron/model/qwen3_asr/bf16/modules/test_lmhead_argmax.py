@@ -7,7 +7,7 @@ CPU (torch fallback) checks:
     stock lm_head + all-greedy Sampler, at prefill (B=1) and decode (B=48) shapes; ``logit_mask`` falls back to stock.
   * the backend env switch parses and rejects unknown values; fused only engages at TP1 all-greedy without logits gather.
 
-The NKI kernel itself is checked in the simulator and on trn2 by the Task 029 harness, not here.
+The NKI kernel itself is checked in the simulator and on trn2 by a separate kernel harness, not here.
 """
 
 from __future__ import annotations
