@@ -262,9 +262,13 @@ def generate_three_way_reference_logits(
     print("[Goldens] Computing dtype baseline logits...")
     dtype_model = model_loader(model_checkpoint, target_dtype, config=config)
     if use_fp8_kv:
+        # A multimodal wrapper config (Gemma4) keeps num_hidden_layers on its
+        # text config.
         kv_scales = load_kv_scales(
             model_checkpoint,
-            dtype_model.config.num_hidden_layers,
+            getattr(
+                dtype_model.config, "get_text_config", lambda: dtype_model.config
+            )().num_hidden_layers,
             quant_scale_paths=quant_scale_paths,
         )
         print(

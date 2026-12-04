@@ -37,6 +37,32 @@ def apply_patches():
 
     apply_kill_process_tree_patch()
 
+    # SOV-Transcribe: register the HF config class of model_type
+    # "sovereignai_transcribe" with AutoConfig. vLLM reads the checkpoint config
+    # after the general plugins load, so the model loads without
+    # trust_remote_code. The import loads transformers only.
+    from vllm_neuron.model.sov_transcribe.configuration import register_config
+
+    register_config()
+
+    # SOV-Transcribe: register the architecture in every process. Upstream vLLM
+    # does not know it, and ModelConfig validation (API server) and the encoder
+    # budget (EngineCore) read the registry before the Neuron worker registers
+    # the Neuron model classes. The class path is a string, so no model module
+    # loads here.
+    from vllm.model_executor.models.registry import ModelRegistry
+
+    ModelRegistry.register_model(
+        "SovereignAITranscribeForConditionalGeneration",
+        "vllm_neuron.model.sov_transcribe:SovereignAITranscribeForConditionalGeneration",
+    )
+
+    from vllm_neuron.vllm.patches.torchcodec_probe_patch import (
+        apply_torchcodec_probe_patch,
+    )
+
+    apply_torchcodec_probe_patch()
+
     # patches/jf_grammar_patch.py wraps a specific
     # StructuredOutputManager and is applied from NeuronScheduler.__init__.
 

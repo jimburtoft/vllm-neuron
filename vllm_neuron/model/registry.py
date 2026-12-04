@@ -7,6 +7,8 @@ from .llama3 import Eagle3LlamaForCausalLM, PEagleLlamaForCausalLM
 from .qwen3 import DFlashQwen3ForCausalLM, Qwen3ForCausalLM
 from .qwen3_vl import Qwen3VLForConditionalGeneration
 from .qwen3_asr import Qwen3ASRForConditionalGeneration
+from .gemma4 import Gemma4AssistantForCausalLM, Gemma4ForConditionalGeneration
+from .sov_transcribe import SovereignAITranscribeForConditionalGeneration
 
 
 def get_models() -> list[tuple[str, type]]:
@@ -27,6 +29,17 @@ def get_models() -> list[tuple[str, type]]:
         ("Qwen3ForCausalLM", Qwen3ForCausalLM),
         ("Qwen3VLForConditionalGeneration", Qwen3VLForConditionalGeneration),
         ("Qwen3ASRForConditionalGeneration", Qwen3ASRForConditionalGeneration),
+        ("Gemma4ForConditionalGeneration", Gemma4ForConditionalGeneration),
+        # A text-only Gemma4 checkpoint declares "Gemma4ForCausalLM".
+        ("Gemma4ForCausalLM", Gemma4ForConditionalGeneration),
+        ("Gemma4AssistantForCausalLM", Gemma4AssistantForCausalLM),
+        # Upstream SpeculativeConfig rewrites the gemma4 assistant draft's
+        # architecture to "Gemma4MTPModel". Map that name to the same drafter class.
+        ("Gemma4MTPModel", Gemma4AssistantForCausalLM),
+        (
+            "SovereignAITranscribeForConditionalGeneration",
+            SovereignAITranscribeForConditionalGeneration,
+        ),
     ]
 
     # SyntheticNeuronModel is a testing-only model that replaces real neural

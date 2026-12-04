@@ -2496,6 +2496,14 @@ class NeuronWorker(WorkerBase):
         with torch.no_grad():
             yield
 
+    @staticmethod
+    def _extra_encoder_inputs(unwrapped, bucket, shape_config, device) -> list[dict]:
+        """More encoder input sets for one bucket (the model's optional
+        ``extra_encoder_synthetic_inputs``), for example a second window length.
+        Each set compiles and warms up its own encoder graph."""
+        fn = getattr(unwrapped, "extra_encoder_synthetic_inputs", None)
+        return list(fn(bucket, shape_config, device)) if fn is not None else []
+
     @classmethod
     def _encoder_job_callable(cls, target_model):
         """Return a job callable that enters the encoder grad context itself."""
@@ -2582,13 +2590,17 @@ class NeuronWorker(WorkerBase):
                         bucket, shape_config, device
                     )
                     kwargs["encoder_cache_buffer"] = cache.buffer
-                jobs.append(
-                    (
-                        self._encoder_job_callable(target_model),
-                        kwargs,
-                        encoder_compiler_args,
+                    extra = self._extra_encoder_inputs(unwrapped, bucket, shape_config, device)
+                    for e in extra:
+                        e["encoder_cache_buffer"] = cache.buffer
+                for kw in [kwargs, *extra]:
+                    jobs.append(
+                        (
+                            self._encoder_job_callable(target_model),
+                            kw,
+                            encoder_compiler_args,
+                        )
                     )
-                )
             else:
                 jobs.append((target_model, kwargs, encoder_compiler_args))
         return jobs
@@ -2671,6 +2683,13 @@ class NeuronWorker(WorkerBase):
         # prefill" logs report) and the return type mirrors the ordered list
         # ``_decode_compile_targets`` hands the trace pool.
         targets: dict[tuple[int, int], None] = {}
+        # VLLM_NEURON_FIRST_CHUNK_FULL_PREFILL: first chunks run the full-prefill
+        # graph (kv_segment_size 0), so compile it for every bucket too.
+        if os.environ.get("VLLM_NEURON_FIRST_CHUNK_FULL_PREFILL", "0") == "1" and any(effective_kv_buckets):
+            cap = int(os.environ.get("VLLM_NEURON_FIRST_CHUNK_FULL_PREFILL_MAX_TOKENS", "0"))
+            for bucket_size in num_batched_tokens_buckets:
+                if cap <= 0 or bucket_size <= cap:
+                    targets[(bucket_size, 0)] = None
         for kv_seg_size in effective_kv_buckets:
             for bucket_size in num_batched_tokens_buckets:
                 if kv_seg_size and not segmented_prefill_supports_q_len(bucket_size):
@@ -2678,6 +2697,16 @@ class NeuronWorker(WorkerBase):
                 else:
                     kv_seg_size_for_bucket = kv_seg_size
                 targets[(bucket_size, kv_seg_size_for_bucket)] = None
+        # Packed prefill with segmented prefill (mixed mode): each bucket up to
+        # the packed limit also compiles the packed full-prefill graph.
+        rows = getattr(self.model_runner, "packed_prefill_rows", 1)
+        limit = getattr(self.model_runner, "packed_prefill_limit", 0)
+        if not (isinstance(rows, int) and isinstance(limit, int)):
+            rows, limit = 1, 0  # a runner without packed prefill
+        if rows > 1 and any(effective_kv_buckets):
+            for bucket_size in num_batched_tokens_buckets:
+                if bucket_size <= limit:
+                    targets[(bucket_size, 0)] = None
         return list(targets)
 
     def _extract_graphs(
@@ -2979,7 +3008,8 @@ class NeuronWorker(WorkerBase):
             )
             self.model_runner.drafter.graph_extract(
                 num_tokens=bucket_size,
-                num_reqs=1,
+                # A packed prefill graph carries packed_prefill_rows request rows.
+                num_reqs=self.model_runner._prefill_graph_rows(bucket_size, kv_seg_size),
                 attn_metadata=kwargs["attn_metadata"],
             )
 
@@ -3050,41 +3080,42 @@ class NeuronWorker(WorkerBase):
             num_batched_tokens_buckets,
         )
 
-        total_warmups = len(effective_kv_buckets) * len(num_batched_tokens_buckets)
+        # Warm up the same targets that were compiled (see
+        # _prefill_compile_targets), so a packed graph of mixed mode is ready too.
+        targets = self._prefill_compile_targets()
+        total_warmups = len(targets)
         warmup_count = 0
 
-        for kv_seg_size in effective_kv_buckets:
-            for bucket_size in num_batched_tokens_buckets:
-                warmup_count += 1
+        for bucket_size, kv_seg_size in targets:
+            warmup_count += 1
+            logger.info(
+                "\n[%s/%s] Warming up for prefill: bucket_size=%s, kv_segment_size=%s",
+                warmup_count,
+                total_warmups,
+                bucket_size,
+                kv_seg_size,
+            )
+            try:
+                self.model_runner.warmup_prefill(bucket_size, kv_seg_size)
                 logger.info(
-                    "\n[%s/%s] Warming up for prefill: bucket_size=%s, "
-                    "kv_segment_size=%s",
-                    warmup_count,
-                    total_warmups,
+                    "  Successfully warmed up for prefill bucket %s "
+                    "with kv_segment_size %s",
                     bucket_size,
                     kv_seg_size,
                 )
-                try:
-                    self.model_runner.warmup_prefill(bucket_size, kv_seg_size)
-                    logger.info(
-                        "  Successfully warmed up for prefill bucket %s "
-                        "with kv_segment_size %s",
-                        bucket_size,
-                        kv_seg_size,
-                    )
-                except Exception as e:
-                    logger.error(
-                        "  Failed to warmup for prefill bucket %s "
-                        "with kv_segment_size %s: %s",
-                        bucket_size,
-                        kv_seg_size,
-                        e,
-                        exc_info=True,
-                    )
-                    raise RuntimeError(
-                        f"Model warmup failed for prefill bucket {bucket_size} "
-                        f"with kv_segment_size {kv_seg_size}. Error: {e}"
-                    ) from e
+            except Exception as e:
+                logger.error(
+                    "  Failed to warmup for prefill bucket %s "
+                    "with kv_segment_size %s: %s",
+                    bucket_size,
+                    kv_seg_size,
+                    e,
+                    exc_info=True,
+                )
+                raise RuntimeError(
+                    f"Model warmup failed for prefill bucket {bucket_size} "
+                    f"with kv_segment_size {kv_seg_size}. Error: {e}"
+                ) from e
 
     def _decode_compile_targets(self) -> list[tuple[int, int]]:
         """Enumerate (batch_bucket, ctx_bucket) pairs to compile.
@@ -3277,21 +3308,24 @@ class NeuronWorker(WorkerBase):
             )
 
             with self._encoder_grad_context():
+                shape_cfg = encoder_neuron_config.for_block_size(block_size)
                 encoder_inputs = unwrapped.build_encoder_synthetic_inputs(
-                    bucket, encoder_neuron_config.for_block_size(block_size), device
+                    bucket, shape_cfg, device
                 )
+                extra_inputs = self._extra_encoder_inputs(unwrapped, bucket, shape_cfg, device)
             try:
-                encoder_inputs["encoder_cache_buffer"] = (
-                    self.model_runner.encoder_cache.buffer
-                )
-                # Scope the "encoder" compiler args, so warmup loads the -O3 NEFF.
-                with (
-                    self._encoder_grad_context(),
-                    scoped_compiler_args(
-                        self.model_runner.resolve_graph_compiler_args("encoder")
-                    ),
-                ):
-                    _ = unwrapped.get_encoder()(**encoder_inputs)
+                for inputs in [encoder_inputs, *extra_inputs]:
+                    inputs["encoder_cache_buffer"] = (
+                        self.model_runner.encoder_cache.buffer
+                    )
+                    # Scope the "encoder" compiler args, so warmup loads the -O3 NEFF.
+                    with (
+                        self._encoder_grad_context(),
+                        scoped_compiler_args(
+                            self.model_runner.resolve_graph_compiler_args("encoder")
+                        ),
+                    ):
+                        _ = unwrapped.get_encoder()(**inputs)
                 logger.info(
                     "  Successfully warmed up encoder bucket %d, block_size %d",
                     bucket,

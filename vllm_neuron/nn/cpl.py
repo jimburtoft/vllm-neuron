@@ -178,8 +178,8 @@ class ColumnParallelLinear(nn.Module):
         # PyTorch handles missing keys by adding them to missing_keys list
         if bias_key in state_dict and self.bias is not None:
             full_bias = state_dict[bias_key]
-            # We only shard if the weight is not pre-sharded
-            if not full_weight.shape == self.bias.data.shape:
+            # We only shard if the bias is not pre-sharded
+            if not full_bias.shape == self.bias.data.shape:
                 start_idx = self.tp_rank * self.out_features_per_rank
                 end_idx = start_idx + self.out_features_per_rank
                 state_dict[bias_key] = full_bias[start_idx:end_idx]

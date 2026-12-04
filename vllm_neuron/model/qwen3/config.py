@@ -98,6 +98,66 @@ class DFlashConfig(Qwen3Config):
     mask_token_id: int | None = 128002
     target_layer_ids: list[int] = field(default_factory=lambda: [1, 8, 15, 22, 29])
 
+    # Per-layer attention of the draft block (see layer_attention).
+    layer_types: list[str] | None = None
+    sliding_window: int | None = None
+    dflash_config: dict | None = None
+
+    def layer_attention(self, layer_idx: int) -> tuple[int | None, bool]:
+        """Return ``(sliding_window, causal)`` of draft layer ``layer_idx``.
+
+        The rules are the same as upstream vLLM ``_resolve_layer_attention``
+        (``qwen3_dflash.py``) and the Hugging Face DFlash reference:
+
+        * A ``sliding_attention`` layer attends to the keys in
+          ``(p - sliding_window, p]`` of query position ``p``, and is causal
+          inside the draft block.
+        * A ``full_attention`` layer attends to all context keys and to the
+          full draft block (bidirectional).
+        * ``dflash_config.use_swa`` makes every layer sliding when
+          ``layer_types`` has no sliding layer. ``dflash_config.swa_window_size``
+          overrides ``sliding_window``. ``dflash_config.causal`` overrides the
+          causality of all layers.
+
+        Without ``layer_types`` and ``use_swa``, every layer is full and
+        non-causal, which is the behaviour of the earlier DFlash drafts.
+
+        Example:
+            >>> cfg = DFlashConfig(
+            ...     layer_types=["sliding_attention", "full_attention"],
+            ...     sliding_window=2048,
+            ... )
+            >>> cfg.layer_attention(0), cfg.layer_attention(1)
+            ((2048, True), (None, False))
+        """
+        dflash = self.dflash_config or {}
+        layer_types = self.layer_types
+        use_swa = bool(dflash.get("use_swa", False))
+        any_sliding = layer_types is not None and any(
+            t == "sliding_attention" for t in layer_types
+        )
+        if layer_types is None or (use_swa and not any_sliding):
+            is_sliding = use_swa
+        else:
+            is_sliding = layer_types[layer_idx] == "sliding_attention"
+
+        window = None
+        if is_sliding:
+            window = dflash.get("swa_window_size", self.sliding_window)
+            if window is None:
+                raise ValueError(
+                    "DFlash sliding attention needs a window size. Set "
+                    "dflash_config.swa_window_size or sliding_window."
+                )
+
+        causal = dflash.get("causal")
+        if causal is None:
+            causal = (
+                layer_types is not None
+                and layer_types[layer_idx] == "sliding_attention"
+            )
+        return window, bool(causal)
+
     @classmethod
     def from_configs(
         cls, hf_config: PretrainedConfig, neuron_config: NeuronConfig = None

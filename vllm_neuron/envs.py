@@ -49,6 +49,9 @@ if TYPE_CHECKING:
     VLLM_NEURON_MIN_KV_BUDGET_GIB: float = 1.0
     VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION: float = 0.30
     VLLM_NEURON_RESERVED_HEADROOM_GIB: float | None = None
+    # Admit by each request's real peak KV (sliding-window groups at window size
+    # after prefill) instead of vLLM's worst-case per-request charge. Off by default.
+    VLLM_NEURON_SWA_REAL_ADMISSION: bool = False
     VLLM_NEURON_WORKER_TERMINATION_TIMEOUT: int = 5
     VLLM_NEURON_NIXL_PROGRESS_THREAD_DELAY_US: int = 0
     # Build the NIXL agent with reader-writer thread sync. On by default; 0 keeps NIXL's NONE.
@@ -57,6 +60,10 @@ if TYPE_CHECKING:
     # Bound the vLLM shm_broadcast reader spin. On by default, because an unbounded
     # spin holds one core per reader. Set it to 0 to keep upstream's timing.
     VLLM_NEURON_SHM_READER_SPIN_PATCH: bool = True
+    # Probe the torchcodec audio backend one time per process. On by default, because an
+    # unavailable torchcodec is otherwise retried on every audio request. Set it to 0 to keep
+    # upstream's per-request probe.
+    VLLM_NEURON_TORCHCODEC_PROBE_ONCE: bool = True
     # sys.setswitchinterval for a worker process. 0 keeps CPython's default.
     VLLM_NEURON_GIL_SWITCH_INTERVAL_S: float = 0.0
     # Offset added to the MPExecutor collective and root-comm base ports.
@@ -64,7 +71,51 @@ if TYPE_CHECKING:
     # passes do not collide on a rendezvous port. Default 0 keeps the production
     # ports.
     VLLM_NEURON_MPEXECUTOR_PORT_OFFSET: int = 0
+    # Gemma4: shard lm_head logits over TP and run the distributed 2-step top-k
+    # instead of gathering the full 262,144-wide vocab to every rank. On by
+    # default; see model/gemma4/model.py.
+    VLLM_NEURON_GEMMA4_SHARDED_SAMPLER: bool = True
+    # SOV-Transcribe: run the Whisper encoder attention with the NKI flash kernel.
+    VLLM_NEURON_SOV_TRANSCRIBE_ENCODER_FLASH: bool = True
+    # SOV-Transcribe: compute the log-mel only over the frames with real audio.
+    VLLM_NEURON_SOV_TRANSCRIBE_FAST_MEL: bool = True
+    # SOV-Transcribe: compute the audio encoder and projector GELU in fp32.
+    VLLM_NEURON_SOV_TRANSCRIBE_FP32_GELU: bool = False
+    # DFlash draft step options. All are off by default and give the same drafts.
+    # Build each draft block mask with one scatter of the active rows.
+    VLLM_NEURON_DFLASH_FAST_MASK: bool = False
+    # Build the draft block masks as uint8 (the dtype of gen_mask_tkg_hbm), not fp32.
+    VLLM_NEURON_DFLASH_MASK_U8: bool = False
+    # Greedy draft tokens: bf16 two-stage argmax on each vocab shard, one
+    # all-gather, lowest-index tie-break.
+    VLLM_NEURON_DFLASH_SHARDED_ARGMAX: bool = False
+    # Do not write the query-block K/V to the draft cache (no step reads it).
+    VLLM_NEURON_DFLASH_SKIP_BLOCK_KV_WRITE: bool = False
+    # With spec decode, clamp max_tokens at admission so a request ends before
+    # max_model_len (an async spec request that reaches it is never finished).
+    VLLM_NEURON_SPEC_CLAMP_MAX_TOKENS: bool = True
+    # Non-hybrid KV: SWA layers of the full group read only their window at decode.
+    VLLM_NEURON_SWA_TRIM_IN_FULL_GROUP: bool = False
+    # Extra tokens kept free below the spec cutoff by that clamp.
+    VLLM_NEURON_SPEC_CLAMP_MARGIN: int = 64
+    # Debug: log running requests on steps that schedule no tokens.
+    VLLM_NEURON_DEBUG_STALLED_REQUESTS: bool = False
+    # Gemma4 knobs. Each getter returns the raw string value; the call site
+    # parses it. See model/gemma4/model.py and model/gemma4/gemma_mtp.py.
+    VLLM_NEURON_GEMMA4_DECODE_BACKEND: str = "tkg"
+    VLLM_NEURON_GEMMA4_SWA_DECODE_BACKEND: str = "tkg"
+    VLLM_NEURON_GEMMA4_SWA_PREFILL_KERNEL: str = "1"
+    VLLM_NEURON_GEMMA4_GLOBAL_PREFILL_KERNEL: str = "1"
+    VLLM_NEURON_GEMMA4_TKG_FUSE_OPROJ: str = "1"
+    VLLM_NEURON_GEMMA4_TKG_KV_HEADFOLD: str = "1"
+    VLLM_NEURON_GEMMA4_V_DMA_CAP: str = "32"
+    VLLM_NEURON_GEMMA4_MTP_HOIST_SAMPLING: str = "1"
+    VLLM_NEURON_GEMMA4_MTP_HOIST_KV: str = "1"
+    VLLM_NEURON_GEMMA4_MTP_SHARD_MLP: str = "1"
+    # End the SWA decode frame past the current page under spec decode.
+    VLLM_NEURON_SWA_FRAME_LOOKAHEAD: bool = True
     VLLM_NEURON_DISABLE_NKI_KERNELS: bool = False
+    VLLM_NEURON_DISABLE_INPUT_DEDUP: bool = False
     # Give each internal-DP API worker its own SO_REUSEPORT listener so the kernel
     # spreads client connections evenly. ON by default; set "0" for the shared socket.
     VLLM_NEURON_API_SERVER_REUSEPORT: bool = True
@@ -99,6 +150,8 @@ if TYPE_CHECKING:
     # Maximum total size of the staged LoRA adapter files, in GB. The files are
     # in host RAM and count against the memory limit of the container.
     VLLM_NEURON_LORA_LOCAL_CACHE_MAX_GB: float = 16.0
+    VLLM_NEURON_ASYNC_SPEC_DROP_FIX: bool = True
+    VLLM_NEURON_ASYNC_SPEC_ROW_DROP: bool = True
     VLLM_NEURON_SKIP_PREFILL_WARMUP: bool = False
     VLLM_NEURON_SKIP_DECODE_WARMUP: bool = False
     VLLM_NEURON_PROFILE_WARMUP_DECODE: bool = False
@@ -319,6 +372,36 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_NEURON_LORA_LOCAL_CACHE_MAX_GB": lambda: float(
         os.getenv("VLLM_NEURON_LORA_LOCAL_CACHE_MAX_GB", "16")
     ),
+    # Async spec decode: after a step that ran without its scheduled drafts, remove
+    # those drafts from the next positions, and take the first token of each spec row
+    # from the previous output. Also skip the correction when the scheduler already
+    # applied the previous output. Default on. "0" restores the old behavior. Use "0"
+    # only for an A/B run.
+    "VLLM_NEURON_ASYNC_SPEC_DROP_FIX": lambda: (
+        True
+        if (
+            _v := maybe_convert_bool(
+                os.getenv("VLLM_NEURON_ASYNC_SPEC_DROP_FIX")
+            )
+        )
+        is None
+        else _v
+    ),
+    # Async spec decode: when a batch-change step has no cached drafts for some
+    # requests, give only those requests rejected placeholder drafts. The other
+    # requests keep their drafts, and the step stays on the spec decode graph. Default
+    # on. "0" removes the drafts of the full batch for that step, as before. Use "0"
+    # only for an A/B run. This is a temporary switch.
+    "VLLM_NEURON_ASYNC_SPEC_ROW_DROP": lambda: (
+        True
+        if (
+            _v := maybe_convert_bool(
+                os.getenv("VLLM_NEURON_ASYNC_SPEC_ROW_DROP")
+            )
+        )
+        is None
+        else _v
+    ),
     # Guard filter for torch.compile: "", "off", "portable" or "skip_all"
     "VLLM_NEURON_PRECOMPILE_GUARD_FILTER": lambda: (
         os.getenv("VLLM_NEURON_PRECOMPILE_GUARD_FILTER", "").strip().lower()
@@ -369,6 +452,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
         maybe_convert_float(os.getenv("VLLM_NEURON_RESERVED_HEADROOM_GIB"))
         if os.getenv("VLLM_NEURON_RESERVED_HEADROOM_GIB") is not None
         else None
+    ),
+    # Scheduler KV admission by real per-request peak blocks (see
+    # vllm_neuron/vllm/core/kv_admission.py). Off: the worst-case count cap from
+    # vLLM's get_max_concurrency_for_kv_cache_config, unchanged.
+    "VLLM_NEURON_SWA_REAL_ADMISSION": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_SWA_REAL_ADMISSION")) or False
     ),
     # Local cache directory for model checkpoints
     "VLLM_NEURON_CHECKPOINT_CACHE": lambda: os.getenv(
@@ -423,6 +512,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_NEURON_SHM_READER_SPIN_PATCH": lambda: optional_perf_bool(
         "VLLM_NEURON_SHM_READER_SPIN_PATCH", True
     ),
+    # Probe the torchcodec audio backend one time per process (patches/torchcodec_probe_patch.py).
+    # vLLM 0.32 tries torchcodec first for every audio decode. Without a system FFmpeg the
+    # library load fails on each request, about 6.5 ms of API-server time for Whisper on trn2.
+    # On by default; 0 keeps upstream's per-request probe. Non-raising, like the knob above.
+    "VLLM_NEURON_TORCHCODEC_PROBE_ONCE": lambda: optional_perf_bool(
+        "VLLM_NEURON_TORCHCODEC_PROBE_ONCE", True
+    ),
     # sys.setswitchinterval for a worker process, in seconds. 0 keeps CPython's own default.
     # Opt-in, like the two knobs above: the setting is global to the interpreter, so it changes
     # thread scheduling for every model the worker ever serves, not only the one it was measured
@@ -433,6 +529,147 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_NEURON_GIL_SWITCH_INTERVAL_S"
     ),
     # Disable NKI kernels — forces can_run_kernel() to return False
+    # Gemma4: shard the lm_head logits and run the distributed top-k sampler.
+    # Default on; "0" gathers the full vocab to every rank.
+    # SOV-Transcribe: run the Whisper encoder self-attention with the NKI flash
+    # attention kernel. Default on; "0" uses the torch attention.
+    # SOV-Transcribe: compute the Whisper log-mel only over the STFT frames that
+    # touch real audio and fill the padding frames with their constant value.
+    # The output is equal to the feature extractor's. Default on; "0" calls the
+    # feature extractor.
+    # SOV-Transcribe: compute the audio encoder and projector GELU in fp32 and
+    # cast back. Default off (bf16, as the first validation).
+    "VLLM_NEURON_SOV_TRANSCRIBE_FP32_GELU": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_SOV_TRANSCRIBE_FP32_GELU")) is True
+    ),
+    # DFlash draft step. Each option is off by default and keeps the drafts the
+    # same token for token (see model/qwen3/dflash_model.py).
+    # Build each draft block mask with one index_copy of the active rows, not
+    # one select_scatter per active row. The mask values are the same.
+    "VLLM_NEURON_DFLASH_FAST_MASK": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_DFLASH_FAST_MASK")) is True
+    ),
+    # Build the draft block masks as uint8, the dtype that gen_mask_tkg_hbm
+    # gives and the decode kernel loads. The values (0 and 1) are the same, at a
+    # quarter of the fp32 bytes.
+    "VLLM_NEURON_DFLASH_MASK_U8": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_DFLASH_MASK_U8")) is True
+    ),
+    # Pick the greedy drafts with a bf16 two-stage max on each vocab shard and
+    # one all-gather of (value, index). Ties go to the lowest token id, as in
+    # torch.argmax over the full vocab.
+    # 1 (default): with spec decode, clamp max_tokens at admission so that
+    # prompt + output stays below max_model_len - 3 - 2 * num_spec_tokens.
+    "VLLM_NEURON_DEBUG_STALLED_REQUESTS": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_DEBUG_STALLED_REQUESTS")) is True
+    ),
+    "VLLM_NEURON_SPEC_CLAMP_MARGIN": lambda: int(
+        os.getenv("VLLM_NEURON_SPEC_CLAMP_MARGIN", "64")
+    ),
+    "VLLM_NEURON_SWA_TRIM_IN_FULL_GROUP": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_SWA_TRIM_IN_FULL_GROUP")) is True
+    ),
+    "VLLM_NEURON_SPEC_CLAMP_MAX_TOKENS": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_SPEC_CLAMP_MAX_TOKENS", "1")) is True
+    ),
+    "VLLM_NEURON_DFLASH_SHARDED_ARGMAX": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_DFLASH_SHARDED_ARGMAX")) is True
+    ),
+    # Do not write the K/V of the draft query block to the draft cache. No step
+    # reads it: the block reads its own K/V as active tokens, and the next step
+    # writes the context K/V of every position below its block first.
+    "VLLM_NEURON_DFLASH_SKIP_BLOCK_KV_WRITE": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_DFLASH_SKIP_BLOCK_KV_WRITE")) is True
+    ),
+    "VLLM_NEURON_SOV_TRANSCRIBE_FAST_MEL": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_SOV_TRANSCRIBE_FAST_MEL"))
+        is not False
+    ),
+    "VLLM_NEURON_SOV_TRANSCRIBE_ENCODER_FLASH": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_SOV_TRANSCRIBE_ENCODER_FLASH"))
+        is not False
+    ),
+    "VLLM_NEURON_GEMMA4_SHARDED_SAMPLER": lambda: (
+        True
+        if (_v := maybe_convert_bool(os.getenv("VLLM_NEURON_GEMMA4_SHARDED_SAMPLER")))
+        is None
+        else _v
+    ),
+    # Gemma4 knobs. Each getter returns the raw string value so the call site
+    # keeps its own parsing. Unset values resolve to the documented default.
+    #
+    # Decode attention backend for the global layers. Values: "tkg", "sdpa".
+    # Default "tkg".
+    "VLLM_NEURON_GEMMA4_DECODE_BACKEND": lambda: os.getenv(
+        "VLLM_NEURON_GEMMA4_DECODE_BACKEND", "tkg"
+    ),
+    # Decode attention backend for the sliding-window layers. Values: "tkg",
+    # "sdpa". Default "tkg".
+    "VLLM_NEURON_GEMMA4_SWA_DECODE_BACKEND": lambda: os.getenv(
+        "VLLM_NEURON_GEMMA4_SWA_DECODE_BACKEND", "tkg"
+    ),
+    # Use the NKI prefill attention kernel on the sliding-window layers. "1"
+    # enables the kernel; "0" uses the torch SDPA path. Default "1".
+    "VLLM_NEURON_GEMMA4_SWA_PREFILL_KERNEL": lambda: os.getenv(
+        "VLLM_NEURON_GEMMA4_SWA_PREFILL_KERNEL", "1"
+    ),
+    # Use the NKI prefill attention kernel on the global layers. "1" enables the
+    # kernel; "0" uses the torch SDPA path. Default "1".
+    "VLLM_NEURON_GEMMA4_GLOBAL_PREFILL_KERNEL": lambda: os.getenv(
+        "VLLM_NEURON_GEMMA4_GLOBAL_PREFILL_KERNEL", "1"
+    ),
+    # Fuse the output projection into the decode attention kernel. "0" runs the
+    # projection as a separate matmul. Default "1".
+    "VLLM_NEURON_GEMMA4_TKG_FUSE_OPROJ": lambda: os.getenv(
+        "VLLM_NEURON_GEMMA4_TKG_FUSE_OPROJ", "1"
+    ),
+    # Decode attention on layers with more than one KV head per rank. "1" folds
+    # the KV heads into the block axis of the [blocks, nkh, block_len, d] cache
+    # (a free view) and remaps the block table to block * nkh + head. "0" slices
+    # the cache per KV head, which copies the whole layer cache on every decode
+    # step. Default "1".
+    "VLLM_NEURON_GEMMA4_TKG_KV_HEADFOLD": lambda: os.getenv(
+        "VLLM_NEURON_GEMMA4_TKG_KV_HEADFOLD", "1"
+    ),
+    # Cap, in tokens, of one batched V-prior DMA in the nkilib decode attention
+    # kernels for Gemma4. The nkilib default (128-160 tokens) exceeds the 64 KB
+    # DMA descriptor limit at d_head 512 with a bf16 KV cache. "0" keeps the
+    # nkilib default. Default "32".
+    "VLLM_NEURON_GEMMA4_V_DMA_CAP": lambda: os.getenv(
+        "VLLM_NEURON_GEMMA4_V_DMA_CAP", "32"
+    ),
+    # Sample the first draft token from the target's hidden state instead of a
+    # full-length initial drafter pass. "0" restores the full pass. Default "1".
+    "VLLM_NEURON_GEMMA4_MTP_HOIST_SAMPLING": lambda: os.getenv(
+        "VLLM_NEURON_GEMMA4_MTP_HOIST_SAMPLING", "1"
+    ),
+    # Gather the drafter's KV context once per step instead of once per draft
+    # token. "0" restores the per-token gathers. Default "1".
+    "VLLM_NEURON_GEMMA4_MTP_HOIST_KV": lambda: os.getenv(
+        "VLLM_NEURON_GEMMA4_MTP_HOIST_KV", "1"
+    ),
+    # Shard the MTP drafter MLP over tensor parallelism. "0" replicates the MLP
+    # on every rank. Default "1".
+    "VLLM_NEURON_GEMMA4_MTP_SHARD_MLP": lambda: os.getenv(
+        "VLLM_NEURON_GEMMA4_MTP_SHARD_MLP", "1"
+    ),
+    # End the sliding-window decode frame enough pages past the current page to hold the
+    # speculative tokens of a verify step. Without it the attention kernel writes the
+    # active tokens over the newest prior tokens. Only acts when speculative decoding is
+    # on. Default on; "0" restores the old frame for A/B runs.
+    "VLLM_NEURON_SWA_FRAME_LOOKAHEAD": lambda: (
+        True
+        if (_v := maybe_convert_bool(os.getenv("VLLM_NEURON_SWA_FRAME_LOOKAHEAD")))
+        is None
+        else _v
+    ),
+    # Turn off the neuronx-cc HLO sanity check and HBM usage check. The checks
+    # count a must-aliased KV cache once as an input and again as an output, so a
+    # large KV pool fails the compile (NCC_EOOM001, NCC_EVRF009) although the
+    # runtime HBM does not change. Default off.
+    "VLLM_NEURON_DISABLE_INPUT_DEDUP": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_DISABLE_INPUT_DEDUP")) or False
+    ),
     "VLLM_NEURON_DISABLE_NKI_KERNELS": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_DISABLE_NKI_KERNELS")) or False
     ),

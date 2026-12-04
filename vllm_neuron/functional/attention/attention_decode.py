@@ -1,7 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
+import os as _os
+
+import nki as _nki
+import nkilib.experimental.transformer.attention_block_tkg as _abt_mod
 from nkilib.experimental.transformer.attention_block_tkg import (
     attention_block_tkg as _nki_attention_block_tkg,
 )
+
+if _os.environ.get("VLLM_NEURON_ATTN_BLOCK_TKG_VENDORED", "0") == "1":
+    # Task 060: rebuild attention_block_tkg so its inner attention_tkg is the
+    # vendored GK/BHSD copy. The nki.jit kernel captures attention_tkg from its
+    # module globals at jit time, so swapping the module attribute alone (059)
+    # did not reach it; set the global AND re-wrap the raw function.
+    from vllm_neuron.model.gemma4.nkilib_attention_tkg_gk import (
+        attention_tkg as _vendored_attention_tkg,
+    )
+
+    _abt_mod.attention_tkg = _vendored_attention_tkg
+    _nki_attention_block_tkg = _nki.jit(_nki_attention_block_tkg.func)
 from nkilib.experimental.transformer.attention_block_tkg_sharding import (
     CPCollectiveMode,
 )

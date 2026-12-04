@@ -62,6 +62,17 @@ def _extract_last_accepted_token(
     )
 
 
+def _pad_rejection_output(tokens: torch.Tensor, num_cols: int) -> torch.Tensor:
+    """Pad a ``[bs, w + 1]`` rejection output with ``-1`` to ``[bs, num_cols]``."""
+    pad = torch.full(
+        (tokens.shape[0], num_cols - tokens.shape[1]),
+        -1,
+        dtype=tokens.dtype,
+        device=tokens.device,
+    )
+    return torch.cat([tokens, pad], dim=1)
+
+
 def async_speculative_decoding(cls: type) -> type:
     """Bridge ``forward()`` with the async spec decode pipeline.
 
@@ -123,6 +134,17 @@ def async_speculative_decoding(cls: type) -> type:
             return result
 
         rejection_sampled = result[0] if isinstance(result, tuple) else result
+        pad_width = getattr(self, "_spec_output_pad_width", None)
+        if pad_width is not None and rejection_sampled.shape[1] < pad_width + 1:
+            # DFlash adaptive verify width: every verify width returns K + 1
+            # columns (-1 past the step's own), so the next step's async
+            # correction input has one shape for every pair of widths.
+            rejection_sampled = _pad_rejection_output(rejection_sampled, pad_width + 1)
+            result = (
+                (rejection_sampled, *result[1:])
+                if isinstance(result, tuple)
+                else rejection_sampled
+            )
         last_accepted = _extract_last_accepted_token(
             rejection_sampled, self.config.vocab_size
         )

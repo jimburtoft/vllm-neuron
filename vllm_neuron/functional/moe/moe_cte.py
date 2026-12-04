@@ -466,6 +466,8 @@ def _apply_activation(gate: Tensor, activation_function: ActFnType) -> Tensor:
         return torch.nn.functional.silu(gate)
     elif activation_function == ActFnType.GELU:
         return torch.nn.functional.gelu(gate)
+    elif activation_function == ActFnType.GELU_Tanh_Approx:
+        return torch.nn.functional.gelu(gate, approximate="tanh")
     elif activation_function == ActFnType.Swish:
         swiglu_alpha = 1.702  # This value is baked into the NKI ISA
         return gate * torch.sigmoid(gate * swiglu_alpha)

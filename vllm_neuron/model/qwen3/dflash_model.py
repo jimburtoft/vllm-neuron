@@ -6,6 +6,8 @@ then predicts a masked token block with non-causal attention. Its embedding and
 LM head are aliased from the target model.
 """
 
+import os
+
 import torch
 import torch.nn as nn
 from vllm.distributed.parallel_state import get_tp_group
@@ -23,10 +25,22 @@ from vllm_neuron.model.qwen3.model import (
     Qwen3RMSNorm,
     Qwen3RotaryEmbedding,
 )
+from vllm_neuron import envs
+from vllm_neuron.functional.argmax import sharded_greedy_argmax
 import vllm_neuron.nn as neuron_nn
 from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
 from vllm_neuron.nn.sampler import Sampler
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
+from vllm_neuron.utils.dtype_utils import FP8_CLAMP_MAX
+
+_FP8_KV_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
+# Task 059: sliding draft layers read only their window's block frame
+# (VLLM_NEURON_DFLASH_SWA_TRIM=1); off by default.
+_DFLASH_SWA_TRIM = os.environ.get("VLLM_NEURON_DFLASH_SWA_TRIM", "0") == "1"
+# Task 059: LM head + argmax only on the verified draft rows (exact).
+_DFLASH_TRIM_HEAD = os.environ.get("VLLM_NEURON_DFLASH_TRIM_HEAD", "0") == "1"
+# Headroom over the analytic |K| / |V| bounds (bf16 rounding of the normed inputs).
+_FP8_KV_BOUND_MARGIN = 1.125
 
 
 def _rotate_half(x: torch.Tensor) -> torch.Tensor:
@@ -55,7 +69,8 @@ def _correct_target_positions_for_async(
     )
     prev_valid_count = prev_valid_mask.sum(dim=1)
     prev_num_rejected = (1 + prev_num_draft_tokens) - prev_valid_count
-    return target_positions - prev_num_rejected[req_indices_per_token]
+    # A padded row can get a negative position (see spec_decode_correction); clamp it.
+    return (target_positions - prev_num_rejected[req_indices_per_token]).clamp(min=0)
 
 
 def _current_seq_lens(
@@ -181,6 +196,31 @@ class DFlashQwen3Model(nn.Module):
         self.norm = Qwen3RMSNorm(config.hidden_size, config.rms_norm_eps, dtype)
         self.rotary_emb = Qwen3RotaryEmbedding(config)
 
+        # (sliding_window, causal) of each draft layer. A draft without
+        # layer_types gives (None, False) for every layer: one non-causal
+        # block mask over the full context.
+        self.layer_attention = [
+            config.layer_attention(i) for i in range(config.num_hidden_layers)
+        ]
+        for window, _ in self.layer_attention:
+            # The mask applies the window to the context keys only. Inside the
+            # block every query must reach the bonus token.
+            if window is not None and window < config.block_size:
+                raise ValueError(
+                    f"DFlash sliding_window ({window}) must be at least the "
+                    f"draft block size ({config.block_size})."
+                )
+
+        # Draft mask build options. They change only how the mask is built and
+        # stored, not its values. By default each of the s_active active rows
+        # is written with its own row write, which the traced graph lowers to
+        # one full-mask select_scatter per row, in fp32.
+        self._mask_options: dict = {}
+        if envs.VLLM_NEURON_DFLASH_FAST_MASK:
+            self._mask_options["single_overlay"] = True
+        if envs.VLLM_NEURON_DFLASH_MASK_U8:
+            self._mask_options["out_dtype"] = torch.uint8
+
         # The checkpoint omits this embedding; alias_target_head supplies its weight.
         self.embed_tokens = VocabDimShardedEmbedding(
             vocab_size=config.vocab_size,
@@ -206,32 +246,138 @@ class DFlashQwen3Model(nn.Module):
             positions, device=hidden_states.device, dtype=hidden_states.dtype
         )
 
-        # Build one non-causal mask on device and share it across draft layers.
-        # Tests may provide a precomputed mask through attention metadata.
+        # Build the masks on device. Layers with the same attention mode share
+        # one mask: a draft without layer_types builds one non-causal mask for
+        # all layers. Tests may provide a precomputed mask for all layers
+        # through attention metadata.
+        # Build them with torch ops, not the gen_mask_tkg_hbm kernel. At LNC=2
+        # with 2 to 8 requests per step, the kernel-built mask in this graph
+        # roughly halves DFlash acceptance; the target output stays correct.
+        # On its own the kernel returns the same mask as torch. The mask is
+        # small, so the torch build adds no measurable time.
         attn0 = self.layers[0].self_attn
         layer0_meta = attn_metadata[f"layers.{attn0.layer_idx}.self_attn"]
-        attention_mask = layer0_meta.get("attention_mask", None)
-        if attention_mask is None:
-            bs = layer0_meta["block_table_tensor"].shape[0]
-            block_size = layer0_meta["block_size"]
-            s_prior = layer0_meta["max_blocks_per_seq"] * block_size
-            s_active = positions.shape[0] // bs
-            attention_mask = gen_attention_decode_mask(
-                pos_ids=positions.view(1, bs * s_active).to(torch.float32),
-                bs=bs,
-                q_head=attn0.num_attention_heads_per_rank,
-                s_active=s_active,
-                s_prior=s_prior,
-                block_len=block_size,
-                kv_heads=cache_kv_heads(attn0.v_cache),
-                is_causal=False,
-            )
-
-        for layer in self.layers:
+        fixed_mask = layer0_meta.get("attention_mask", None)
+        layer_attention = getattr(
+            self, "layer_attention", [(None, False)] * len(self.layers)
+        )
+        masks: dict[tuple[int | None, bool], torch.Tensor] = {}
+        trimmed: dict[int, tuple[dict, torch.Tensor]] = {}
+        for i, layer in enumerate(self.layers):
+            mode = layer_attention[i]
+            layer_meta_all = attn_metadata
+            if fixed_mask is not None:
+                attention_mask = fixed_mask
+            else:
+                window = mode[0]
+                meta = layer0_meta
+                if window is not None and _DFLASH_SWA_TRIM:
+                    # Task 059: a sliding layer reads only the frame of blocks
+                    # that holds (p - window, p] of its queries, as the target's
+                    # SWA decode does, instead of the full context bucket.
+                    if window not in trimmed:
+                        trimmed[window] = self._swa_trimmed_meta(layer0_meta, positions, window)
+                    meta, offset = trimmed[window]
+                    if offset is not None:
+                        name = f"layers.{layer.self_attn.layer_idx}.self_attn"
+                        layer_meta_all = dict(attn_metadata)
+                        layer_meta_all[name] = dict(attn_metadata[name])
+                        layer_meta_all[name]["block_table_tensor"] = meta["block_table_tensor"]
+                        layer_meta_all[name]["max_blocks_per_seq"] = meta["max_blocks_per_seq"]
+                if mode not in masks:
+                    mask_pos = positions
+                    if window is not None and _DFLASH_SWA_TRIM and trimmed[window][1] is not None:
+                        bs = meta["block_table_tensor"].shape[0]
+                        s_active = positions.shape[0] // bs
+                        mask_pos = (
+                            positions.view(bs, s_active) - trimmed[window][1].view(bs, 1)
+                        ).reshape(-1)
+                    masks[mode] = self._build_block_mask(mask_pos, meta, *mode)
+                attention_mask = masks[mode]
             hidden_states = layer(
-                hidden_states, (cos, sin), attn_metadata, attention_mask
+                hidden_states, (cos, sin), layer_meta_all, attention_mask
             )
         return self.norm(hidden_states)
+
+    @staticmethod
+    def _swa_frame_blocks(window: int, block_size: int, bs: int, s_active: int) -> int:
+        """Blocks of the sliding-layer read frame (aligned as the target's SWA frame).
+
+        The frame must hold every context key in (p - window, p] of every query of
+        a request's block: window + s_active tokens past a block boundary. It is
+        rounded up to P_MAX * LNC tokens, the alignment of attention_tkg's s_prior
+        sharding (and to 2 * LNC * P_MAX tokens when bs does not split over LNC).
+        """
+        from vllm_neuron.utils.hardware_config import get_logical_nc_config
+
+        p_max, lnc = 128, get_logical_nc_config()
+        need = -(-(window + s_active + block_size) // block_size)
+        per_align = max(1, (p_max * lnc) // block_size)
+        n = -(-need // per_align) * per_align
+        if bs % lnc != 0:
+            n = max(n, (2 * lnc * p_max) // block_size)
+        return n
+
+    def _swa_trimmed_meta(self, layer_meta: dict, positions: torch.Tensor, window: int):
+        """(meta, offset): the layer metadata with the block table trimmed to the
+        sliding frame, and the per-request token offset of the frame start.
+        ``offset`` is None when the frame is not smaller than the context bucket."""
+        bt = layer_meta["block_table_tensor"]
+        bs = bt.shape[0]
+        block_size = layer_meta["block_size"]
+        max_blocks = int(layer_meta["max_blocks_per_seq"])
+        s_active = positions.shape[0] // bs
+        n = self._swa_frame_blocks(window, block_size, bs, s_active)
+        if n >= max_blocks:
+            return layer_meta, None
+        last = positions.view(bs, s_active)[:, -1].to(torch.int64)
+        start_block = torch.clamp(last // block_size - n + 1, min=0)
+        idx = start_block.view(bs, 1) + torch.arange(n, device=bt.device, dtype=torch.int64).view(1, n)
+        # Columns past the table hold positions above every query: masked.
+        idx = idx.clamp(max=max_blocks - 1)
+        table = torch.gather(bt, 1, idx).to(bt.dtype)
+        meta = dict(layer_meta)
+        meta["block_table_tensor"] = table
+        meta["max_blocks_per_seq"] = n
+        return meta, (start_block * block_size).to(positions.dtype)
+
+    def _build_block_mask(
+        self,
+        positions: torch.Tensor,
+        layer_meta: dict,
+        sliding_window: int | None,
+        causal: bool,
+    ) -> torch.Tensor:
+        """Build the decode mask of the query block for one attention mode.
+
+        Every query token sees the context keys below the first block position
+        (the sequence length). A sliding layer sees only the context keys in
+        ``(p - sliding_window, p]`` of query position ``p``. A causal layer
+        sees the block keys at or below its own position, a non-causal layer
+        sees the full block.
+        """
+        attn0 = self.layers[0].self_attn
+        bs = layer_meta["block_table_tensor"].shape[0]
+        block_size = layer_meta["block_size"]
+        s_prior = layer_meta["max_blocks_per_seq"] * block_size
+        s_active = positions.shape[0] // bs
+        pos_ids = positions.view(1, bs * s_active).to(torch.float32)
+        start_pos = None
+        if sliding_window is not None:
+            start_pos = torch.clamp(pos_ids - (sliding_window - 1), min=0.0)
+        return gen_attention_decode_mask(
+            pos_ids=pos_ids,
+            bs=bs,
+            q_head=attn0.num_attention_heads_per_rank,
+            s_active=s_active,
+            s_prior=s_prior,
+            start_pos=start_pos,
+            block_len=block_size,
+            kv_heads=cache_kv_heads(attn0.v_cache),
+            is_causal=causal,
+            use_kernel=False,
+            **getattr(self, "_mask_options", {}),
+        )
 
     def _build_fused_kv_buffers(self) -> None:
         """Stack layer K/V weights for one context projection matmul."""
@@ -311,6 +457,14 @@ class DFlashQwen3Model(nn.Module):
 
             k_flat = k.transpose(0, 1).reshape(-1, hd)
             v_flat = v.transpose(0, 1).reshape(-1, hd)
+            if attn.k_scale is not None and attn.k_cache.dtype in _FP8_KV_DTYPES:
+                # FP8 KV: quantize with the drafter's scales (set at KV bind).
+                k_flat = (k_flat.to(torch.float32) * attn.k_scale).clamp(
+                    -FP8_CLAMP_MAX, FP8_CLAMP_MAX
+                )
+                v_flat = (v_flat.to(torch.float32) * attn.v_scale).clamp(
+                    -FP8_CLAMP_MAX, FP8_CLAMP_MAX
+                )
 
             attn.k_cache.index_put_(
                 (block_idx_put, head_idx, pos_idx_put), k_flat.to(attn.k_cache.dtype)
@@ -360,6 +514,10 @@ class DFlashQwen3ForCausalLM(nn.Module):
             tp_group=self.tp_group.device_group,
         )
 
+        # Draft step options (env flags, read once here, off by default).
+        self._sharded_argmax = envs.VLLM_NEURON_DFLASH_SHARDED_ARGMAX
+        self._skip_block_kv_write = envs.VLLM_NEURON_DFLASH_SKIP_BLOCK_KV_WRITE
+
         if self.on_device_sampling_config is not None:
             self.sampler = Sampler(
                 self.on_device_sampling_config,
@@ -378,11 +536,18 @@ class DFlashQwen3ForCausalLM(nn.Module):
         prev_num_draft_tokens: torch.Tensor,
         req_indices_per_token: torch.Tensor,
         cur_num_draft_tokens: torch.Tensor,
+        verify_width: torch.Tensor | None = None,
     ) -> (
         tuple[torch.Tensor, torch.Tensor]
         | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
     ):
-        """Prepare and run one complete block-parallel proposal."""
+        """Prepare and run one complete block-parallel proposal.
+
+        ``verify_width`` is an optional tensor whose length is the drafts to
+        return in this call. It overrides ``num_speculative_tokens``. Its
+        values are not read. None keeps ``num_speculative_tokens``.
+        """
+        num_drafts = self._num_verified_drafts(verify_width)
         (
             input_ids,
             positions,
@@ -401,6 +566,8 @@ class DFlashQwen3ForCausalLM(nn.Module):
             prev_num_draft_tokens=prev_num_draft_tokens,
             req_indices_per_token=req_indices_per_token,
             cur_num_draft_tokens=cur_num_draft_tokens,
+            # Only a per-call width is passed, so the default call is the same.
+            **({} if verify_width is None else {"num_drafts": num_drafts}),
         )
 
         draft_token_ids, logits = self.propose_block(
@@ -415,9 +582,19 @@ class DFlashQwen3ForCausalLM(nn.Module):
 
         batch_size = last_token_indices.shape[0]
         block_len = self.config.block_size
-        draft_token_ids = draft_token_ids.view(batch_size, block_len - 1).to(
-            torch.int32
-        )
+        if _DFLASH_TRIM_HEAD and num_drafts < block_len - 1:
+            draft_token_ids = draft_token_ids.view(batch_size, num_drafts).to(torch.int32)
+        else:
+            draft_token_ids = draft_token_ids.view(batch_size, block_len - 1).to(
+                torch.int32
+            )
+        if num_drafts < block_len - 1 and not _DFLASH_TRIM_HEAD:
+            # The LM head and the sampler run on all block_len - 1 rows, as at
+            # full width, so the kept drafts are the same tokens bit for bit.
+            # The target verifies only the first num_drafts.
+            draft_token_ids = draft_token_ids[:, :num_drafts].contiguous()
+            logits = logits.view(batch_size, block_len - 1, -1)[:, :num_drafts]
+            logits = logits.reshape(batch_size * num_drafts, -1)
         draft_and_bonus_token_ids = torch.cat(
             [bonus_token_ids.view(batch_size, 1), draft_token_ids], dim=1
         )
@@ -522,6 +699,7 @@ class DFlashQwen3ForCausalLM(nn.Module):
         prev_num_draft_tokens: torch.Tensor,
         req_indices_per_token: torch.Tensor,
         cur_num_draft_tokens: torch.Tensor,
+        num_drafts: int | None = None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -602,6 +780,13 @@ class DFlashQwen3ForCausalLM(nn.Module):
             "block_table_tensor": kv_block_table,
             "max_blocks_per_seq": kv_max_blocks_per_seq,
         }
+        if getattr(self, "_skip_block_kv_write", False):
+            # No step reads the K/V of the query block from the cache. This
+            # step reads it as active tokens, and its prior mask stops below
+            # the first block position. The next step writes the context K/V
+            # of every position below its own block before its block runs, and
+            # those positions include every accepted block position.
+            per_layer["skip_kv_write"] = True
         draft_attn_metadata = {
             f"layers.{layer.self_attn.layer_idx}.self_attn": per_layer
             for layer in self.model.layers
@@ -631,8 +816,32 @@ class DFlashQwen3ForCausalLM(nn.Module):
             [bonus_token_ids.view(batch_size, 1), mask_token_ids], dim=1
         ).reshape(-1)
 
+        if num_drafts is None:
+            num_drafts = self._num_verified_drafts()
+        if num_drafts < block_len - 1:
+            # The target verifies only the first num_drafts drafts. The query
+            # block keeps all block_len tokens, so the hidden states of the
+            # kept rows are the same as at full width. The KV that the query
+            # tokens write to the cache is not read again: the block reads its
+            # own keys from the active tokens, and the next step writes the
+            # context KV of every position below its block first. The
+            # scheduler reserves slots only for num_drafts + 1 positions past
+            # the verify rows, and _paged_slots clamps a position past the
+            # block table to the last table column, which can hold live KV
+            # near max_model_len. So send the writes of the offsets above
+            # num_drafts to the null block (slot 0).
+            keep_write = (block_offsets <= num_drafts).repeat(batch_size)
+            block_slot_mapping = torch.where(
+                keep_write, block_slot_mapping, torch.zeros_like(block_slot_mapping)
+            )
+            per_layer["slot_mapping"] = block_slot_mapping
+
         # Used during sampling to select only draft positions from the block output.
-        keep_offsets = torch.arange(1, block_len, device=device)
+        # Task 059 (VLLM_NEURON_DFLASH_TRIM_HEAD=1): only the num_drafts verified
+        # rows go through the LM head and argmax (both row-wise, so the kept
+        # drafts are the same tokens); the rest of the block still runs.
+        n_keep = num_drafts if (_DFLASH_TRIM_HEAD and num_drafts < block_len - 1) else block_len - 1
+        keep_offsets = torch.arange(1, 1 + n_keep, device=device)
         keep_idx = (
             torch.arange(batch_size, device=device)[:, None] * block_len
             + keep_offsets[None, :]
@@ -648,7 +857,42 @@ class DFlashQwen3ForCausalLM(nn.Module):
             bonus_token_ids,
         )
 
+    def _num_verified_drafts(self, verify_width: torch.Tensor | None = None) -> int:
+        """Return the drafts per request that the target verifies.
+
+        This is ``num_speculative_tokens``, which can be less than the
+        checkpoint width ``block_size - 1``, or the length of
+        ``verify_width`` when it is given. The query block always has
+        ``block_size`` tokens.
+
+        Raises:
+            ValueError: If the width is not in ``[1, block_size - 1]``.
+        """
+        if verify_width is not None:
+            num_drafts = int(verify_width.shape[0])
+        else:
+            num_drafts = int(self.num_speculative_tokens)
+        block_len = self.config.block_size
+        if not 1 <= num_drafts <= block_len - 1:
+            raise ValueError(
+                f"DFlash num_speculative_tokens ({num_drafts}) must be between 1 "
+                f"and block_size - 1 ({block_len - 1})"
+            )
+        return num_drafts
+
     def _sample_draft_tokens(self, logits: torch.Tensor) -> torch.Tensor:
+        if (
+            getattr(self, "_sharded_argmax", False)
+            and self.on_device_sampling_config is not None
+            and self.on_device_sampling_config.all_greedy
+        ):
+            # The same ids as the sampler's distributed argmax (lowest id on a
+            # tie), without the fp32 copy of the logits, the second
+            # lowest-index pass, and the second all-gather.
+            return sharded_greedy_argmax(
+                logits,
+                self.tp_group.device_group if self.world_size > 1 else None,
+            )
         if self.on_device_sampling_config is not None:
             return self.sampler(
                 logits,
@@ -820,3 +1064,61 @@ class DFlashQwen3ForCausalLM(nn.Module):
             attn.v_cache = kv_caches[layer_name][1]
 
         self.model._build_fused_kv_buffers()
+        self._setup_fp8_kv_scales()
+
+    def _setup_fp8_kv_scales(self) -> None:
+        """FP8 KV for the drafter: analytic per-layer scales, no calibration.
+
+        The decode kernel needs ``k_scale`` / ``v_scale`` for an FP8 cache (it
+        rejects an FP8 cache with bf16 active K/V), and the drafter checkpoint
+        has no KV scales. Both come from the weights:
+
+        * K is stored after the weighted RMSNorm (``k_norm``) and RoPE, so
+          ``|k_i| < sqrt(d) * max|w_knorm|`` (RoPE rotates pairs).
+        * V is ``x @ W_v`` for an RMS-normed input ``x = w * x_hat`` with
+          ``||x_hat|| < sqrt(H)``: the context rows use ``hidden_norm``, the draft
+          block rows use the layer's ``input_layernorm``. Cauchy-Schwarz gives
+          ``|v_j| < sqrt(H) * max(||w_hn * W_v[:, j]||, ||w_ln * W_v[:, j]||)``.
+
+        ``qscale = FP8_MAX / (margin * bound)``, reduced with MAX over the TP
+        group (the scales are compile-time constants of a NEFF every rank shares).
+        A non-FP8 cache leaves the scales unset. Ported from the muse-glimmer
+        DFlash FP8 KV change (9497c5f, e2b542d).
+        """
+        layers = self.model.layers
+        attn0 = layers[0].self_attn
+        if attn0.k_cache is None or attn0.k_cache.dtype not in _FP8_KV_DTYPES:
+            return
+        if attn0.qkv_proj_weight.is_meta:  # CPU compile: weights not loaded
+            raise NotImplementedError("DFlash drafter FP8 KV scales need the drafter weights")
+        import math
+
+        H = attn0.hidden_size
+        w_hn = self.model.hidden_norm.weight.detach().cpu().float()
+        bounds = []
+        for layer in layers:
+            a = layer.self_attn
+            w_k = a.k_norm.weight.detach().cpu().float()
+            k_bound = math.sqrt(a.head_dim) * float(w_k.abs().max())
+            w_ln = layer.input_layernorm.weight.detach().cpu().float()
+            qkv = a.qkv_proj_weight.detach().cpu().float()  # [H, q + 2 kv]
+            w_v = qkv[:, a.q_size + a.kv_size :]
+            v_col = torch.maximum(
+                (w_hn[:, None] * w_v).norm(dim=0), (w_ln[:, None] * w_v).norm(dim=0)
+            )
+            bounds += [k_bound, math.sqrt(H) * float(v_col.max())]
+        t = torch.tensor(bounds, dtype=torch.float32)
+        tp = get_tp_group()
+        if tp.world_size > 1:
+            torch.distributed.all_reduce(
+                t, op=torch.distributed.ReduceOp.MAX, group=tp.cpu_group
+            )
+        dev = attn0.k_cache.device
+        for i, layer in enumerate(layers):
+            a = layer.self_attn
+            k_q = FP8_CLAMP_MAX / (_FP8_KV_BOUND_MARGIN * float(t[2 * i]))
+            v_q = FP8_CLAMP_MAX / (_FP8_KV_BOUND_MARGIN * float(t[2 * i + 1]))
+            a.k_scale = torch.full((1, 1), k_q, dtype=torch.float32).to(dev)
+            a.v_scale = torch.full((1, 1), v_q, dtype=torch.float32).to(dev)
+            a.k_scale_float = k_q
+            a.v_scale_float = v_q

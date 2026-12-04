@@ -144,6 +144,8 @@ def segmented_prefill_enabled(
         return True
     kv_is_fp8 = isinstance(cache_dtype, str) and cache_dtype.startswith("fp8")
     if kv_is_fp8 and not neuron_config_dict.get("fp8_packed_kv", False):
+        # Explicit kv_segment_size_buckets returned above; a non-packed FP8
+        # cache never defaults segmented prefill on.
         return False
     return (
         get_default_kv_segment_size_buckets(max_num_batched_tokens, max_model_len)

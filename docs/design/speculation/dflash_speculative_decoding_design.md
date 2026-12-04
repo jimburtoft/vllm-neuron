@@ -134,6 +134,20 @@ A standard Qwen3 decoder layer (attention + MLP with pre-norms), but its
 attention runs in a **non-causal decode** mode: `self_attn.forward_decode()` is
 called with an explicit non-causal `attention_mask`.
 
+**Per-layer attention.** A draft config with `layer_types` sets the mask of each
+layer (`DFlashConfig.layer_attention`, the same rules as upstream vLLM
+`qwen3_dflash._resolve_layer_attention`):
+
+| Layer type | Context keys | Keys in the query block |
+|---|---|---|
+| `full_attention` | all | all (bidirectional) |
+| `sliding_attention` | `(p - sliding_window, p]` of query position `p` | causal |
+
+`dflash_config.use_swa`, `dflash_config.swa_window_size` and
+`dflash_config.causal` override these rules. A draft without `layer_types` keeps
+one non-causal full mask for all layers. The draft KV cache stays a full-attention
+cache. Only the mask applies the window.
+
 **`DFlashQwen3Model`** (backbone):
 
 - A small, checkpoint-configured number of `DFlashQwen3DecoderLayer`s form the decoder stack.

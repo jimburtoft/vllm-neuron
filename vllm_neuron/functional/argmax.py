@@ -171,9 +171,134 @@ def _compute_local_max(tensor: Tensor, dim: int) -> tuple[Tensor, Tensor]:
         if is_3d:
             value = value.unsqueeze(0)
             index = index.unsqueeze(0)
+        # The kernel's choice among exactly equal maxima depends on its stage layout,
+        # i.e. on the row count, so a 1-row decode step and a multi-row speculative
+        # verify step could pick different tokens for the same logits. Return the
+        # lowest index of the maximum, as torch.argmax does.
+        index = _lowest_index_of(tensor, value, dim)
         return value, index
     else:
         return torch.max(tensor, dim=dim, keepdim=True)
+
+
+def _lowest_index_of(tensor: Tensor, value: Tensor, dim: int) -> Tensor:
+    """Lowest index along ``dim`` where ``tensor`` equals ``value`` (keepdim, int64)."""
+    n = tensor.shape[dim]
+    shape = [1] * tensor.dim()
+    shape[dim] = n
+    idx = torch.arange(n, device=tensor.device, dtype=torch.int32).view(shape)
+    cand = torch.where(tensor == value.to(tensor.dtype), idx, torch.full_like(idx, n))
+    return torch.amin(cand, dim=dim, keepdim=True).to(torch.int64)
+
+
+def _shard_argmax_chunks(rows: int, width: int) -> int:
+    """Return the chunk count of the first stage of :func:`sharded_greedy_argmax`.
+
+    It is the largest power of two ``c`` with ``rows * c <= 128`` that divides
+    ``width``. Then ``rows * c`` rows fill the partitions of one reduction.
+
+    Example:
+        >>> _shard_argmax_chunks(15, 65536), _shard_argmax_chunks(1, 65536)
+        (8, 128)
+    """
+    c = 1
+    while rows * c * 2 <= 128 and width % (c * 2) == 0:
+        c *= 2
+    if c == 1:
+        # More than 64 rows (DFlash at batch >= 5). One chunk is a full-width
+        # iota/where/amin per row, and neuronx-cc fails to compile that at
+        # 128 x 65536 (NCC_IIIV902). Split the width so each chunk is at most
+        # 8192 wide; the result is the same index.
+        while width // c > 8192 and width % (c * 2) == 0:
+            c *= 2
+    return c
+
+
+def _local_lowest_argmax(x: Tensor) -> tuple[Tensor, Tensor]:
+    """Return the max and its lowest index of each row of ``x`` ``[R, V]``.
+
+    Two stages in the dtype of ``x`` (no fp32 copy): a max over ``C`` chunks of
+    each row, then a max over the chunk maxima. Each stage takes the lowest
+    index that holds its max, so the result is the index of ``torch.argmax``.
+
+    Returns:
+        ``(value [R], index [R] int32)``. A NaN row gives index ``V``.
+    """
+    rows, width = x.shape
+    chunks = _shard_argmax_chunks(rows, width)
+    chunk_w = width // chunks
+    # [R * C, W]: R * C rows, not R, on the partitions of each pass.
+    x2 = x.reshape(rows * chunks, chunk_w)
+    m1 = torch.amax(x2, dim=-1, keepdim=True)  # [R * C, 1]
+    iota = torch.arange(chunk_w, device=x.device, dtype=torch.int32).view(1, -1)
+    i1 = torch.amin(torch.where(x2 == m1, iota, torch.full_like(iota, chunk_w)), dim=-1)
+    m1 = m1.view(rows, chunks)
+    i1 = i1.view(rows, chunks)
+    offsets = (torch.arange(chunks, device=x.device, dtype=torch.int32) * chunk_w).view(
+        1, -1
+    )
+    m = torch.amax(m1, dim=-1, keepdim=True)  # [R, 1]
+    cand = torch.where(m1 == m, i1 + offsets, torch.full_like(i1, width))
+    return m.squeeze(-1), torch.amin(cand, dim=-1)
+
+
+def combine_shard_argmax(values: Tensor, indices: Tensor, shard_size: int) -> Tensor:
+    """Combine the per-shard maxima of a vocab-sharded argmax.
+
+    Args:
+        values: ``[tp, R]`` max of each shard (any float dtype; compared exactly).
+        indices: ``[tp, R]`` lowest local index of that max in each shard.
+        shard_size: Vocab width of one shard. Shard ``r`` holds ids
+            ``[r * shard_size, (r + 1) * shard_size)``.
+
+    Returns:
+        ``[R]`` int64 global index: the lowest id that holds the global max,
+        the same as ``torch.argmax`` over the concatenated shards.
+    """
+    tp = values.shape[0]
+    offs = (
+        torch.arange(tp, device=indices.device, dtype=torch.int64) * shard_size
+    ).view(tp, 1)
+    gidx = indices.to(torch.int64) + offs
+    best = torch.amax(values, dim=0, keepdim=True)
+    cand = torch.where(values == best, gidx, torch.full_like(gidx, tp * shard_size))
+    return torch.amin(cand, dim=0)
+
+
+def sharded_greedy_argmax(
+    logits: Tensor, process_group: Optional[ProcessGroup] = None
+) -> Tensor:
+    """Greedy token ids of vocab-sharded logits, with the lowest-id tie-break.
+
+    Gives the same ids as ``torch.argmax`` over the full (gathered) vocab, and
+    the same ids as :func:`argmax`. It differs from :func:`argmax` in cost:
+
+    * It reads the logits in their own dtype. :func:`argmax` writes an fp32
+      copy first. A bf16 to fp32 cast does not change the order, so the ids
+      are the same.
+    * The lowest-index search is part of the two-stage max. :func:`argmax`
+      runs the NKI max and then a second full pass (``_lowest_index_of``).
+    * One all-gather of ``(value, index)`` packed as fp32 (an id below 2**24
+      is exact in fp32), not two.
+
+    Args:
+        logits: ``[R, V_shard]`` logits of this rank's contiguous vocab shard.
+        process_group: TP group of the shards. None (or size 1) means the
+            logits are the full vocab.
+
+    Returns:
+        ``[R]`` int32 token ids, the same on all ranks. A NaN row gives an id
+        clamped to the last vocab id.
+    """
+    rows, width = logits.shape
+    value, index = _local_lowest_argmax(logits)
+    tp = 1 if process_group is None else torch.distributed.get_world_size(process_group)
+    if tp == 1:
+        return index.clamp(max=width - 1).to(torch.int32)
+    packed = torch.stack([value.to(torch.float32), index.to(torch.float32)], dim=-1)
+    gathered = all_gather_tensor(packed, 0, group=process_group).view(tp, rows, 2)
+    ids = combine_shard_argmax(gathered[..., 0], gathered[..., 1], width)
+    return ids.clamp(max=tp * width - 1).to(torch.int32)
 
 
 def _can_use_nki_max(tensor: Tensor, dim: int) -> bool:

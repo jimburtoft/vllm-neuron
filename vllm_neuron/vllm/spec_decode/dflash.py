@@ -66,30 +66,44 @@ def dflash_checkpoint_block_size(draft_hf_config: Any) -> int:
 
 
 def validate_dflash_config(
-    num_speculative_tokens: int, max_num_seqs: int, draft_hf_config: Any
+    num_speculative_tokens: int,
+    max_num_seqs: int,
+    draft_hf_config: Any,
+    allow_partial_verify: bool = False,
 ) -> None:
     """Check that a speculative configuration fits a DFlash draft checkpoint.
 
+    There is no limit on the verification tokens of one step
+    (``max_num_seqs * (K + 1)``). The distributed argmax uses ``torch.max``
+    when the rows exceed the NKI kernel limit (``argmax._can_use_nki_max``).
+
+    With ``allow_partial_verify``, ``K`` can be less than the checkpoint
+    width. The draft still runs its full trained block and the target
+    verifies only the first ``K`` drafts. Greedy verification of a prefix of
+    the proposal is exact, so the output does not change.
+
     Args:
         num_speculative_tokens: Configured drafts per step ``K``.
-        max_num_seqs: Largest number of decode rows per step.
+        max_num_seqs: Largest number of decode rows per step. Kept for the
+            callers; no limit applies.
         draft_hf_config: Draft model Hugging Face configuration.
+        allow_partial_verify: Accept ``1 <= K <= block_size - 1``. When
+            ``False``, ``K`` must equal ``block_size - 1``.
 
     Raises:
-        AssertionError: If one step verifies more than 256 tokens.
-        ValueError: If ``K`` differs from the checkpoint's ``block_size - 1``.
+        ValueError: If ``K`` does not fit the checkpoint's ``block_size - 1``.
     """
-    num_verify_tokens = max_num_seqs * (num_speculative_tokens + 1)
-    # TODO: Remove this guard once the distributed argmax kernel supports
-    # more than 256 verification rows.
-    assert num_verify_tokens <= 256, (
-        "DFlash currently supports at most 256 verification tokens; "
-        f"max_num_seqs={max_num_seqs} with "
-        f"num_speculative_tokens={num_speculative_tokens} would verify "
-        f"{num_verify_tokens} tokens at once"
-    )
+    del max_num_seqs  # no verify-token limit; see the docstring
     checkpoint_block_size = dflash_checkpoint_block_size(draft_hf_config)
     checkpoint_draft_width = checkpoint_block_size - 1
+    if allow_partial_verify:
+        if not 1 <= num_speculative_tokens <= checkpoint_draft_width:
+            raise ValueError(
+                "DFlash num_speculative_tokens must be between 1 and the draft "
+                f"checkpoint width (block_size - 1 = {checkpoint_draft_width}); "
+                f"got {num_speculative_tokens} for block_size={checkpoint_block_size}"
+            )
+        return
     if num_speculative_tokens != checkpoint_draft_width:
         raise ValueError(
             "DFlash num_speculative_tokens must equal the draft checkpoint width "
@@ -209,11 +223,26 @@ class DFlashProposer:
         self.on_device_sampling = on_device_sampling
         self.num_speculative_tokens = self.speculative_config.num_speculative_tokens
 
+        # K below the checkpoint width verifies a prefix of the full draft
+        # block. The draft graph keeps its trained block of block_size query
+        # tokens, so its first K drafts are the same tokens as at full width.
         validate_dflash_config(
             self.num_speculative_tokens,
             self.vllm_config.scheduler_config.max_num_seqs,
             self.draft_model_config.hf_config,
+            allow_partial_verify=True,
         )
+        self.block_size = dflash_checkpoint_block_size(
+            self.draft_model_config.hf_config
+        )
+        if self.num_speculative_tokens < self.block_size - 1:
+            logger.info(
+                "DFlash verifies %d of the %d drafts of each block "
+                "(draft block_size=%d is unchanged)",
+                self.num_speculative_tokens,
+                self.block_size - 1,
+                self.block_size,
+            )
 
         self.model: nn.Module | None = None
         self.attn_layer_names: list[str] = []
@@ -224,20 +253,30 @@ class DFlashProposer:
         num_tokens: int,
         num_reqs: int,
         device: torch.device | None = None,
+        num_verify_tokens: int | None = None,
     ) -> dict[str, torch.Tensor]:
-        """Build no-op correction tensors for warmup and graph capture."""
+        """Build no-op correction tensors for warmup and graph capture.
+
+        ``num_verify_tokens`` is the verify width of the step (default
+        ``num_speculative_tokens``).
+        """
         if device is None:
             device = self.device
+        width = (
+            self.num_speculative_tokens
+            if num_verify_tokens is None
+            else num_verify_tokens
+        )
 
         prev_sampled_token_ids = torch.zeros(
             num_reqs,
-            self.num_speculative_tokens + 1,
+            width + 1,
             dtype=torch.int32,
             device=device,
         )
         prev_num_draft_tokens = torch.full(
             (num_reqs,),
-            self.num_speculative_tokens,
+            width,
             dtype=torch.int32,
             device=device,
         )
@@ -315,11 +354,27 @@ class DFlashProposer:
         num_tokens: int,
         num_reqs: int,
         device: torch.device | None = None,
+        num_verify_tokens: int | None = None,
+        context_width: int | None = None,
     ) -> dict[str, Any]:
-        """Build synthetic inputs for DFlash warmup and graph capture."""
+        """Build synthetic inputs for DFlash warmup and graph capture.
+
+        ``num_verify_tokens`` selects the verify width of the warmed graph
+        (default ``num_speculative_tokens``).
+
+        ``context_width`` (adaptive verify width) is the verify width ``w`` of
+        the step before the draft. The context has ``1 + w`` rows per request,
+        the target's rejection output keeps ``K + 1`` columns, and the draft
+        returns all K drafts, so it is the default call with fewer context rows.
+        """
         assert self.model is not None
         if device is None:
             device = self.device
+        width = (
+            self.num_speculative_tokens
+            if num_verify_tokens is None
+            else num_verify_tokens
+        )
 
         hidden_size = self.model.config.hidden_size
         num_aux = self._num_aux_hidden_state_layers()
@@ -339,8 +394,10 @@ class DFlashProposer:
             device=device,
         )
 
-        if num_tokens == num_reqs * (1 + self.num_speculative_tokens):
+        if context_width is not None:
             raw_sampled_cols = self.num_speculative_tokens + 1
+        elif num_tokens == num_reqs * (1 + width):
+            raw_sampled_cols = width + 1
         else:
             raw_sampled_cols = 1
         raw_sampled_token_ids = torch.ones(
@@ -351,12 +408,12 @@ class DFlashProposer:
         )
         cur_num_draft_tokens = torch.full(
             (num_reqs,),
-            self.num_speculative_tokens,
+            width if context_width is None else context_width,
             dtype=torch.int32,
             device=device,
         )
 
-        return {
+        inputs = {
             "target_token_ids": target_token_ids,
             "target_positions": target_positions,
             "target_hidden_states": target_hidden_states,
@@ -364,15 +421,20 @@ class DFlashProposer:
             "raw_sampled_token_ids": raw_sampled_token_ids,
             "cur_num_draft_tokens": cur_num_draft_tokens,
             **self._build_noop_async_spec_correction_kwargs(
-                num_tokens, num_reqs, device=device
+                num_tokens, num_reqs, device=device, num_verify_tokens=num_verify_tokens
             ),
         }
+        if num_verify_tokens is not None:
+            inputs["num_verify_tokens"] = num_verify_tokens
+        return inputs
 
     def warmup(
         self,
         num_tokens: int,
         num_reqs: int,
         attn_metadata: AttentionMetadata,
+        num_verify_tokens: int | None = None,
+        context_width: int | None = None,
     ) -> None:
         """Warm up the compiled DFlash proposal path.
 
@@ -380,21 +442,33 @@ class DFlashProposer:
             num_tokens: Total synthetic token count.
             num_reqs: Number of synthetic requests.
             attn_metadata: Attention metadata for the warmup bucket.
+            num_verify_tokens: Verify width of the warmed graph. None warms
+                ``num_speculative_tokens`` (the graph of the default call).
+            context_width: Verify width of the step before the draft, for the
+                adaptive width (see :meth:`_build_synthetic_inputs`).
 
         Example:
             >>> proposer.warmup(10, 1, attn_metadata)
         """
         assert self.model is not None
         logger.info(
-            "DFlash warmup: num_tokens=%d, num_reqs=%d",
+            "DFlash warmup: num_tokens=%d, num_reqs=%d, verify width=%s",
             num_tokens,
             num_reqs,
+            self.num_speculative_tokens
+            if num_verify_tokens is None
+            else num_verify_tokens,
         )
 
         draft_output = self.propose(
             attn_metadata=attn_metadata,
             is_warmup=True,
-            **self._build_synthetic_inputs(num_tokens, num_reqs),
+            **self._build_synthetic_inputs(
+                num_tokens,
+                num_reqs,
+                num_verify_tokens=num_verify_tokens,
+                context_width=context_width,
+            ),
         )
 
         if self.vllm_config.scheduler_config.async_scheduling:
@@ -408,6 +482,8 @@ class DFlashProposer:
         num_reqs: int,
         attn_metadata: AttentionMetadata,
         device: torch.device | None = None,
+        num_verify_tokens: int | None = None,
+        context_width: int | None = None,
     ) -> None:
         """Extract the DFlash HLO graph with the capture backend.
 
@@ -416,6 +492,8 @@ class DFlashProposer:
             num_reqs: Number of requests in the batch.
             attn_metadata: Full attention metadata.
             device: Optional device for synthetic inputs.
+            num_verify_tokens: Verify width of the graph (see :meth:`warmup`).
+            context_width: See :meth:`warmup`.
 
         Example:
             >>> proposer.graph_extract(10, 1, attn_metadata)
@@ -436,7 +514,13 @@ class DFlashProposer:
                 attn_metadata=attn_metadata,
                 is_warmup=True,
                 model_override=self.capture_backend_model,
-                **self._build_synthetic_inputs(num_tokens, num_reqs, device=device),
+                **self._build_synthetic_inputs(
+                    num_tokens,
+                    num_reqs,
+                    device=device,
+                    num_verify_tokens=num_verify_tokens,
+                    context_width=context_width,
+                ),
             )
         except CaptureComplete:
             logger.debug(
@@ -444,6 +528,14 @@ class DFlashProposer:
                 num_tokens,
                 num_reqs,
             )
+
+    def _verify_width_marker(self, width: int, device: torch.device) -> torch.Tensor:
+        """Return a cached ``[width]`` int32 tensor whose length is the width."""
+        cache = self.__dict__.setdefault("_verify_width_markers", {})
+        key = (width, str(device))
+        if key not in cache:
+            cache[key] = torch.zeros(width, dtype=torch.int32, device=device)
+        return cache[key]
 
     def validate_same_kv_cache_group(self, kv_cache_config: KVCacheConfig) -> None:
         """Validate that all DFlash layers share one KV-cache group."""
@@ -600,6 +692,7 @@ class DFlashProposer:
         cur_num_draft_tokens: torch.Tensor | None = None,
         is_warmup: bool = False,
         model_override: nn.Module | None = None,
+        num_verify_tokens: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Propose DFlash draft tokens for the current target step.
 
@@ -617,13 +710,18 @@ class DFlashProposer:
             cur_num_draft_tokens: Current-step proposed draft counts.
             is_warmup: Whether this call is a compile/warmup invocation.
             model_override: Optional capture-backend model.
+            num_verify_tokens: Drafts to return for the next verify step, from
+                1 to ``num_speculative_tokens``. None returns
+                ``num_speculative_tokens`` drafts and calls the model with the
+                same arguments as before. Each value is its own draft graph.
 
         Returns:
             Tuple of ``(draft_token_ids, drafts_only)``. ``draft_token_ids`` has
             shape ``[num_reqs, 1 + num_speculative_tokens]`` and includes the
             bonus token followed by drafts. ``drafts_only`` has shape
             ``[num_reqs, num_speculative_tokens]`` and is used by rejection
-            sampling.
+            sampling. When ``num_speculative_tokens < block_size - 1``, the
+            drafts are the first ``num_speculative_tokens`` of the block.
         """
         assert self.model is not None
         assert attn_metadata, "DFlash requires draft attention metadata"
@@ -636,15 +734,38 @@ class DFlashProposer:
         last_token_indices = last_token_indices.to(device)
         raw_sampled_token_ids = raw_sampled_token_ids.to(device)
 
+        if num_verify_tokens is not None and not (
+            1 <= num_verify_tokens <= self.num_speculative_tokens
+        ):
+            raise ValueError(
+                f"DFlash num_verify_tokens ({num_verify_tokens}) must be between 1 "
+                f"and num_speculative_tokens ({self.num_speculative_tokens})"
+            )
+        width = (
+            self.num_speculative_tokens
+            if num_verify_tokens is None
+            else num_verify_tokens
+        )
+
         if prev_sampled_token_ids is None:
+            # A packed prefill step has uneven rows; the runner then passes the
+            # real per-token request index. Otherwise use the even split.
+            packed_rows = req_indices_per_token
             correction_kwargs = self._build_noop_async_spec_correction_kwargs(
-                target_hidden_states.shape[0],
+                target_hidden_states.shape[0]
+                if packed_rows is None
+                else batch_size,
                 batch_size,
                 device=device,
+                num_verify_tokens=num_verify_tokens,
             )
             prev_sampled_token_ids = correction_kwargs["prev_sampled_token_ids"]
             prev_num_draft_tokens = correction_kwargs["prev_num_draft_tokens"]
-            req_indices_per_token = correction_kwargs["req_indices_per_token"]
+            req_indices_per_token = (
+                correction_kwargs["req_indices_per_token"]
+                if packed_rows is None
+                else packed_rows.to(device)
+            )
         else:
             assert prev_num_draft_tokens is not None
             assert req_indices_per_token is not None
@@ -655,7 +776,7 @@ class DFlashProposer:
         if cur_num_draft_tokens is None:
             cur_num_draft_tokens = torch.full(
                 (batch_size,),
-                self.num_speculative_tokens,
+                width,
                 dtype=torch.int32,
                 device=device,
             )
@@ -665,6 +786,14 @@ class DFlashProposer:
         base_model = getattr(self.model, "_orig_mod", self.model)
         backbone = base_model.model
         block_len = backbone.config.block_size
+        # The verify width goes to the model as the length of a marker tensor,
+        # so each width is a separate graph by shape. The default call does not
+        # pass it, and its graph is the same as before.
+        width_kwargs = {}
+        if num_verify_tokens is not None:
+            width_kwargs["verify_width"] = self._verify_width_marker(
+                num_verify_tokens, device
+            )
         with (
             contextlib.nullcontext()
             if is_warmup
@@ -680,6 +809,7 @@ class DFlashProposer:
                 prev_num_draft_tokens=prev_num_draft_tokens,
                 req_indices_per_token=req_indices_per_token,
                 cur_num_draft_tokens=cur_num_draft_tokens,
+                **width_kwargs,
             )
             draft_token_ids, drafts_only = model_output[:2]
 

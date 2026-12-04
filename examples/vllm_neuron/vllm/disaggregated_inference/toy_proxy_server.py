@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import argparse
+import hashlib
 import itertools
 import logging
 import os
@@ -132,6 +133,18 @@ def parse_args():
     # One Python process relays about 25k streamed tokens per second. Use more
     # worker processes for more than one decode node.
     parser.add_argument("--workers", type=int, default=1)
+    # How the proxy picks a prefill engine. round_robin ignores the conversation,
+    # so a tiled prefill node finds a prefix about 1 time in N. session_hash sends
+    # every request of one session to the same prefill engine: the engine index is
+    # sha256(<session header>) mod N, so each worker process picks the same engine.
+    # A request without the header uses round robin. Decode always uses round robin.
+    parser.add_argument(
+        "--prefill-routing",
+        choices=("round_robin", "session_hash"),
+        default="round_robin",
+    )
+    # aiperf sends X-Correlation-ID, one value for each conversation.
+    parser.add_argument("--session-header", type=str, default="X-Correlation-ID")
     # Uvicorn closes an idle client connection after 5 s by default. A benchmark
     # client that reuses the connection can send a request at the moment of the
     # close, and the request fails without a trace in this log.
@@ -156,6 +169,27 @@ def parse_args():
     args.decoder_instances = list(zip(args.decoder_hosts, args.decoder_ports))
 
     return args
+
+
+def session_hash_index(session_key: str, num_engines: int) -> int:
+    """Return the engine index of a session for ``--prefill-routing session_hash``.
+
+    Example:
+        >>> session_hash_index("abc", 4)
+        1
+    """
+    digest = hashlib.sha256(session_key.encode("utf-8")).hexdigest()
+    return int(digest, 16) % num_engines
+
+
+def get_prefill_client(app, request: Request):
+    """Return the prefill client of a request, by the ``--prefill-routing`` policy."""
+    if global_args.prefill_routing == "session_hash":
+        session_key = request.headers.get(global_args.session_header)
+        if session_key:
+            idx = session_hash_index(session_key, len(app.state.prefill_clients))
+            return app.state.prefill_clients[idx]
+    return get_next_client(app, "prefill")
 
 
 def get_next_client(app, service_type: str):
@@ -295,8 +329,8 @@ async def _handle_completions(api: str, request: Request):
         # Preserve client-provided kv_transfer_params (multi-turn D→P).
         client_kv_params = req_data.pop("kv_transfer_params", None)
 
-        # Get the next prefill client in round-robin fashion
-        prefill_client_info = get_next_client(request.app, "prefill")
+        # Pick the prefill client by the --prefill-routing policy.
+        prefill_client_info = get_prefill_client(request.app, request)
 
         # Build prefill request data. If client sent kv_transfer_params
         # with remote_block_ids (from a previous D response), forward them

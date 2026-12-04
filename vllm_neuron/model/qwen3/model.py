@@ -495,6 +495,18 @@ class Qwen3Attention(nn.Module):
                 attention_dp_rank=0,
                 kv_needs_a2a=False,
             )
+            # The kernel returns K_new as [d_head, B, kv_heads, S]. The torch
+            # fallback (CPU mode) returns [d_head, B * kv_heads, S] in the same
+            # order. Give scatter_new_kv the 4D layout in both cases.
+            if K_new.dim() == 3:
+                K_new = K_new.view(self.head_dim, B, nkh, S_decode)
+
+            if attn_metadata[layer_name].get("skip_kv_write", False):
+                # The caller does not read these K/V from the cache (DFlash
+                # query block, VLLM_NEURON_DFLASH_SKIP_BLOCK_KV_WRITE).
+                if self.world_size > 1:
+                    self.tp_group.all_reduce(output)
+                return output
 
             scatter_new_kv(
                 self.k_cache,
@@ -556,6 +568,12 @@ class Qwen3Attention(nn.Module):
             attention_dp_rank=0,
             kv_needs_a2a=False,
         )
+
+        if attn_metadata[layer_name].get("skip_kv_write", False):
+            # See the GQA branch above.
+            if self.world_size > 1:
+                self.tp_group.all_reduce(output)
+            return output
 
         # Manual KV cache update
         block_indices, position_indices = paged_slot_indices(

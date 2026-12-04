@@ -103,7 +103,7 @@ def build_blockwise_mapping(
     # Kernel configs
     max_chunk_size = 16384
     chunk_size = min(total_tokens, max_chunk_size)
-    f_len = min(128, total_tokens // 16)
+    f_len = _indexed_flatten_f_len(total_tokens, block_size)
 
     # When TP-sharded, the kernel processes E_kernel = E_local // tp_degree experts
     # per rank. The kernel constraints must be checked against E_kernel, not E_local.
@@ -532,6 +532,38 @@ def _can_use_find_nonzero_indices_kernel(
         return False
 
     return True
+
+
+def _indexed_flatten_f_len(total_tokens: int, block_size: int) -> int:
+    """Return the indexed_flatten row length for ``total_tokens`` tokens.
+
+    Keep ``min(128, total_tokens // 16)`` when it divides both ``total_tokens``
+    and ``block_size`` and leaves a multiple of 16 rows. Otherwise take the
+    largest power of two below it that does. A power-of-two token count keeps the first value. A count such as 1536
+    gives 32 (96 does not divide a 256-token block, and 64 leaves 24 rows).
+
+    Example:
+        >>> _indexed_flatten_f_len(1536, 256)
+        32
+    """
+    first = max(1, min(128, total_tokens // 16))
+    if (
+        total_tokens % first == 0
+        and (total_tokens // first) % 16 == 0
+        and block_size % first == 0
+    ):
+        return first
+    # Largest power of two below the first value.
+    f_len = 1 << (first.bit_length() - 1)
+    while f_len >= 1:
+        if (
+            total_tokens % f_len == 0
+            and (total_tokens // f_len) % 16 == 0
+            and block_size % f_len == 0
+        ):
+            return f_len
+        f_len //= 2
+    return first
 
 
 def _can_use_indexed_flatten_kernel(

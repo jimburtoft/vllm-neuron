@@ -365,6 +365,10 @@ class NeuronNixlConnectorWorker(NixlConnectorWorker):
         # cleanup (see _cleanup_remote_engine).
         self._tp_size: dict[str, int] = {}
         self._block_size: dict[str, int] = {}
+        # Block sizes of the KV-cache transfer groups, sorted. More than one entry
+        # means a hybrid model whose groups share one page length (for example
+        # Gemma4: a 32-token SWA page and a 16-token global page of equal bytes).
+        self._group_block_sizes: list[int] = []
 
     # ── Override: register_kv_caches ─────────────────────────────────────
 
@@ -495,17 +499,15 @@ class NeuronNixlConnectorWorker(NixlConnectorWorker):
         self._uses_region_group_mapping = False
         self._mixed_mem_types = False
         # vLLM 0.30 (#53781) derives block_size from the transfer groups (lcm)
-        # rather than cache_config. This connector keys its page ratio and local
-        # handle on it and assumes one block size for every slab, so refuse a
-        # silent divergence.
-        transfer_block_sizes = {
-            g.kv_cache_spec.block_size for g in self.kv_cache_config.transfer_groups
-        }
-        if len(transfer_block_sizes) > 1:
-            raise ValueError(
-                "Neuron K/V-slab registration needs one block size across "
-                f"KV-cache groups, got {sorted(transfer_block_sizes)}"
-            )
+        # rather than cache_config. Groups with different block sizes are safe
+        # here: the slab check above proves that every slab has one page length,
+        # every group draws its block ids from one pool, and a descriptor is
+        # region * num_blocks + block id. The page ratio and the local handle key
+        # on the lcm, which is equal on both sides only when the peer has the
+        # same groups, so _validate_remote_agent_handshake refuses any other peer.
+        self._group_block_sizes = sorted(
+            {g.kv_cache_spec.block_size for g in self.kv_cache_config.transfer_groups}
+        )
 
         if self.pp_size > 1:
             start_layer, end_layer = self.model_config.get_layers_start_end_indices(
@@ -648,6 +650,27 @@ class NeuronNixlConnectorWorker(NixlConnectorWorker):
                 "parallelism. Use prefill TP <= decode TP, or shard the "
                 "prefill KV with DCP."
             )
+        # Mixed group block sizes (see register_kv_caches) work only between
+        # matched engines. With a different peer, the page ratio and the head
+        # split would read the lcm block size as a real page ratio.
+        group_block_sizes = getattr(self, "_group_block_sizes", [])
+        if len(group_block_sizes) > 1:
+            remote_bs = getattr(nixl_agent_meta, "block_size", None)
+            remote_lens = list(nixl_agent_meta.block_lens)
+            if (
+                remote_bs != self.block_size
+                or remote_lens[:1] != self.block_len_per_layer[:1]
+                or remote_dcp != self._local_dcp_size
+            ):
+                raise RuntimeError(
+                    "Unsupported DI topology: the KV-cache groups have more than "
+                    f"one block size ({group_block_sizes}), and the peer "
+                    "differs from this engine (block_size "
+                    f"{remote_bs} vs {self.block_size}, block_len "
+                    f"{remote_lens[:1]} vs {self.block_len_per_layer[:1]}, DCP "
+                    f"{remote_dcp} vs {self._local_dcp_size}). Use the same "
+                    "block size, TP degree and DCP degree on prefill and decode."
+                )
         # both should have num_kv_cache_groups entres
         assert len(nixl_agent_meta.kv_caches_base_addr) == len(
             self.block_len_per_layer

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from importlib.abc import Loader, MetaPathFinder
 from importlib.machinery import PathFinder
+import os
 import sys
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -276,6 +277,19 @@ def _v2_dflash_unsupported_features(vllm_config: object) -> list[str]:
         unsupported.append("DFlash with KV transfer")
     if _neuron_config_dict(vllm_config).get("fp8_packed_kv"):
         unsupported.append("DFlash with packed FP8 KV")
+    long_prompt = os.getenv("VLLM_NEURON_DFLASH_LONG_PROMPT_TOKENS", "").strip()
+    if long_prompt.lstrip("-").isdigit() and int(long_prompt) > 0:
+        # The verify width by prompt length is built in the V1 runner only. The
+        # same rule turns it on as dflash_verify_width_policy.
+        unsupported.append("DFlash verify width by prompt length")
+    if os.getenv("VLLM_NEURON_DFLASH_ADAPTIVE", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    ):
+        # Same rule as dflash_verify_width.adaptive_width_requested.
+        unsupported.append("DFlash adaptive verify width")
     return unsupported
 
 
@@ -801,6 +815,12 @@ def get_neuron_model_runner_v2_policy(
             and lm_head_dp_size > 1
         ):
             unsupported.append("structured outputs with LM-head data parallelism")
+    # Packed multi-request prefill (VLLM_NEURON_MAX_PREFILLS_PER_BATCH > 1) is
+    # implemented in the V1 runner only (vllm_neuron/vllm/core/packed_prefill.py).
+    from vllm_neuron.vllm.core import packed_prefill
+
+    if packed_prefill.requested_max_prefills() > 1:
+        unsupported.append("packed multi-request prefill")
     kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
     # A pooling model runs prefill graphs only, and its output is read back in
     # the same step. vLLM turns async scheduling off for pooling by default.
@@ -1262,6 +1282,30 @@ def _apply_neuron_policy_patch(vllm_config_cls: type) -> None:
     # Upstream validation is GPU-specific; use the Neuron feature policy while
     # preserving the same VllmConfig validation entrypoint.
     vllm_config_cls._validate_v2_model_runner = validate_neuron_model_runner
+    _allow_mixed_dflash_drafts_on_v1(vllm_config_cls)
+
+
+def _allow_mixed_dflash_drafts_on_v1(vllm_config_cls: type) -> None:
+    """Accept a DFlash draft with mixed sliding and full layers on Model Runner V1.
+
+    Upstream vLLM rejects these drafts on V1, because its GPU draft needs one
+    KV-cache group per attention type, which only V2 has. The Neuron DFlash
+    draft keeps one full-length KV cache for every layer and applies each
+    layer's sliding window in its attention mask
+    (``vllm_neuron/model/qwen3/dflash_model.py``). So the upstream reason does
+    not apply. The other V1 checks stay.
+    """
+    original = vllm_config_cls.__dict__.get("_get_v1_model_runner_unsupported_features")
+    if original is None or getattr(original, "_neuron_mixed_dflash", False):
+        return
+
+    def _get_v1_model_runner_unsupported_features(self) -> list[str]:
+        return [f for f in original(self) if f != "mixed sliding/full dflash drafts"]
+
+    _get_v1_model_runner_unsupported_features._neuron_mixed_dflash = True  # type: ignore[attr-defined]
+    vllm_config_cls._get_v1_model_runner_unsupported_features = (
+        _get_v1_model_runner_unsupported_features
+    )
 
 
 def patch_vllm_config_for_neuron() -> None:

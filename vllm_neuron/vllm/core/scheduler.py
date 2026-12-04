@@ -7,7 +7,9 @@ It uses a holdback queue pattern for cleaner request management and
 bucket-aware admission control.
 """
 
+import copy
 import logging
+import os
 from collections import deque
 from enum import Enum, auto
 from typing import TYPE_CHECKING
@@ -20,6 +22,7 @@ from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import Request, RequestStatus
 
 from vllm_neuron import envs
+from vllm_neuron.vllm.core import kv_admission, packed_prefill
 from vllm_neuron.metrics import (
     NUM_BATCHED_TOKENS_PADDING,
     NUM_SEQS_PADDING,
@@ -53,6 +56,17 @@ if TYPE_CHECKING:
     from vllm.v1.structured_output import StructuredOutputManager
 
 logger = logging.getLogger(__name__)
+
+# Real-peak admission: charge a request in decode only its decode-phase blocks.
+_ADMISSION_DECODE_ONLY = os.environ.get("VLLM_NEURON_ADMISSION_DECODE_ONLY", "0") == "1"
+
+
+def _dflash_adaptive_log_enabled() -> bool:
+    """Whether to log the DFlash adaptive width of every step (VLLM_NEURON_DFLASH_ADAPTIVE_LOG=1)."""
+    import os
+
+    return os.getenv("VLLM_NEURON_DFLASH_ADAPTIVE_LOG", "") == "1"
+
 
 # The attribute that marks a KV cache wrapper of a NeuronScheduler. Its value is
 # the scheduler that owns the wrapper.
@@ -160,12 +174,45 @@ class NeuronScheduler(Scheduler):
             include_finished_set=include_finished_set,
             log_stats=log_stats,
         )
+        self._add_draft_slots_to_input_budget(vllm_config)
 
         self.log_stats = log_stats
         self.max_num_seqs = vllm_config.scheduler_config.max_num_seqs
+        # Async spec decode: the worker corrects positions on device for the drafts
+        # of a step whose output this scheduler did not apply yet. Each output names
+        # its step and the last step whose output was applied (`_stamp_step`).
+        self._step_id = 0
+        self._last_applied_step = 0
         self.max_model_len = vllm_config.model_config.max_model_len
         self.model_name = vllm_config.model_config.model
         self._align_cut_prefill_chunks = self._needs_chunk_alignment(vllm_config)
+        # DFlash verify width (None when the env vars are not set): by prompt
+        # length (the async placeholders of a long request get its shorter
+        # width), or adaptive (each step's drafts are trimmed in schedule()).
+        from vllm_neuron.vllm.spec_decode.dflash_verify_width import (
+            DFlashAdaptiveWidthPolicy,
+            dflash_width_policy,
+        )
+
+        self._dflash_verify_width = dflash_width_policy(vllm_config)
+        self._dflash_adaptive = (
+            self._dflash_verify_width
+            if isinstance(self._dflash_verify_width, DFlashAdaptiveWidthPolicy)
+            else None
+        )
+        self._dflash_adaptive_states: dict = {}
+        self._single_shot_prefill = self._is_single_shot_prefill(vllm_config)
+        if (
+            self._single_shot_prefill
+            and vllm_config.scheduler_config.long_prefill_token_threshold > 0
+        ):
+            logger.warning(
+                "long_prefill_token_threshold=%d splits a prompt into chunks. "
+                "Segmented prefill is off, so a later chunk cannot attend to an "
+                "earlier chunk. The output is wrong. Set kv_segment_size_buckets "
+                "in neuron_config, or unset long_prefill_token_threshold.",
+                vllm_config.scheduler_config.long_prefill_token_threshold,
+            )
 
         self._instrument_encoder_cache_manager()
         self._cap_encoder_budget_to_bucket(vllm_config)
@@ -317,8 +364,44 @@ class NeuronScheduler(Scheduler):
                 self.num_batched_tokens_buckets,
             )
 
-        # Prefill batch size limit (currently 1, may expand in future)
-        self.max_prefills_per_batch: int = 1
+        # Prefill batch size limit. 1 unless VLLM_NEURON_MAX_PREFILLS_PER_BATCH asks
+        # for packed prefill and the configuration supports it (packed_prefill.py).
+        from vllm_neuron.vllm.core import packed_prefill
+
+        self.max_prefills_per_batch, packed_off_reason = (
+            packed_prefill.resolve_max_prefills(vllm_config)
+        )
+        if packed_off_reason is not None:
+            logger.warning(
+                "%s=%d ignored (%s); one prefill per step.",
+                packed_prefill.ENV,
+                packed_prefill.requested_max_prefills(),
+                packed_off_reason,
+            )
+        # Real-token cap of a packed prefill step: the largest bucket, the step
+        # token budget and the optional VLLM_NEURON_PACKED_PREFILL_MAX_TOKENS.
+        self.max_prefills_per_batch = packed_prefill.effective_rows(
+            self.max_prefills_per_batch, self.num_batched_tokens_buckets
+        )
+        self._packed_token_budget: int = 0
+        if self.max_prefills_per_batch > 1:
+            self._packed_token_budget = packed_prefill.packed_bucket_limit(
+                self.num_batched_tokens_buckets,
+                min(
+                    self.max_num_scheduled_tokens,
+                    vllm_config.scheduler_config.max_num_batched_tokens,
+                ),
+            )
+            if self._packed_token_budget == 0:
+                self.max_prefills_per_batch = 1
+        if self.max_prefills_per_batch > 1:
+            logger.info(
+                "Packed prefill: up to %d whole prompts per prefill step, %d real "
+                "tokens at most (buckets %s).",
+                self.max_prefills_per_batch,
+                self._packed_token_budget,
+                self.num_batched_tokens_buckets,
+            )
 
         # Parse num_seqs_buckets for decode batch size buckets
         if "num_seqs_buckets" in neuron_config:
@@ -390,7 +473,20 @@ class NeuronScheduler(Scheduler):
         # The prefill end of each resumed request. See _prefill_end().
         self._resumed_prefill_end: dict[str, int] = {}
 
-        if 0 < max_concurrent < self.max_num_seqs:
+        # Opt-in: admit by the sum of each live request's real peak KV blocks
+        # (sliding-window groups shrink to the window after prefill) instead of
+        # the worst-case count cap above. See kv_admission.py.
+        self._real_admission: kv_admission.AdmissionParams | None = None
+        self._kv_high_water: int = 0
+        self._kv_used_high_water: int = 0
+        self._real_preemptions: int = 0
+        if envs.VLLM_NEURON_SWA_REAL_ADMISSION:
+            self._real_admission = self._build_real_admission(
+                vllm_config, kv_cache_config
+            )
+        if self._real_admission is not None:
+            self._max_kv_concurrent = self.max_num_seqs
+        elif 0 < max_concurrent < self.max_num_seqs:
             logger.warning(
                 "max_num_seqs (%d) exceeds worst-case KV cache capacity (%d "
                 "concurrent requests at max_model_len=%d, assuming no prefix "
@@ -460,7 +556,13 @@ class NeuronScheduler(Scheduler):
                 if grammar is not None:
                     grammar.rollback(len(jf_tokens))
 
+        if getattr(self, "_dflash_adaptive", None) is not None:
+            self._observe_dflash_acceptance(scheduler_output, model_runner_output)
         result = super().update_from_output(scheduler_output, model_runner_output)
+        self._note_applied_step(scheduler_output)
+        if getattr(self, "_dflash_adaptive", None) is not None:
+            self._drop_finished_dflash_states()
+        self._emit_max_model_len_finishes(result)
 
         # Prefill-async pipeline: retire producers from the send-lane once their
         # KV send completes. super() above frees a finished-sending req and deletes
@@ -590,7 +692,144 @@ class NeuronScheduler(Scheduler):
                     "jump-forward decoding is enabled (max_jump_forward_tokens="
                     f"{self.max_jump_forward_tokens})."
                 )
+        self._clamp_spec_max_tokens(request)
         super().add_request(request)
+
+    def _finish_requests_at_max_model_len(self) -> None:
+        """Finish running requests that can never be scheduled again.
+
+        The base scheduler gives a running request at most
+        ``max_model_len - num_computed_tokens - 1`` new tokens. Under async spec
+        decode ``num_computed_tokens`` can reach that bound while output
+        placeholders stay unsettled, so the request gets 0 tokens every step and
+        ``check_stop`` never runs for it. Such a request would hold its KV blocks
+        forever. On a step that scheduled nothing, finish it as length-capped,
+        as a request without spec decode ends at max_model_len.
+
+        Example:
+            >>> scheduler._finish_requests_at_max_model_len()  # doctest: +SKIP
+        """
+        limit = self.max_model_len - self.num_sampled_tokens_per_step
+        stuck = [
+            r.request_id
+            for r in self.running
+            if r.num_computed_tokens >= limit and not r.is_prefill_chunk
+        ]
+        if not stuck:
+            return
+        pending = getattr(self, "_mml_finished", None)
+        if pending is None:
+            pending = self._mml_finished = []
+        for req_id in stuck:
+            r = self.requests[req_id]
+            pending.append((req_id, r.client_index))
+        logger.warning(
+            "Finishing %d request(s) at max_model_len %d that cannot be scheduled "
+            "again (num_computed_tokens at the limit with %s output placeholders): %s",
+            len(stuck),
+            self.max_model_len,
+            [self.requests[r].num_output_placeholders for r in stuck],
+            stuck,
+        )
+        self.finish_requests(stuck, RequestStatus.FINISHED_LENGTH_CAPPED)
+
+    def _emit_max_model_len_finishes(self, engine_core_outputs) -> None:
+        """Give the client a length-capped final output for each request that
+        `_finish_requests_at_max_model_len` finished. ``finish_requests`` only
+        lists the request id in ``finished_requests``, which the API server does
+        not treat as an end of stream."""
+        pending = getattr(self, "_mml_finished", None)
+        if not pending:
+            return
+        from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs, FinishReason
+
+        for req_id, client_index in pending:
+            eco = engine_core_outputs.get(client_index)
+            if eco is None:
+                eco = engine_core_outputs[client_index] = EngineCoreOutputs()
+            eco.outputs.append(
+                EngineCoreOutput(req_id, [], finish_reason=FinishReason.LENGTH)
+            )
+        pending.clear()
+
+    def _log_stalled_requests(self) -> None:
+        """Debug: log the state of running requests on a step that scheduled nothing."""
+        self._stall_steps = getattr(self, "_stall_steps", 0) + 1
+        n = self._stall_steps
+        if n not in (1, 10, 100) and n % 1000 != 0:
+            return
+        for r in self.running:
+            logger.warning(
+                "STALL step %d: req %s status=%s prompt=%d num_tokens=%d "
+                "num_tokens_with_spec=%d computed=%d placeholders=%d out=%d "
+                "max_tokens=%d spec_ids=%d spec_disabled=%s prefill_chunk=%s",
+                n,
+                r.request_id,
+                r.status,
+                r.num_prompt_tokens,
+                r.num_tokens,
+                r.num_tokens_with_spec,
+                r.num_computed_tokens,
+                r.num_output_placeholders,
+                r.num_output_tokens,
+                r.max_tokens,
+                len(r.spec_token_ids),
+                getattr(r, "_async_spec_disabled", False),
+                r.is_prefill_chunk,
+            )
+
+    def _clamp_spec_max_tokens(self, request: Request) -> None:
+        """Keep an async spec-decode request from reaching max_model_len.
+
+        Near max_model_len `_update_after_schedule` turns spec off for the
+        request, and the base scheduler limits each step to
+        ``max_model_len - num_computed_tokens - 1`` tokens. With async output
+        placeholders the request reaches 0 schedulable tokens before
+        ``check_stop`` sees ``num_tokens >= max_model_len``, so it is never
+        scheduled again and never finished. It keeps its KV blocks, and the
+        engine waits on it forever.
+
+        Clamp ``max_tokens`` so that the prompt plus every output token stays
+        below the point where spec turns off (``max_model_len - 3 - 2 * K``),
+        less ``VLLM_NEURON_SPEC_CLAMP_MARGIN`` tokens (default 64). The margin
+        covers the in-flight steps and the output placeholders that can stay
+        unsettled near the limit: on trn2 with DFlash K=7 a request was seen
+        with 21 placeholders (3 x K) that no output ever settled, so its
+        ``num_computed_tokens`` ran 20 tokens ahead of its real tokens.
+        The request then ends on ``max_tokens`` (FINISHED_LENGTH_CAPPED), as a
+        request without spec does at max_model_len. A request that already
+        fits is not changed.
+
+        Example:
+            >>> scheduler._clamp_spec_max_tokens(request)  # doctest: +SKIP
+        """
+        if self.num_spec_tokens <= 0 or not envs.VLLM_NEURON_SPEC_CLAMP_MAX_TOKENS:
+            return
+        if getattr(request, "pooling_params", None) is not None:
+            return
+        limit = (
+            self.max_model_len
+            - 3
+            - 2 * self.num_spec_tokens
+            - envs.VLLM_NEURON_SPEC_CLAMP_MARGIN
+        )
+        room = limit - request.num_prompt_tokens
+        if room < 1 or request.max_tokens <= room:
+            return
+        logger.debug(
+            "Request %s: max_tokens %d -> %d so prompt + output (%d + %d) stays "
+            "below max_model_len %d - 3 - 2 * num_spec_tokens (%d) with spec decode.",
+            request.request_id,
+            request.max_tokens,
+            room,
+            request.num_prompt_tokens,
+            room,
+            self.max_model_len,
+            self.num_spec_tokens,
+        )
+        request.max_tokens = room
+        if request.sampling_params is not None:
+            request.sampling_params.max_tokens = room
 
     def _free_request(self, request, delay_free_blocks: bool = False):
         """Attach this request's EC locators onto kv_transfer_params for the PD.
@@ -628,6 +867,40 @@ class NeuronScheduler(Scheduler):
         params = dict(kv_xfer_params) if kv_xfer_params else {}
         params["ec_locator"] = ec_locator
         return params, ec_xfer_params
+
+    def _add_draft_slots_to_input_budget(self, vllm_config: "VllmConfig") -> None:
+        """Keep each prefill chunk at max_num_batched_tokens with parallel drafting.
+
+        vLLM removes ``max_num_new_slots_for_drafting`` slots from the input budget
+        of each request. With DFlash and K speculative tokens, a prefill chunk then
+        has ``max_num_batched_tokens - K`` tokens. The next chunk starts in the
+        middle of a KV block, and the segmented prefill attention on the device
+        reads incorrect prior KV. The Neuron drafter does not put the draft slots
+        into the target batch. Thus add the slots to the input budget of this
+        scheduler. ``max_num_scheduled_tokens`` still limits the target batch.
+
+        Args:
+            vllm_config: vLLM configuration object.
+
+        Example:
+            >>> # max_num_batched_tokens=2048 with DFlash K=15 gives an input
+            >>> # budget of 2063, so a prefill chunk has 2048 tokens.
+        """
+        spec = vllm_config.speculative_config
+        slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
+        if slots <= 0:
+            return
+        # Change a copy only. The engine and the workers share the original config.
+        scheduler_config = copy.copy(self.scheduler_config)
+        scheduler_config.max_num_batched_tokens += slots
+        self.scheduler_config = scheduler_config
+        logger.info(
+            "Scheduler input budget: %d tokens (max_num_batched_tokens + %d draft "
+            "slots). A prefill chunk keeps %d tokens.",
+            scheduler_config.max_num_batched_tokens,
+            slots,
+            self.max_num_scheduled_tokens,
+        )
 
     def _instrument_encoder_cache_manager(self) -> None:
         """Wrap ``EncoderCacheManager.check_and_update_cache`` to emit metrics.
@@ -769,8 +1042,20 @@ class NeuronScheduler(Scheduler):
         step, so that the chunk passes it. The model encodes a step that needs
         more than one bucket in several encoder runs.
 
-        Engines without segmented prefill, and encoder-only engines, keep the
-        base result.
+        Engines without segmented prefill (single-shot prefill) cannot split a
+        prompt at all, because a later chunk attends only to its own tokens.
+        The platform rejects a request whose items cannot fit one prefill step
+        alone. A request that fits alone can still be cut when other requests
+        in flight hold the encoder cache or the step budget. Such a request
+        gets no tokens in this step, and runs whole in a later step. It holds
+        no encoder-cache space while it waits, and the running requests free
+        their items, so it cannot wait forever. The guard applies only when
+        ``num_new_tokens`` finishes the prompt: with single-shot prefill the
+        token budget is at least ``max_model_len``, and a cut from
+        ``long_prefill_token_threshold`` (see the init warning) or from draft
+        slots is a different split.
+
+        Encoder-only engines keep the base result.
 
         Args:
             request: The request to schedule.
@@ -795,6 +1080,14 @@ class NeuronScheduler(Scheduler):
             encoder_compute_budget,
             shift_computed_tokens,
         )
+        if self._single_shot_prefill:
+            return self._defer_split_prompt(
+                request,
+                num_computed_tokens,
+                num_new_tokens,
+                encoder_compute_budget,
+                result,
+            )
         if not self._align_cut_prefill_chunks:
             return result
         extra_budget = 0
@@ -910,6 +1203,50 @@ class NeuronScheduler(Scheduler):
             model_config.max_model_len,
             vllm_config.cache_config.cache_dtype,
         )
+
+    @staticmethod
+    def _is_single_shot_prefill(vllm_config: "VllmConfig") -> bool:
+        """Return True if this engine prefills each prompt in one step.
+
+        Without segmented prefill, a prefill step attends only to its own
+        tokens, so a prompt must not be split. An encoder-only engine has no
+        prefill.
+        """
+        model_config = vllm_config.model_config
+        multimodal_config = getattr(model_config, "multimodal_config", None)
+        if getattr(multimodal_config, "mm_encoder_only", False):
+            return False
+        return not NeuronScheduler._needs_chunk_alignment(vllm_config)
+
+    def _defer_split_prompt(
+        self,
+        request: Request,
+        num_computed_tokens: int,
+        num_new_tokens: int,
+        encoder_compute_budget: int,
+        result: tuple,
+    ) -> tuple:
+        """Return no tokens for a single-shot prompt that the base result splits.
+
+        See ``_try_schedule_encoder_inputs``. The other base results pass
+        through.
+        """
+        scheduled_tokens = result[1]
+        if not (
+            0 < scheduled_tokens < num_new_tokens
+            and num_computed_tokens + num_new_tokens >= request.num_prompt_tokens
+            and num_computed_tokens < request.num_prompt_tokens
+        ):
+            return result
+        logger.debug(
+            "Deferring prefill of request %s. The encoder cache cannot take its "
+            "multimodal input yet. A split prompt needs segmented prefill "
+            "(%d of %d tokens would be scheduled).",
+            request.request_id,
+            scheduled_tokens,
+            num_new_tokens,
+        )
+        return ([], 0, encoder_compute_budget) + tuple([] for _ in result[3:])
 
     def _can_end_chunk_at(self, request: Request, cut_item: int, aligned: int) -> bool:
         """Return True if a prefill chunk can end at ``aligned`` and still progress.
@@ -1116,6 +1453,82 @@ class NeuronScheduler(Scheduler):
             request = self.requests.get(req_id)
             if request is not None and request.num_preemptions:
                 self._resumed_prefill_end[req_id] = request.num_tokens
+
+    @staticmethod
+    def _is_packable_prefill(request: Request) -> bool:
+        """A fresh, whole, text-only prompt that may share a prefill step."""
+        return (
+            request.num_computed_tokens == 0
+            and request.num_tokens == request.num_prompt_tokens
+            and (not request.mm_features or packed_prefill.multimodal_packing())
+            and not request.use_structured_output
+            and getattr(request, "prompt_embeds", None) is None
+            and getattr(request, "lora_request", None) is None
+            and request.kv_transfer_params is None
+            and request.status == RequestStatus.WAITING
+        )
+
+    def _can_pack_with_waiting(self, request: Request) -> bool:
+        """Packed prefill: may ``request`` join the prompts already in ``waiting``?
+
+        Every prompt of the step must be packable, and their tokens must fit the
+        packed budget whole. Running + admitted requests stay under the caps.
+        """
+        if self.max_prefills_per_batch <= 1:
+            return False
+        if not self._is_packable_prefill(request):
+            return False
+        if not all(self._is_packable_prefill(r) for r in self.waiting):
+            return False
+        # With prefix caching, the base scheduler gives a request its cached
+        # prefix after admission, so it is no longer a fresh prompt. Pack only
+        # requests without a cache hit (a hit runs alone on the segmented path).
+        if self._has_prefix_cache_hit(request) or any(
+            self._has_prefix_cache_hit(r) for r in self.waiting
+        ):
+            return False
+        # Two prompts of one step that share a full first block would also give
+        # the later one a cache hit when the earlier one allocates its blocks.
+        if self._shares_first_block(request, self.waiting):
+            return False
+        total = request.num_tokens + sum(r.num_tokens for r in self.waiting)
+        if total > self._packed_token_budget:
+            return False
+        live = self._kv_in_use_for_admission() + len(self.waiting) + 1
+        return live <= min(self.max_num_seqs, self._max_kv_concurrent)
+
+    def _has_prefix_cache_hit(self, request: Request) -> bool:
+        """Return whether the prefix cache holds a block of this prompt.
+
+        Example:
+            >>> scheduler._has_prefix_cache_hit(request)  # doctest: +SKIP
+            False
+        """
+        if not getattr(self.cache_config, "enable_prefix_caching", False):
+            return False
+        _, num_cached, _ = self.kv_cache_manager.get_computed_blocks(request)
+        return num_cached > 0
+
+    def _shares_first_block(self, request: Request, others) -> bool:
+        """Return whether ``request`` has the same first full KV block as another prompt.
+
+        With prefix caching, a later prompt of a step gets a cache hit from the
+        blocks that an earlier prompt of the same step allocates. A packed step
+        needs fresh prompts, so keep such a prompt for a later step.
+
+        Example:
+            >>> scheduler._shares_first_block(request, [])  # doctest: +SKIP
+            False
+        """
+        if not getattr(self.cache_config, "enable_prefix_caching", False):
+            return False
+        hashes = getattr(request, "block_hashes", None)
+        if not hashes:
+            return False
+        first = hashes[0]
+        return any(
+            (getattr(r, "block_hashes", None) or [None])[0] == first for r in others
+        )
 
     def _kv_in_use(self) -> int:
         """Requests currently pinning KV blocks against the worst-case cap
@@ -1394,6 +1807,163 @@ class NeuronScheduler(Scheduler):
         self._refused_prefill_need = None
         return False
 
+    def _build_real_admission(
+        self, vllm_config: "VllmConfig", kv_cache_config: "KVCacheConfig"
+    ) -> "kv_admission.AdmissionParams | None":
+        """Describe the KV groups for real-peak admission, or None to fall back.
+
+        Every input comes from the live configs: the pool size, each group's spec
+        (block size, window, retained tokens) and vLLM's own per-group charge, and
+        the real max_concurrent_batches / spec / lookahead / watermark settings.
+        """
+        from vllm.utils.math_utils import cdiv
+        from vllm.v1.kv_cache_interface import (
+            FullAttentionSpec,
+            MLAAttentionSpec,
+            SlidingWindowMLASpec,
+            SlidingWindowSpec,
+        )
+
+        reason = None
+        if not kv_cache_config.kv_cache_groups:
+            reason = "no KV cache groups"
+        elif vllm_config.kv_transfer_config is not None:
+            reason = "a KV connector is configured"
+        elif vllm_config.parallel_config.decode_context_parallel_size > 1:
+            reason = "decode context parallelism is enabled"
+        groups: list[kv_admission.GroupDesc] = []
+        for group in kv_cache_config.kv_cache_groups if reason is None else []:
+            spec = group.kv_cache_spec
+            upstream = cdiv(
+                spec.max_memory_usage_bytes(vllm_config), spec.page_size_bytes
+            )
+            # Exact types only: subclasses (R-SWA, sink, chunked-local, ...) free
+            # blocks differently, so they fall back to the worst-case cap.
+            if type(spec) in (SlidingWindowSpec, SlidingWindowMLASpec):
+                groups.append(
+                    kv_admission.GroupDesc(
+                        kind="swa",
+                        block_size=spec.block_size,
+                        upstream_blocks=upstream,
+                        sliding_window=spec.sliding_window,
+                        extra_retained_tokens=spec.extra_retained_tokens,
+                    )
+                )
+            elif type(spec) in (FullAttentionSpec, MLAAttentionSpec):
+                groups.append(
+                    kv_admission.GroupDesc(
+                        kind="full", block_size=spec.block_size, upstream_blocks=upstream
+                    )
+                )
+            else:
+                reason = f"unsupported KV spec {type(spec).__name__}"
+                break
+        if reason is not None:
+            logger.warning(
+                "VLLM_NEURON_SWA_REAL_ADMISSION=1 ignored (%s); keeping the "
+                "worst-case KV admission cap.",
+                reason,
+            )
+            return None
+
+        decode_tokens = 1 + vllm_config.num_speculative_tokens + max(
+            0, self.max_jump_forward_tokens
+        )
+        params = kv_admission.make_params(
+            groups,
+            num_blocks=kv_cache_config.num_blocks,
+            max_model_len=self.max_model_len,
+            max_concurrent_batches=vllm_config.max_concurrent_batches,
+            decode_tokens=decode_tokens,
+            lookahead_tokens=vllm_config.num_lookahead_tokens,
+            watermark_blocks=int(
+                vllm_config.scheduler_config.watermark * kv_cache_config.num_blocks
+            ),
+        )
+        ml_prompt = self.max_model_len // 2
+        logger.info(
+            "Real-peak KV admission enabled: pool %d blocks (%d usable), %d SWA + %d "
+            "full-attention groups, max_concurrent_batches=%d, decode tokens/step=%d. "
+            "Per-request charge: upstream %d blocks (count cap %d) vs real peak "
+            "%d blocks for a %d-token prompt + %d new tokens (%d concurrent of that "
+            "shape). Admission sums each live request's real peak.",
+            params.num_blocks,
+            params.usable_blocks,
+            sum(g.kind == "swa" for g in groups),
+            sum(g.kind == "full" for g in groups),
+            params.max_concurrent_batches,
+            params.decode_tokens,
+            params.upstream_blocks_per_request,
+            params.legacy_cap,
+            kv_admission.request_peak_blocks(params, ml_prompt, self.max_model_len),
+            ml_prompt,
+            self.max_model_len - ml_prompt,
+            kv_admission.uniform_cap(params, ml_prompt, self.max_model_len - ml_prompt),
+        )
+        return params
+
+    def _real_peak_blocks(self, request: Request) -> int:
+        """Real per-request peak KV blocks (all groups) for the rest of its life.
+
+        A request whose prefill has not finished (waiting, preempted, or mid
+        prefill) will prefill every token it has so far (a preempted one
+        re-prefills its outputs too); after that, only the prompt counts.
+        """
+        params = self._real_admission
+        assert params is not None
+        if request.num_computed_tokens < request.num_tokens and (
+            request.num_computed_tokens < self._prefill_end(request)
+            or request.status != RequestStatus.RUNNING
+        ):
+            prefill_len = request.num_tokens
+        else:
+            prefill_len = request.num_prompt_tokens
+        final_len = request.num_prompt_tokens + request.max_tokens
+        # Past its first decode step, a request's sliding-window groups have
+        # already dropped the blocks outside the window (vLLM frees them in the
+        # next allocate_slots), so its prefill peak is behind it. With hybrid KV
+        # and prompt-dominated requests (ASR) the prefill term otherwise charges
+        # the whole prompt in every group for the request's whole life.
+        if (
+            _ADMISSION_DECODE_ONLY
+            and request.status == RequestStatus.RUNNING
+            and request.num_computed_tokens > self._prefill_end(request)
+        ):
+            return kv_admission.decode_phase_blocks(params, final_len)
+        return kv_admission.request_peak_blocks(params, prefill_len, final_len)
+
+    def _real_kv_demand(self) -> int:
+        """Sum of real peaks over requests that hold or will hold KV this step."""
+        return sum(self._real_peak_blocks(r) for r in self.running) + sum(
+            self._real_peak_blocks(r) for r in self.waiting
+        )
+
+    def _real_kv_room_for(self, request: Request) -> bool:
+        params = self._real_admission
+        assert params is not None
+        return (
+            self._real_kv_demand() + self._real_peak_blocks(request)
+            <= params.usable_blocks
+        )
+
+    def _record_real_kv_high_water(self) -> None:
+        live = len(self.running)
+        if live <= self._kv_high_water:
+            return
+        self._kv_high_water = live
+        pool = self.kv_cache_manager.block_pool
+        used = pool.num_gpu_blocks - pool.get_num_free_blocks()
+        self._kv_used_high_water = max(self._kv_used_high_water, used)
+        if live % 16 == 0 or live == self.max_num_seqs:
+            logger.info(
+                "Real-peak KV admission: %d live requests (new high), %d KV blocks "
+                "in use, real-peak demand %d of %d usable.",
+                live,
+                used,
+                self._real_kv_demand(),
+                self._real_admission.usable_blocks,
+            )
+
     def _is_dispatched_producer(self, request: Request) -> bool:
         """A do_remote_decode producer past its (final) prefill chunk and safe to
         park: it holds KV blocks awaiting the async send but no longer needs the
@@ -1565,8 +2135,10 @@ class NeuronScheduler(Scheduler):
         if self.has_prefill_in_running:
             return False
 
-        # Check prefill batch capacity (only 1 prefill at a time)
+        # Check prefill batch capacity (only 1 prefill at a time unless packed)
         if len(self.waiting) >= self.max_prefills_per_batch:
+            return False
+        if self.waiting and not self._can_pack_with_waiting(request):
             return False
 
         # The KV cache stopped the last prefill. Let the running requests free
@@ -1597,6 +2169,24 @@ class NeuronScheduler(Scheduler):
                     self._kv_in_use_for_admission(),
                     self._max_kv_concurrent,
                 )
+            return False
+
+        # Real-peak admission (opt-in): admit only while the sum of every live
+        # request's real peak KV blocks fits the pool, so no later allocate_slots
+        # can fail and preempt.
+        if self._real_admission is not None and not self._real_kv_room_for(request):
+            if not self._kv_exhaustion_warned:
+                logger.warning(
+                    "Prefill deferred: %d requests hold a real-peak KV demand of %d "
+                    "blocks; request %s needs %d more of %d usable. Waiting for "
+                    "decode requests to complete.",
+                    self._kv_in_use(),
+                    self._real_kv_demand(),
+                    request.request_id,
+                    self._real_peak_blocks(request),
+                    self._real_admission.usable_blocks,
+                )
+                self._kv_exhaustion_warned = True
             return False
 
         return True
@@ -1886,8 +2476,17 @@ class NeuronScheduler(Scheduler):
                 padded_tokens = self._calculate_padded_count(num_tokens)
                 padding_added = padded_tokens - num_tokens
 
-                # Store padded count separately
-                scheduler_output.num_scheduled_tokens_padded[req_id] = padded_tokens
+                # Store padded count separately. A prompt that may be packed
+                # (bucket <= the packed limit) keeps its real count: the runner
+                # lays the step out back to back and pads only the last row to
+                # the bucket of the total (packed_prefill.pack_padding).
+                # A 1-token prompt keeps its bucket so the step still reads as
+                # prefill (the runner overwrites the counts either way).
+                scheduler_output.num_scheduled_tokens_padded[req_id] = (
+                    num_tokens
+                    if num_tokens > 1 and padded_tokens <= self._packed_token_budget
+                    else padded_tokens
+                )
 
                 # Observe padded token count metric
                 bucket_name = f"prefill_s{padded_tokens}"
@@ -2015,6 +2614,9 @@ class NeuronScheduler(Scheduler):
         # step hides the running decodes, and the base would admit it past
         # max_loras), not counted as a pending prefill, and restored at the front
         # of waiting in step 5. The waiters behind it are still considered.
+        if getattr(self, "_dflash_adaptive", None) is not None:
+            self._apply_dflash_adaptive_widths()
+
         so_waiters: list[Request] = []
         deferred_passthrough: list[Request] = []
         lora_blocked: list[Request] = []
@@ -2197,20 +2799,26 @@ class NeuronScheduler(Scheduler):
         if has_structured_output_waiting:
             # Show the candidate next to running decodes only when it is a KV pull.
             # A grammar can become ready during the base call, and Neuron cannot
-            # mix a prefill with decodes in one batch.
+            # mix a prefill with decodes in one batch. A grammar waiter is never
+            # packed with other prompts, so it stays visible only when no other
+            # prompt waits this step.
             # The base scheduler admits the shown candidate without can_schedule().
             # So count the KV holders as can_schedule() does, the hidden decodes too.
             can_admit = (
                 admits_waiting
                 and (not self.running or so_candidate_is_kv_pull)
-                and len(self.waiting) < self.max_prefills_per_batch
+                and not self.waiting
                 and not self.at_capacity
                 and not self.has_prefill_in_running
                 and self._kv_in_use_for_admission() + len(running_holdback)
                 < self._max_kv_concurrent
             )
             for req in so_waiters:
-                if can_admit and req is so_candidate:
+                if (
+                    can_admit
+                    and req is so_candidate
+                    and (self._real_admission is None or self._real_kv_room_for(req))
+                ):
                     visible_so.append(req)
                 else:
                     skipped_holdback.append(req)
@@ -2313,7 +2921,140 @@ class NeuronScheduler(Scheduler):
                 self._release_dispatched_producers()
             )
 
+        if self._real_admission is not None:
+            preempted = getattr(scheduler_output, "preempted_req_ids", None)
+            if preempted:
+                self._real_preemptions += len(preempted)
+                logger.warning(
+                    "Real-peak KV admission: %d request(s) preempted this step "
+                    "(%d total) at %d live requests.",
+                    len(preempted),
+                    self._real_preemptions,
+                    len(self.running),
+                )
+            self._record_real_kv_high_water()
+
+        if (
+            envs.VLLM_NEURON_DEBUG_STALLED_REQUESTS
+            and self.running
+            and scheduler_output.total_num_scheduled_tokens == 0
+        ):
+            self._log_stalled_requests()
+        if self.running and scheduler_output.total_num_scheduled_tokens == 0:
+            self._finish_requests_at_max_model_len()
+
+        self._stamp_step(scheduler_output)
         return scheduler_output
+
+    # ------------------------------------------------------------------
+    # DFlash adaptive verify width (VLLM_NEURON_DFLASH_ADAPTIVE)
+    # ------------------------------------------------------------------
+
+    def _observe_dflash_acceptance(self, scheduler_output, model_runner_output) -> None:
+        """Feed each verify step's accepted-draft count to the adaptive policy.
+
+        Accepted drafts = sampled tokens - 1. The drafts of the step are the
+        scheduled spec tokens, so the count is right for every width.
+        """
+        policy = self._dflash_adaptive
+        spec = scheduler_output.scheduled_spec_decode_tokens
+        sampled = getattr(model_runner_output, "sampled_token_ids", None)
+        index = getattr(model_runner_output, "req_id_to_index", None)
+        if not spec or not sampled or not index:
+            return
+        for req_id, drafts in spec.items():
+            i = index.get(req_id)
+            if i is None or i >= len(sampled) or not drafts:
+                continue
+            request = self.requests.get(req_id)
+            if request is None or request.is_finished():
+                # The base scheduler skips the output of a finished request.
+                continue
+            tokens = sampled[i]
+            if not len(tokens):
+                continue
+            state = self._dflash_adaptive_states.get(req_id)
+            if state is None:
+                state = self._dflash_adaptive_states[req_id] = policy.new_state()
+            num_drafts = len(drafts)
+            policy.observe(state, num_drafts, len(tokens) - 1)
+            state.width_counts[num_drafts] = state.width_counts.get(num_drafts, 0) + 1
+
+    def _drop_finished_dflash_states(self) -> None:
+        """Log and drop the adaptive state of finished requests."""
+        for req_id in list(self._dflash_adaptive_states):
+            if req_id in self.requests:
+                continue
+            state = self._dflash_adaptive_states.pop(req_id)
+            logger.info(
+                "DFlash adaptive width: request %s finished after %d verify steps; "
+                "steps per width %s",
+                req_id,
+                state.steps,
+                dict(sorted(state.width_counts.items())),
+            )
+
+    def _apply_dflash_adaptive_widths(self) -> None:
+        """Trim each running request's drafts to its width for this step.
+
+        The draft returns all K drafts (sync: the real drafts, async: the
+        placeholders). The base scheduler then schedules ``1 + w`` tokens and
+        ``w`` spec tokens. Under async scheduling the output of the step that
+        is still running is not applied yet, so the width uses the acceptance
+        up to the step before it (a one-step lag).
+        """
+        policy = self._dflash_adaptive
+        log_steps = _dflash_adaptive_log_enabled()
+        for request in self.running:
+            spec_ids = request.spec_token_ids
+            if not spec_ids:
+                continue
+            state = self._dflash_adaptive_states.get(request.request_id)
+            width = policy.choose(state, request.num_prompt_tokens)
+            if state is None:
+                state = self._dflash_adaptive_states[request.request_id] = (
+                    policy.new_state()
+                )
+            # A list trimmed by an earlier call that was not scheduled (the
+            # base scheduler resets scheduled ones) gets its full drafts back,
+            # so the width can grow again.
+            trimmed = state.trimmed
+            if trimmed is not None and spec_ids is trimmed[0]:
+                spec_ids = request.spec_token_ids = trimmed[1]
+            state.width = width
+            state.trimmed = None
+            if width < len(spec_ids):
+                request.spec_token_ids = spec_ids[:width]
+                state.trimmed = (request.spec_token_ids, spec_ids)
+            if log_steps:
+                logger.info(
+                    "DFlash adaptive width: request %s step %d width %d "
+                    "(ema accepted %s)",
+                    request.request_id,
+                    state.steps,
+                    min(width, len(spec_ids)),
+                    "-" if state.ema_accepted is None else f"{state.ema_accepted:.2f}",
+                )
+
+    def _note_applied_step(self, scheduler_output: "SchedulerOutput") -> None:
+        """Record that this scheduler applied the output of `scheduler_output`'s step."""
+        self._last_applied_step = max(
+            getattr(self, "_last_applied_step", 0),
+            getattr(scheduler_output, "_neuron_step_id", 0),
+        )
+
+    def _stamp_step(self, scheduler_output: "SchedulerOutput") -> None:
+        """Give the output its step id and the last step whose output this scheduler applied.
+
+        The batch queue lets this scheduler run one step ahead of the outputs, but not
+        always: it waits for an output when it has nothing else to schedule. So the
+        worker reads the lag from these two ids instead of assuming it.
+        """
+        self._step_id = getattr(self, "_step_id", 0) + 1
+        scheduler_output._neuron_step_id = self._step_id
+        scheduler_output._neuron_last_applied_step = getattr(
+            self, "_last_applied_step", 0
+        )
 
     def _call_base_schedule(self, throttle_prefills: bool = False) -> "SchedulerOutput":
         """Delegate to base vllm Scheduler. Override for async behavior."""
@@ -2620,5 +3361,17 @@ class NeuronAsyncScheduler(NeuronScheduler, AsyncScheduler):
                 request._async_spec_disabled = True
             if disabled:
                 request.spec_token_ids = []
+            elif (
+                self._dflash_verify_width is not None
+                and getattr(self, "_dflash_adaptive", None) is None
+            ):
+                width = self._dflash_verify_width.width_for_prompt(
+                    request.num_prompt_tokens
+                )
+                request.spec_token_ids = (
+                    self._spec_token_placeholders[:width]
+                    if width < len(self._spec_token_placeholders)
+                    else self._spec_token_placeholders
+                )
             else:
                 request.spec_token_ids = self._spec_token_placeholders

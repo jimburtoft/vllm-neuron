@@ -786,6 +786,34 @@ def _check_quantized_fallback_at_lnc1(
     )
 
 
+_GELU_TANH_C0 = 0.7978845608028654  # sqrt(2 / pi)
+
+
+def gelu_tanh(x: Tensor) -> Tensor:
+    """Return the tanh approximation of GELU, in a form that Dynamo can trace.
+
+    The native route does not trace ``torch.nn.functional.gelu`` with
+    ``approximate="tanh"``: Dynamo marks the ``torch._C._nn.gelu`` builtin as
+    skipped and stops the graph. This function writes the same formula with
+    ``torch.tanh``. It computes in float32 and rounds once, as the torch CPU
+    kernel does for a bfloat16 input.
+
+    Args:
+        x: Input tensor.
+
+    Returns:
+        ``0.5 * x * (1 + tanh(sqrt(2 / pi) * (x + 0.044715 * x^3)))`` in the
+        dtype of ``x``.
+
+    Example:
+        >>> gelu_tanh(torch.tensor([1.0]))
+        tensor([0.8412])
+    """
+    xf = x.float()
+    out = 0.5 * xf * (1.0 + torch.tanh(_GELU_TANH_C0 * (xf + 0.044715 * xf * xf * xf)))
+    return out.to(x.dtype)
+
+
 def _get_activation_fn(act_fn: ActFnType):
     """Get the corresponding torch activation function.
 
@@ -808,19 +836,34 @@ def _get_activation_fn(act_fn: ActFnType):
     elif act_fn == ActFnType.GELU:
         return torch.nn.functional.gelu
     elif act_fn == ActFnType.GELU_Tanh_Approx:
-        return lambda x: torch.nn.functional.gelu(x, approximate="tanh")
+        return gelu_tanh
     else:
         raise ValueError(f"Unsupported activation function: {act_fn}")
 
 
 def _torch_rms_norm(x: Tensor, weight: Tensor, eps: float, skip_gamma: bool) -> Tensor:
-    """RMSNorm implementation in PyTorch."""
+    """RMSNorm implementation in PyTorch.
+
+    Accumulates in fp32 and casts back to the input dtype once at the end. This is
+    the reference semantics: HuggingFace norms upcast to fp32 even when the module is
+    bf16, and nkilib's own torch reference for the fused MLP kernel computes in fp32.
+    Accumulating the variance in bf16 over a wide hidden size drops the small terms
+    (measured R-ratio 1.43 against the fp32 reference on a 5376-wide norm+MLP
+    component; 1.00 with fp32 accumulation).
+
+    This is the PyTorch fallback, not the NKI kernel: it runs in CPU mode and when the
+    kernel's constraints are not met. Nothing changes on device while the kernel is
+    engaged. ``_torch_layer_norm`` still accumulates in the input dtype; it has no
+    measurement and is left unchanged.
+    """
     # x: [T, H], weight: [1, H]
-    variance = x.pow(2).mean(dim=-1, keepdim=True)
-    x_normed = x * torch.rsqrt(variance + eps)
+    in_dtype = x.dtype
+    xf = x.float()
+    variance = xf.pow(2).mean(dim=-1, keepdim=True)
+    x_normed = xf * torch.rsqrt(variance + eps)
     if not skip_gamma:
-        x_normed = x_normed * weight
-    return x_normed
+        x_normed = x_normed * weight.float()
+    return x_normed.to(in_dtype)
 
 
 def _torch_layer_norm(
