@@ -1,0 +1,109 @@
+# Qwen3-ASR fixes for vllm-neuron 0.32.0.1.3.0 (SDK 2.34)
+
+This branch is the public `v0.32.0.1.3.0` release (vLLM 0.32.0, SDK 2.34) plus the Qwen3-ASR changes below. They were
+first written and measured on vllm-neuron 0.29.0.1.2.0 / SDK 2.33 (branch `qwen3-asr/0.29-champion`) and are ported
+to 0.32 here.
+
+> **Status: ported, not yet re-measured on SDK 2.34.** Every number on this page marked **TBD** will be re-measured
+> on SDK 2.34 hardware. The 0.29 / SDK 2.33 results are kept in the "0.29 reference" column only so the expected
+> direction of each change is visible. Do not quote them as 0.32 results.
+
+**Champion stack (clone both):**
+- vllm-neuron: `https://github.com/jimburtoft/vllm-neuron`, branch `qwen3-asr/0.32-champion` (this branch)
+- nkilib: `https://github.com/jimburtoft/nki-library`, branch `qwen3-asr/2.34-champion`. It holds two single-token
+  decode kernel improvements and the batched-decode improvement, ported to the SDK 2.34 nkilib; see
+  `QWEN3_ASR_CHAMPION.md` there.
+
+```bash
+git clone -b qwen3-asr/0.32-champion https://github.com/jimburtoft/vllm-neuron.git
+git clone -b qwen3-asr/2.34-champion https://github.com/jimburtoft/nki-library.git
+source vllm-neuron/qwen3_asr/setup_champion.sh $PWD/nki-library   # sets PYTHONPATH, private NKI caches, OMP_NUM_THREADS
+```
+
+Run inside an SDK 2.34 vLLM environment (vllm 0.32.0, nki 0.8.x). SDK 2.34 ships nkilib inside the nki wheel
+(`site-packages/nkilib`); the script puts the champion nkilib (`src/nkilib_src`) first on `PYTHONPATH` and checks that
+`vllm_neuron` and `nkilib` resolve to the clones.
+
+## What changed in vllm-neuron 0.32 that matters here
+
+- **Model Runner V2 is the default runner for Qwen3-ASR.** Every runner-side change on this branch (packed prefill,
+  multimodal packing) is implemented for Model Runner V2 as well as V1. The in-graph async reorders
+  (`VLLM_NEURON_MM_ASYNC_REORDER`, `VLLM_NEURON_ASYNC_PREFILL_REORDER`) belong to the V1 runner; Model Runner V2 reads
+  the decode tokens from device-resident request state and has no host swap to remove.
+- **LNC=1 is the default on trn2.** Set `NEURON_LOGICAL_NC_CONFIG=2` for an LNC=2 layout.
+- **Encoder config:** use `encoder_graph_shapes` (`[[block_size, num_blocks], ...]`). `num_encoder_input_buckets` /
+  `encoder_attention_block_size` are deprecated. The encoder cache block is 1 token by default.
+- **Already in 0.32 (not carried on this branch):** LNC launch grids, the TP1 argmax `NCC_IDDT901` workaround,
+  encoder sharding before the conv frontend, `rope_parameters` / `hf_text_config` reads, the GQA decode mask folded
+  layout and the QK-swap `kv_heads` check, encoder warmup per graph, and the API-server accept fix (vLLM 0.32's
+  least-loaded accept replaces our SO_REUSEPORT listeners).
+- **Speculative decoding** with a multimodal model is served by the V1 runner only (the 0.32 runner policy falls back
+  from Model Runner V2 by itself).
+
+## The changes
+
+| change | switch (default) | 0.29 reference (SDK 2.33) | 0.32 / SDK 2.34 |
+|---|---|---|---|
+| Encoder GELU in fp32 | always | fixes the LNC=1 encoder TP2 accuracy miss; encoder −7 % | TBD |
+| Fused encoder attention | `VLLM_NEURON_QWEN3_ASR_ENC_ATTN` (`fused`; `cte` = previous path) | +3.8 % RTFx | TBD |
+| Fused encoder conv frontend | `VLLM_NEURON_QWEN3_ASR_ENC_CONV=nki` (off: `torch`) | within noise | TBD |
+| Fused lm_head + greedy argmax | `VLLM_NEURON_QWEN3_ASR_LMHEAD=fused` (off: `stock`); TP1 all-greedy, no logits gather | within noise | TBD |
+| Packed FP8 KV cache | `--kv-cache-dtype fp8_e4m3` + `"fp8_packed_kv": true` (off); `UNSAFE_FP8FNCAST=1` on trn2 | KV capacity 2x, +4 % RTFx at LNC1 | TBD |
+| In-graph async decode reorder (V1 runner) | `VLLM_NEURON_MM_ASYNC_REORDER` (on; `0` = off) | +7.4 % RTFx | TBD (V1 only) |
+| Async prefill→decode reorder (V1 runner) | `VLLM_NEURON_ASYNC_PREFILL_REORDER` (on; `0` = off) | +1.6 % RTFx | TBD (V1 only) |
+| Prefill KV write in whole blocks | `VLLM_NEURON_QWEN3_ASR_PREFILL_OPT` (`kvblock`; `none` = per-token write; also takes the opt-in `mlpfuse`, `gqa`) | +3.3 % RTFx | TBD |
+| Prefill bucket 416 for 30 s clips | config: `"num_batched_tokens_buckets": [128,256,416,512,1024]` | +3.9 % RTFx | TBD |
+| Packed prefill for short clips | `VLLM_NEURON_MAX_PREFILLS_PER_BATCH` (1 = off), `VLLM_NEURON_PACK_MULTIMODAL=1`, `VLLM_NEURON_PACKED_PREFILL_MAX_TOKENS` (2048) | 2 s clips +60 % req/s | TBD (V1 and Model Runner V2) |
+| Encoder call grouping for packed steps | always (with packing) | needed for packing | TBD |
+| No split of a multimodal prompt when prefill is single-shot | always | fixes wrong transcripts under load | TBD |
+| DFlash / Eagle3 target | `--speculative-config` (off) | 1.75x single stream on in-domain audio | TBD (V1 runner) |
+| DFlash draft block mask with torch ops; > 256 verify tokens; reduced draft vocab | with a DFlash draft | fixes halved acceptance at LNC2, 2–8 requests | TBD |
+| Skip speculation for long prompts | `"spec_decode_max_prompt_len": N` in neuron_config (off) | — | TBD |
+| Argmax ties to the lowest token id | always | matches `torch.argmax` | TBD |
+
+## Results (SDK 2.34)
+
+All TBD. To be measured on one trn2.3xlarge with the SDK 2.34 vLLM environment and `qwen3_asr/setup_champion.sh`,
+with the same client and workloads as on 0.29 (`vllm bench serve --backend openai-audio --endpoint
+/v1/audio/transcriptions`, Earnings22 30 s / 8 s clips, greedy, 256-token cap, 3 interleaved reps):
+
+| configuration | 30 s clips (RTFx) | 8 s clips (RTFx) | 2 s clips (req/s) |
+|---|---|---|---|
+| stock v0.32.0.1.3.0 | TBD | TBD | TBD |
+| champion, TP1 × DP8, LNC=1, FP8 KV | TBD | TBD | TBD |
+| champion + packed prefill (budget 256) | TBD | TBD | TBD |
+
+| single stream (TP4, LNC=2, 30 s clip) | TTFT p50 | ITL p50 | E2E p50 |
+|---|---|---|---|
+| stock v0.32.0.1.3.0 | TBD | TBD | TBD |
+| champion | TBD | TBD | TBD |
+
+- **Earnings22 WER:** TBD (0.29 champion: 6.01 %).
+- **FLEURS en/de/fr/zh (400 utterances each), packed vs unpacked:** TBD.
+
+## Recommended settings (to be re-validated on SDK 2.34)
+
+```bash
+source vllm-neuron/qwen3_asr/setup_champion.sh $PWD/nki-library   # OMP_NUM_THREADS=1, UNSAFE_FP8FNCAST=1, low-latency completion off
+# LNC=1 is the 0.32 default on trn2: 8 replicas at TP1.
+export NEURON_LOGICAL_NC_CONFIG=1 VLLM_NEURON_RESERVED_HEADROOM_GIB=2 VLLM_NEURON_DISABLE_PARALLEL_TRACE=1
+vllm serve Qwen/Qwen3-ASR-1.7B --tensor-parallel-size 1 --data-parallel-size 8 --max-num-seqs 48 \
+  --kv-cache-dtype fp8_e4m3 --max-model-len 1024 --max-num-batched-tokens 1024 --no-enable-prefix-caching --dtype bfloat16 \
+  --additional-config '{"neuron_config":{"quantization":"bf16","num_batched_tokens_buckets":[128,256,416,512,1024],"num_seqs_buckets":[1,2,4,8,16,32,48],"decode_context_length_buckets":[512],"fp8_packed_kv":true},"encoder_neuron_config":{"encoder_graph_shapes":[[128,1],[128,2],[128,4]],"dp_size":1}}'
+```
+
+- `VLLM_NEURON_RESERVED_HEADROOM_GIB` and `VLLM_NEURON_DISABLE_PARALLEL_TRACE` were needed on 0.29; whether 0.32
+  still needs them is TBD.
+- **Short clips (packed prefill):** add
+  `VLLM_NEURON_MAX_PREFILLS_PER_BATCH=16 VLLM_NEURON_PACK_MULTIMODAL=1 VLLM_NEURON_PACKED_PREFILL_MAX_TOKENS=256` and
+  use `"num_batched_tokens_buckets":[128,256,512,1024]`, `"decode_context_length_buckets":[256,512]`. Packing needs
+  single-shot prefill (`--max-num-batched-tokens` >= `--max-model-len`, no `kv_segment_size_buckets`, no prefix
+  caching); otherwise it logs why it is off and runs one prompt per step. The encoder cache size for packed steps
+  (`encoder_cache_num_blocks`, now in 1-token blocks by default) is TBD.
+- **Benchmarks with repeated audio:** add `--mm-processor-cache-gb 0`.
+
+## Speculative decoding with a DFlash draft (opt-in, off by default)
+
+Qwen3-ASR is a DFlash / Eagle3 speculative decoding target on this branch. Speculation runs only with
+`--speculative-config`; without it the graphs and outputs are unchanged. On vllm-neuron 0.32 the server runs it on
+the V1 runner. Keep `num_speculative_tokens = block_size - 1`. Results on SDK 2.34: TBD.
