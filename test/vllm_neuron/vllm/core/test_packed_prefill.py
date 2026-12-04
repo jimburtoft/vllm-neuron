@@ -245,3 +245,55 @@ def test_unsupported_model_stays_single(monkeypatch):
     cfg.scheduler_config.max_num_batched_tokens = 1024
     n, reason = pp.resolve_max_prefills(cfg)
     assert n == 1 and "segmented" in reason
+
+
+def test_qwen3_asr_opts_in(monkeypatch):
+    cfg = _vllm_config(16, 1024, 1024, [128, 256, 512, 1024])
+    cfg.model_config.architectures = ["Qwen3ASRForConditionalGeneration"]
+    monkeypatch.setenv(pp.ENV, "8")
+    assert pp.resolve_max_prefills(cfg) == (8, None)
+
+
+def test_plain_dp_replicas_pack(monkeypatch):
+    """Plain DP replicas run no cross-DP collective, so packing stays on; EP or a component DP turns it off."""
+    cfg = _vllm_config(16, 1024, 1024, [128, 256, 512, 1024])
+    cfg.model_config.architectures = ["Qwen3ASRForConditionalGeneration"]
+    monkeypatch.setenv(pp.ENV, "8")
+    cfg.parallel_config.data_parallel_size = 8
+    cfg.parallel_config.enable_expert_parallel = False
+    assert pp.resolve_max_prefills(cfg) == (8, None)
+    cfg.parallel_config.enable_expert_parallel = True
+    n, reason = pp.resolve_max_prefills(cfg)
+    assert n == 1 and "cross-DP" in reason
+    cfg.parallel_config.enable_expert_parallel = False
+    cfg.additional_config["neuron_config"]["attention_dp_size"] = 2
+    n, reason = pp.resolve_max_prefills(cfg)
+    assert n == 1 and "cross-DP" in reason
+
+
+def test_multimodal_packing_is_opt_in(monkeypatch):
+    monkeypatch.setenv(pp.ENV, "8")
+    monkeypatch.delenv(pp.MM_ENV, raising=False)
+    assert not pp.pack_multimodal() and pp.mm_rows_per_step() == 1
+    monkeypatch.setenv(pp.MM_ENV, "1")
+    assert pp.pack_multimodal() and pp.mm_rows_per_step() == 8
+
+
+def test_qwen3_asr_encoder_budget_scales_with_rows(monkeypatch):
+    """With multimodal packing, one step encodes the clips of every packed prompt."""
+    from types import SimpleNamespace
+
+    from vllm_neuron.model.qwen3_asr.factory import Qwen3ASRForConditionalGeneration as F
+
+    hf = SimpleNamespace(
+        thinker_config=SimpleNamespace(
+            audio_config=SimpleNamespace(n_window=50, n_window_infer=800)
+        )
+    )
+    enc = SimpleNamespace(num_encoder_input_buckets=[1, 2, 4], encoder_attention_block_size=128)
+    monkeypatch.setenv(pp.ENV, "8")
+    monkeypatch.delenv(pp.MM_ENV, raising=False)
+    one = F.get_max_encoder_embed_budget(hf, enc)
+    assert one > 0
+    monkeypatch.setenv(pp.MM_ENV, "1")
+    assert F.get_max_encoder_embed_budget(hf, enc) == 8 * one
