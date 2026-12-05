@@ -90,6 +90,25 @@ def packed_bucket_limit(buckets: list[int], max_num_batched_tokens: int) -> int:
     return max(fit) if fit else 0
 
 
+def _model_class(arch: str, plugin_models: dict) -> type | None:
+    """The class that serves ``arch``: the plugin's, else the one in vLLM's registry.
+
+    A model registered from outside the plugin (a ``contrib/`` model through a
+    ``vllm.general_plugins`` entry point, or ``ModelRegistry.register_model``)
+    is not in ``get_models()``. Look it up in vLLM's ``ModelRegistry`` so such a
+    model can opt in with ``supports_packed_prefill = True`` too.
+    """
+    cls = plugin_models.get(arch)
+    if cls is not None:
+        return cls
+    try:
+        from vllm import ModelRegistry
+
+        return ModelRegistry._try_load_model_cls(arch)
+    except Exception:  # registry lookup is best effort; unknown -> not packable
+        return None
+
+
 def _model_supports(vllm_config: "VllmConfig") -> bool:
     from vllm_neuron.model.registry import get_models
 
@@ -99,7 +118,8 @@ def _model_supports(vllm_config: "VllmConfig") -> bool:
         archs = list(getattr(hf, "architectures", None) or [])
     models = dict(get_models())
     return bool(archs) and all(
-        getattr(models.get(a), "supports_packed_prefill", False) for a in archs
+        getattr(_model_class(a, models), "supports_packed_prefill", False)
+        for a in archs
     )
 
 
@@ -116,7 +136,7 @@ def unsupported_reason(vllm_config: "VllmConfig") -> str | None:
         # Only the bf16 GPT-OSS module honours the bounds (not mxfp4 / trn3 defaults).
         if nc.get("quantization") != "bf16":
             return "GPT-OSS packed prefill needs neuron_config quantization='bf16'"
-    if "LlamaForCausalLM" in archs:
+    if {"LlamaForCausalLM", "MistralForCausalLM"} & set(archs):
         # Only the bf16 llama3 module honours the bounds (not the static-FP8 one).
         hf = getattr(mc, "hf_config", None)
         qc = getattr(hf, "quantization_config", None)
