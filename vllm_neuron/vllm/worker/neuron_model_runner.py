@@ -8328,16 +8328,16 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             and ext_noop
             and isinstance(future, torch.Tensor)
             and future.ndim == 1
-            and future.shape[0] <= _async_prefill_reorder_slots(self)
+            and future.shape[0] == _async_prefill_reorder_slots(self)
             and previous_req_ids is not None
             and len(previous_req_ids) <= future.shape[0]
         ):
+            # Pass the future as is. Any device op on it here (a pad, a cat) would make
+            # the MainThread wait on the in-flight step while the async output thread
+            # reads it back, which can lose a completion wakeup and hang the engine.
+            # A packed prefill graph returns packed_prefill_rows rows; an unpacked
+            # prefill step (1 row) under packing takes the host path.
             prefill_ext = _reinterpret_uint32_as_int32(future, cpu_input_ids.dtype)
-            # A packed prefill step samples one token per real row; the decode graph
-            # takes a fixed number of prefill slots, so pad on the device.
-            pad = _async_prefill_reorder_slots(self) - prefill_ext.shape[0]
-            if pad:
-                prefill_ext = torch.nn.functional.pad(prefill_ext, (0, pad))
             if prefill_ext.dtype == cpu_input_ids.dtype:
                 usable = True
             else:
