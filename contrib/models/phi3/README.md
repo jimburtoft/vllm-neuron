@@ -46,7 +46,7 @@ model load because that class has no `from_configs`.
 Phi-4-mini (native implementation):
 
 ```bash
-NEURON_SKIP_EFA_AFFINITY=1 VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION=0.5 \
+NEURON_LOGICAL_NC_CONFIG=2 NEURON_SKIP_EFA_AFFINITY=1 VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION=0.5 \
 vllm serve microsoft/Phi-4-mini-instruct --tensor-parallel-size 4 \
     --max-model-len 4096 --max-num-batched-tokens 2048 --max-num-seqs 128 --no-enable-prefix-caching \
     --additional-config '{"neuron_config": {"num_batched_tokens_buckets": [128, 256, 512, 1024, 2048],
@@ -58,7 +58,7 @@ Phi-4 with a packed FP8 KV cache and shared KV heads (Llama 3-backed; needs the
 NKI Library branch, see Options):
 
 ```bash
-NEURON_SKIP_EFA_AFFINITY=1 VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION=0.5 PHI3_SHARED_KV=1 \
+NEURON_LOGICAL_NC_CONFIG=2 NEURON_SKIP_EFA_AFFINITY=1 VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION=0.5 PHI3_SHARED_KV=1 \
 vllm serve microsoft/phi-4 --tensor-parallel-size 4 \
     --max-model-len 4096 --max-num-batched-tokens 2048 --max-num-seqs 128 --no-enable-prefix-caching \
     --kv-cache-dtype fp8_e4m3 \
@@ -70,7 +70,7 @@ vllm serve microsoft/phi-4 --tensor-parallel-size 4 \
 Phi-4-mini at 16k context with the LongRoPE scaling:
 
 ```bash
-NEURON_SKIP_EFA_AFFINITY=1 VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION=0.5 PHI3_LONGROPE_SCALE_TO_MAX_MODEL_LEN=1 \
+NEURON_LOGICAL_NC_CONFIG=2 NEURON_SKIP_EFA_AFFINITY=1 VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION=0.5 PHI3_LONGROPE_SCALE_TO_MAX_MODEL_LEN=1 \
 vllm serve microsoft/Phi-4-mini-instruct --tensor-parallel-size 4 \
     --max-model-len 16384 --max-num-batched-tokens 8192 --max-num-seqs 32 --no-enable-prefix-caching \
     --kv-cache-dtype fp8_e4m3 \
@@ -166,7 +166,9 @@ full list of `VLLM_NEURON_*` environment variables.
 | `PHI3_LONGROPE_SCALE_TO_MAX_MODEL_LEN=1` | off | LongRoPE checkpoints (Phi-4-mini) at `max_model_len` > 4096: scale the long RoPE factors to the served context, `f = 1 + a (long - 1)`, `a = (max_model_len / 4096 - 1) / 31`, instead of the full 128k set. Recovers most of the short-prompt accuracy (GSM8K) that the long factors cost |
 
 On trn2.3xlarge (no EFA) set `NEURON_SKIP_EFA_AFFINITY=1`; without it the
-workers stop at start-up with `No EFA device found`.
+workers stop at start-up with `No EFA device found`. The TP 4 commands assume
+LNC 2 (`NEURON_LOGICAL_NC_CONFIG=2`); vLLM Neuron 0.32 defaults to LNC 1, where
+Phi-4 fails warmup with `Allocation Failure`.
 
 A packed FP8 KV cache (`--kv-cache-dtype fp8_e4m3`,
 `"fp8_packed_kv": true`) for Phi-4 needs the NKI Library qkv_cte SBUF fix in
