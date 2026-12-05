@@ -308,6 +308,7 @@ def _prefill_step(vllm_config: "VllmConfig") -> tuple[int, bool] | None:
         max_num_batched_tokens,
         model_config.max_model_len,
         vllm_config.cache_config.cache_dtype,
+        hf_config=getattr(model_config, "hf_config", None),
     )
     return min(max_num_batched_tokens, model_config.max_model_len), segmented
 

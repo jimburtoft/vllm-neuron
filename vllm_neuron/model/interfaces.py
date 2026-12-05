@@ -157,6 +157,31 @@ class SupportsVideoSharding(Protocol):
 
 
 @runtime_checkable
+class SupportsFP8KVChunkedPrefill(Protocol):
+    """Models that run chunked prefill over a non-packed FP8 KV cache themselves.
+
+    The segmented attention kernel reads an FP8 K cache only in the packed
+    layout, so the runner keeps segmented prefill off for a non-packed FP8
+    cache. A model that reads the prior chunks from the FP8 cache in its own
+    prefill path (for example: gather, dequantize, then flash attention with
+    the prior K/V as the prefix) implements this protocol and returns True.
+    The runner then applies the normal segmented-prefill default.
+    """
+
+    @classmethod
+    def supports_fp8_kv_chunked_prefill(cls, hf_config: PretrainedConfig) -> bool:
+        """Return True if chunked prefill can read this model's non-packed FP8 cache.
+
+        Args:
+            hf_config: HuggingFace PretrainedConfig for the model.
+
+        Returns:
+            True when the model handles chunked prefill over the FP8 cache.
+        """
+        ...
+
+
+@runtime_checkable
 class SupportsMaxPixels(Protocol):
     """Models whose image processor supports a max_pixels resize cap.
 

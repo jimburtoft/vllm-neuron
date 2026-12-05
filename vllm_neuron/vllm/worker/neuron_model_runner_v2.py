@@ -1963,8 +1963,14 @@ class NeuronModelRunnerV2:
         # user's. That auto-routing was the #1904 regression.
         cache_dtype = getattr(self.vllm_config.cache_config, "cache_dtype", None)
         kv_is_fp8 = isinstance(cache_dtype, str) and cache_dtype.startswith("fp8")
-        non_packed_fp8_kv = kv_is_fp8 and not neuron_cfg_dict.get(
-            "fp8_packed_kv", False
+        from vllm_neuron.utils.bucket_utils import model_reads_fp8_kv_chunked
+
+        non_packed_fp8_kv = (
+            kv_is_fp8
+            and not neuron_cfg_dict.get("fp8_packed_kv", False)
+            and not model_reads_fp8_kv_chunked(
+                getattr(self.vllm_config.model_config, "hf_config", None)
+            )
         )
 
         # bucket_utils.segmented_prefill_enabled makes the same decision for

@@ -11263,7 +11263,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         follows the model dtype), so it correctly falls through to False.
 
         Returns:
-            True when the KV cache is FP8 and the packed layout is not enabled.
+            True when the KV cache is FP8, the packed layout is not enabled, and
+            the model does not read the FP8 cache in its own chunked prefill
+            (``SupportsFP8KVChunkedPrefill``).
 
         Example:
             >>> # --kv-cache-dtype fp8_e4m3 without fp8_packed_kv
@@ -11272,7 +11274,15 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         """
         cache_dtype = self.vllm_config.cache_config.cache_dtype
         kv_is_fp8 = isinstance(cache_dtype, str) and cache_dtype.startswith("fp8")
-        return kv_is_fp8 and not self.neuron_config.fp8_packed_kv
+        if not kv_is_fp8 or self.neuron_config.fp8_packed_kv:
+            return False
+        # A model that reads the non-packed FP8 cache in its own chunked
+        # prefill (SupportsFP8KVChunkedPrefill) can use segmented prefill.
+        from vllm_neuron.utils.bucket_utils import model_reads_fp8_kv_chunked
+
+        return not model_reads_fp8_kv_chunked(
+            getattr(self.vllm_config.model_config, "hf_config", None)
+        )
 
     @staticmethod
     def _k_cache_alloc_shape(

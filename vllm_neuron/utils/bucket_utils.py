@@ -105,17 +105,49 @@ def get_default_kv_segment_size_buckets(
     return [max_num_batched_tokens]
 
 
+def model_reads_fp8_kv_chunked(hf_config) -> bool:
+    """Return True if the model runs chunked prefill over a non-packed FP8 cache.
+
+    Looks the architecture up in the plugin model list and asks the class
+    (``SupportsFP8KVChunkedPrefill``). Models without the hook return False.
+
+    Args:
+        hf_config: HuggingFace PretrainedConfig, or None.
+
+    Returns:
+        True when the model class implements the hook and returns True.
+
+    Example:
+        >>> model_reads_fp8_kv_chunked(None)
+        False
+    """
+    archs = list(getattr(hf_config, "architectures", None) or [])
+    if not archs:
+        return False
+    from vllm_neuron.model.interfaces import SupportsFP8KVChunkedPrefill
+    from vllm_neuron.model.registry import get_models
+
+    model_cls = dict(get_models()).get(archs[0])
+    if model_cls is None or not isinstance(model_cls, type):
+        return False
+    if not issubclass(model_cls, SupportsFP8KVChunkedPrefill):
+        return False
+    return bool(model_cls.supports_fp8_kv_chunked_prefill(hf_config))
+
+
 def segmented_prefill_enabled(
     neuron_config_dict: dict,
     max_num_batched_tokens: int,
     max_model_len: int,
     cache_dtype: str | None,
+    hf_config=None,
 ) -> bool:
     """Return True if the model runner uses segmented prefill for this config.
 
     This is the decision of ``NeuronModelRunner`` for
     ``kv_segment_size_buckets``: explicit buckets turn segmented prefill on,
-    an FP8 KV cache without the packed layout keeps it off, and otherwise the
+    an FP8 KV cache without the packed layout keeps it off (unless the model
+    reads it itself, ``SupportsFP8KVChunkedPrefill``), and otherwise the
     default from :func:`get_default_kv_segment_size_buckets` applies. Keep the
     two in step. Request validation uses this function, because it runs in the
     frontend process, before a model runner exists.
@@ -128,6 +160,7 @@ def segmented_prefill_enabled(
         max_num_batched_tokens: The scheduler token budget of one step.
         max_model_len: The maximum model length.
         cache_dtype: ``cache_config.cache_dtype``.
+        hf_config: The model's HuggingFace config, for the model hook.
 
     Returns:
         True when the model runner uses segmented prefill.
@@ -143,7 +176,11 @@ def segmented_prefill_enabled(
     if "kv_segment_size_buckets" in neuron_config_dict:
         return True
     kv_is_fp8 = isinstance(cache_dtype, str) and cache_dtype.startswith("fp8")
-    if kv_is_fp8 and not neuron_config_dict.get("fp8_packed_kv", False):
+    if (
+        kv_is_fp8
+        and not neuron_config_dict.get("fp8_packed_kv", False)
+        and not model_reads_fp8_kv_chunked(hf_config)
+    ):
         return False
     return (
         get_default_kv_segment_size_buckets(max_num_batched_tokens, max_model_len)
