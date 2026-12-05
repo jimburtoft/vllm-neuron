@@ -169,7 +169,8 @@ vllm serve openai/gpt-oss-20b --tensor-parallel-size 4 --max-model-len 8192 \
       "on_device_sampling_config": {"all_greedy": true}}}'
 ```
 
-Measured on trn2.3xlarge with the public SDK 2.34 packages (vllm-neuron 0.32.0.1.3.0, Model Runner V2), random
+Measured on trn2.3xlarge with SDK 2.34 (vllm-neuron 0.32.0.1.3.0, Model Runner V2; re-checked within 2 % on the
+`Deep Learning AMI Neuron (Ubuntu 24.04) SDK 2.34.0 20261203` DLAMI), random
 prompts, 128 output tokens, output tokens/s (decode step p50):
 
 | Prompt tokens, concurrency | release BF16 | FP8 + NKI Library branch | |
