@@ -358,6 +358,7 @@ class NeuronScheduler(Scheduler):
             self.max_prefills_per_batch, self.num_batched_tokens_buckets
         )
         self._packed_token_budget: int = 0
+        self._packed_align: int = packed_prefill.requested_align(vllm_config)
         if self.max_prefills_per_batch > 1:
             self._packed_token_budget = packed_prefill.packed_bucket_limit(
                 self.num_batched_tokens_buckets,
@@ -1752,7 +1753,12 @@ class NeuronScheduler(Scheduler):
             return False
         if not all(self._is_packable_prefill(r) for r in self.waiting):
             return False
-        total = request.num_tokens + sum(r.num_tokens for r in self.waiting)
+        # Rows but the last are aligned (VLLM_NEURON_PACKED_PREFILL_ALIGN), so the
+        # budget is checked on the aligned layout the runner builds.
+        total = packed_prefill.packed_total(
+            [r.num_tokens for r in self.waiting] + [request.num_tokens],
+            self._packed_align,
+        )
         if total > self._packed_token_budget:
             return False
         live = self._kv_in_use_for_admission() + len(self.waiting) + 1

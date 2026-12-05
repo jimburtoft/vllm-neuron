@@ -187,6 +187,16 @@ def _write_packed_k_pairs(
     k_cache.index_put_(index, pairs.to(k_cache.dtype).contiguous())
 
 
+def _packed_rows_block_aligned(meta: dict, block_size: int) -> bool:
+    """Whether this packed prefill graph's rows start at KV block boundaries.
+
+    The V1 runner sets ``packed_row_align`` (a Python int, static per graph) in the
+    attention metadata when VLLM_NEURON_PACKED_PREFILL_ALIGN aligns the rows.
+    """
+    align = int(meta.get("packed_row_align") or 0)
+    return align > 0 and align % block_size == 0
+
+
 def _write_kv_blocks(
     k_cache: torch.Tensor,
     v_cache: torch.Tensor,
@@ -562,14 +572,21 @@ class Qwen3ASRTextAttention(nn.Module):
         )
 
         # Static per graph: full prefill and a token count that is whole blocks.
-        # A packed prefill step (packed_bound_min set) holds several prompts back to
-        # back; a later prompt starts mid-block, so the whole-block write would put its
-        # tokens into the previous prompt's blocks. Packed steps keep the per-slot write.
+        # A packed prefill step (packed_bound_min set) holds several prompts. Back to
+        # back, a later prompt starts mid-block and the whole-block write would put its
+        # tokens into the previous prompt's blocks, so packed steps use the per-slot
+        # write -- unless every prompt starts at a block boundary
+        # (VLLM_NEURON_PACKED_PREFILL_ALIGN = the KV block size, Model Runner V1).
+        # Then each block_size chunk belongs to one prompt (alignment padding maps to
+        # the null block), the same layout as an unpacked prefill.
         packed_step = attn_metadata[layer_name].get("packed_bound_min") is not None
+        packed_aligned = packed_step and _packed_rows_block_aligned(
+            attn_metadata[layer_name], block_size
+        )
         kv_block_write = (
             self.prefill_kv_block
             and not kv_segment_size
-            and not packed_step
+            and (not packed_step or packed_aligned)
             and tokens % block_size == 0
             and self.v_cache.shape[-2] == block_size
         )

@@ -4163,9 +4163,15 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             tokens = _packed_prefill.pack_padding(
                 [scheduler_output.num_scheduled_tokens[r] for r in req_ids],
                 self.neuron_config.num_batched_tokens_buckets,
+                _packed_prefill.requested_align(self.vllm_config),
             )
             for req_id, n in zip(req_ids, tokens):
                 scheduler_output.num_scheduled_tokens_padded[req_id] = n
+            # Row widths for the segment bounds (alignment padding of every row but
+            # the last is its own segment); the last row's tail is the step's padding.
+            self._current_packed_row_widths = dict(zip(req_ids[:-1], tokens[:-1]))
+        else:
+            self._current_packed_row_widths = {}
         num_scheduled_tokens_padded = np.array(tokens, dtype=np.int64)
         total_num_scheduled_tokens_padded = int(num_scheduled_tokens_padded.sum())
         max_num_scheduled_tokens_padded = max(tokens)
@@ -4761,7 +4767,12 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         req_ids = self.input_batch.req_ids[:num_reqs]
         if any(self._is_decode_row(i) for i in range(num_reqs)):
             return False
-        total = sum(scheduler_output.num_scheduled_tokens[r] for r in req_ids)
+        from vllm_neuron.vllm.core import packed_prefill as _packed_prefill
+
+        total = _packed_prefill.packed_total(
+            [scheduler_output.num_scheduled_tokens[r] for r in req_ids],
+            _packed_prefill.requested_align(self.vllm_config),
+        )
         return total <= self.packed_prefill_limit
 
     def _add_packed_prefill_bounds(
@@ -4770,16 +4781,23 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         """Attach per-token segment bounds (packed_prefill.segment_bounds) to every group."""
         from vllm_neuron.vllm.core import packed_prefill as _packed_prefill
 
-        lo, hi = _packed_prefill.segment_bounds(actual_num_tokens, total)
+        req_ids = self.input_batch.req_ids[: len(actual_num_tokens)]
+        padded = [
+            self._current_packed_row_widths.get(r, int(a))
+            for r, a in zip(req_ids, actual_num_tokens)
+        ] if getattr(self, "_current_packed_row_widths", None) else None
+        lo, hi = _packed_prefill.segment_bounds(actual_num_tokens, total, padded)
         lo_t = torch.from_numpy(lo).to(self.device)
         hi_t = torch.from_numpy(hi).to(self.device)
         real_t = torch.tensor(
             [int(np.sum(actual_num_tokens))], dtype=torch.int64, device=self.device
         )
+        align = _packed_prefill.requested_align(self.vllm_config)
         for meta in {id(m): m for m in attn_metadata.values()}.values():
             meta[_packed_prefill.BOUND_MIN_KEY] = lo_t
             meta[_packed_prefill.BOUND_MAX_KEY] = hi_t
             meta[_packed_prefill.REAL_TOKENS_KEY] = real_t
+            meta[_packed_prefill.ROW_ALIGN_KEY] = align
 
     def _decode_token_threshold(self) -> int:
         """Largest `max_query_len` still classified as decode.
@@ -6130,11 +6148,13 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             lo_t = torch.from_numpy(lo).to(device)
             hi_t = torch.from_numpy(hi).to(device)
             real_t = torch.tensor([num_tokens], dtype=torch.int64, device=device)
+            align = _packed_prefill.requested_align(self.vllm_config)
             for meta in {id(m): m for m in attn_metadata.values()}.values():
                 meta["max_query_len"] = num_tokens
                 meta[_packed_prefill.BOUND_MIN_KEY] = lo_t
                 meta[_packed_prefill.BOUND_MAX_KEY] = hi_t
                 meta[_packed_prefill.REAL_TOKENS_KEY] = real_t
+                meta[_packed_prefill.ROW_ALIGN_KEY] = align
 
         # Create dummy sampling params for warmup
         dummy_sampling_params = torch.tensor(

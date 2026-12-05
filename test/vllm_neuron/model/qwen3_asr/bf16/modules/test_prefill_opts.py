@@ -301,3 +301,67 @@ def test_kvblock_falls_back_when_not_whole_blocks():
     o1, k1, v1, _ = _run_attn("kvblock", 2, True, args)
     assert torch.equal(k1, k0) and torch.equal(v1, v0)
     torch.testing.assert_close(o1, o0, atol=0, rtol=0)
+
+
+def _packed_inputs(lens, align, total, tables):
+    """A packed prefill step: rows ``lens`` (real tokens), each row but the last padded
+    to ``align``, the step padded to ``total``. ``tables[i]`` = blocks of request i."""
+    from vllm_neuron.vllm.core import packed_prefill as pp
+
+    widths = pp.pack_padding(list(lens), [total], align=align)
+    g = torch.Generator().manual_seed(7)
+    hs, pos, slots = [], [], []
+    for n, w, table in zip(lens, widths, tables):
+        hs += [torch.randn(n, HIDDEN, generator=g), torch.zeros(w - n, HIDDEN)]
+        pos += [torch.arange(n), torch.full((w - n,), n - 1)]
+        p = torch.arange(n)
+        slots += [table[p // BLOCK] * BLOCK + p % BLOCK, torch.zeros(w - n, dtype=torch.long)]
+    h = torch.cat(hs).to(torch.bfloat16)
+    lo, hi = pp.segment_bounds(list(lens), total, padded=widths[:-1] + [lens[-1]])
+    md = {
+        "layers.0.self_attn": {
+            "block_table_tensor": torch.stack([torch.nn.functional.pad(t, (0, 8 - len(t))) for t in tables]).to(torch.int32),
+            "slot_mapping": torch.cat(slots),
+            "max_query_len": total,
+            "block_size": BLOCK,
+            "max_blocks_per_seq": 8,
+            "decode_token_threshold": 1,
+            pp.BOUND_MIN_KEY: torch.from_numpy(lo),
+            pp.BOUND_MAX_KEY: torch.from_numpy(hi),
+            pp.REAL_TOKENS_KEY: torch.tensor([sum(lens)]),
+            pp.ROW_ALIGN_KEY: align,
+        }
+    }
+    return (h, torch.cat(pos), md), widths
+
+
+@pytest.mark.parametrize("fp8", [True, False])
+def test_kvblock_on_block_aligned_packed_step(fp8):
+    """Rows aligned to the KV block size: the packed step takes the whole-block write and
+    stores the same K/V bytes for every real token as the per-slot write."""
+    lens = [39, 40, 38]
+    tables = [torch.tensor([3, 17]), torch.tensor([5, 9]), torch.tensor([2, 11])]
+    args, widths = _packed_inputs(lens, BLOCK, 256, tables)
+    assert widths == [64, 64, 128]
+    o0, k0, v0, f0 = _run_attn("none", 2, fp8, args)
+    o1, k1, v1, f1 = _run_attn("kvblock", 2, fp8, args)
+    assert f1.tolist() == [True, fp8]
+    for n, table in zip(lens, tables):
+        for i, b in enumerate(table.tolist()):
+            m = max(0, min(BLOCK, n - i * BLOCK))
+            assert torch.equal(k1[b, :, :m], k0[b, :, :m]), (b, m)
+            assert torch.equal(v1[b, :, :m], v0[b, :, :m]), (b, m)
+    starts = [0, 64, 128]
+    for s, n in zip(starts, lens):
+        torch.testing.assert_close(o1[..., s:s + n] if o1.dim() == 3 else o1[s:s + n],
+                                   o0[..., s:s + n] if o0.dim() == 3 else o0[s:s + n], atol=0, rtol=0)
+
+
+def test_kvblock_not_used_on_unaligned_packed_step():
+    """Back-to-back packed rows keep the per-slot write (same bytes as 'none')."""
+    lens = [39, 40]
+    tables = [torch.tensor([3, 17]), torch.tensor([5, 9])]
+    args, _ = _packed_inputs(lens, 0, 128, tables)
+    _, k0, v0, _ = _run_attn("none", 2, True, args)
+    _, k1, v1, _ = _run_attn("kvblock", 2, True, args)
+    assert torch.equal(k1, k0) and torch.equal(v1, v0)

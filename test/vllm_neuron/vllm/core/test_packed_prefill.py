@@ -297,3 +297,38 @@ def test_qwen3_asr_encoder_budget_scales_with_rows(monkeypatch):
     assert one > 0
     monkeypatch.setenv(pp.MM_ENV, "1")
     assert F.get_max_encoder_embed_budget(hf, enc) == 8 * one
+
+
+def test_aligned_pack_padding_and_bounds():
+    """VLLM_NEURON_PACKED_PREFILL_ALIGN: every row but the last starts at a block boundary."""
+    assert pp.pack_padding([39, 40, 38], [128, 256], align=32) == [64, 64, 128]
+    assert pp.packed_total([39, 40, 38], 32) == 166
+    assert pp.packed_total([39, 40, 38], 0) == 117
+    lo, hi = pp.segment_bounds([39, 40, 38], 256, padded=[64, 64, 38])
+    # real tokens of row 1 attend only row 1; each padding run is its own segment
+    assert (lo[64:104] == 64).all() and (hi[64:104] == 104).all()
+    assert (lo[39:64] == 39).all() and (hi[39:64] == 64).all()
+    assert (lo[104:128] == 104).all() and (hi[104:128] == 128).all()
+    assert (lo[128:166] == 128).all() and (hi[128:166] == 166).all()
+    assert (lo[166:] == 166).all() and (hi[166:] == 256).all()
+
+
+def test_align_env_and_v2(monkeypatch):
+    monkeypatch.setenv(pp.ALIGN_ENV, "32")
+    assert pp.requested_align() == 32
+    cfg = _vllm_config(16, 1024, 1024, [128, 256])
+    cfg.use_v2_model_runner = False
+    assert pp.requested_align(cfg) == 32
+    cfg.use_v2_model_runner = True
+    assert pp.requested_align(cfg) == 0
+    monkeypatch.delenv(pp.ALIGN_ENV)
+    assert pp.requested_align() == 0
+
+
+def test_scheduler_budget_uses_aligned_rows(monkeypatch):
+    """With alignment the scheduler packs fewer 100-token prompts into a 256 budget."""
+    monkeypatch.setenv(pp.ALIGN_ENV, "128")
+    sched, steps, finished = _run(monkeypatch, [100] * 12, n_max=8, limit=256)
+    assert finished == 12
+    # aligned: 128 + 100 = 228 <= 256 -> 2 per step; a third (128 + 128 + 100) does not fit
+    assert max(len(p) for p, _ in steps) == 2
