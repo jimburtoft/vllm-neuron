@@ -436,9 +436,19 @@ def _async_prefill_ext_noop(
         return {}
     return {
         "async_reorder_future_ext": torch.zeros(
-            _ASYNC_PREFILL_REORDER_SLOTS, dtype=dtype, device=device
+            _async_prefill_reorder_slots(runner), dtype=dtype, device=device
         )
     }
+
+
+def _async_prefill_reorder_slots(runner: Any) -> int:
+    """Rows of the prefill-step future the decode reorder can read.
+
+    One prompt per prefill step gives a 1-row future. With packed prefill every
+    packed prefill graph returns ``packed_prefill_rows`` sampled tokens (one per
+    request row), so the decode graph takes that many prefill slots.
+    """
+    return max(_ASYNC_PREFILL_REORDER_SLOTS, int(getattr(runner, "packed_prefill_rows", 1) or 1))
 
 
 def _supports_aux_hidden_states(model: Any) -> bool:
@@ -8318,11 +8328,16 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             and ext_noop
             and isinstance(future, torch.Tensor)
             and future.ndim == 1
-            and future.shape[0] == _ASYNC_PREFILL_REORDER_SLOTS
+            and future.shape[0] <= _async_prefill_reorder_slots(self)
             and previous_req_ids is not None
-            and len(previous_req_ids) <= _ASYNC_PREFILL_REORDER_SLOTS
+            and len(previous_req_ids) <= future.shape[0]
         ):
             prefill_ext = _reinterpret_uint32_as_int32(future, cpu_input_ids.dtype)
+            # A packed prefill step samples one token per real row; the decode graph
+            # takes a fixed number of prefill slots, so pad on the device.
+            pad = _async_prefill_reorder_slots(self) - prefill_ext.shape[0]
+            if pad:
+                prefill_ext = torch.nn.functional.pad(prefill_ext, (0, pad))
             if prefill_ext.dtype == cpu_input_ids.dtype:
                 usable = True
             else:

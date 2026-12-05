@@ -93,6 +93,9 @@ def test_noop_ext_only_when_allowed():
     assert list(ext) == ["async_reorder_future_ext"]
     assert ext["async_reorder_future_ext"].shape == (nmr._ASYNC_PREFILL_REORDER_SLOTS,)
     assert ext["async_reorder_future_ext"].dtype == torch.int32
+    packed = SimpleNamespace(_prefill_async_reorder_allowed=True, packed_prefill_rows=16)
+    ext = _async_prefill_ext_noop(packed, torch.int32, torch.device("cpu"))
+    assert ext["async_reorder_future_ext"].shape == (16,)
 
 
 def _runner(monkeypatch, env, req_ids, computed=None):
@@ -232,3 +235,19 @@ def test_forward_appends_the_ext_slot():
     )
     assert seen["ids"].tolist() == [11, 555, 0]
     assert not any(k.startswith("async_reorder") for k in seen["kw"])
+
+
+def test_packed_prefill_future_is_read_and_padded(monkeypatch):
+    """Packed prefill (16 rows): a 2-row prefill future is padded to 16 ext slots and read."""
+    runner = _runner(monkeypatch, "1", ["a", "b", "c"])
+    runner.packed_prefill_rows = 16
+    runner.async_execution_buffer = {
+        "futures_sampled_token_ids": torch.tensor([7, 9], dtype=torch.int32),
+        "prev_req_ids_ordered": ["b", "c"],
+    }
+    host = torch.tensor([11, -1, -1, 0], dtype=torch.int32)
+    kwargs, usable = runner._build_async_reorder_kwargs(host)
+    assert usable
+    assert kwargs["async_reorder_future_ext"].shape == (16,)
+    assert kwargs["async_reorder_mask"].tolist() == [True, False, False, True]
+    assert _assemble(kwargs, host).tolist() == [11, 7, 9, 0]
