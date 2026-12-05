@@ -6830,7 +6830,11 @@ class NeuronModelRunnerV2:
                 raise RuntimeError(
                     "V2 prefill requires exactly one active request row per "
                     f"scheduler step; got {num_active}. Several rows need packed "
-                    "prefill: whole, fresh prompts that fit the packed bucket limit."
+                    "prefill: whole, fresh prompts that fit the packed bucket limit. "
+                    f"num_computed {num_computed.tolist()}, query_len "
+                    f"{query_lens.tolist()}, prefill_len {prefill_lens_active.tolist()}, "
+                    f"packed rows {self.packed_prefill_rows}, limit "
+                    f"{self.packed_prefill_limit}."
                 )
             assert bool((num_computed + query_lens <= prefill_lens_active).all()), (
                 f"prefill overshoots prefill_len: num_computed {num_computed.tolist()} + query_len "
