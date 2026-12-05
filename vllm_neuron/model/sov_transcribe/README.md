@@ -83,6 +83,45 @@ completions endpoint, greedy decoding, `max_tokens` 4096 (latency) / 64 + 6 per 
 
 | Audio length | Latency (s) | Audio length | Latency (s) |
 |---|---|---|---|
+| 0-5 s | 0.112 | 2 min | 0.907 |
+| 5-10 s | 0.136 | 3 min | 2.029 |
+| 10-15 s | 0.183 | 4 min | 2.685 |
+| 15-20 s | 0.165 | 5 min | 4.302 |
+| 20-25 s | 0.207 | 6 min | 5.746 |
+| 25-30 s | 0.320 | 7 min | 8.836 |
+| 1 min | 0.522 | 8 min | 7.956 |
+| | | 9 min | 14.193 |
+| | | 10 min | 10.882 |
+
+Latency follows the number of output tokens. The 9-minute bucket includes two clips on which greedy decoding repeats a
+passage (see Accuracy), which makes their outputs, and their latency, longer.
+
+### Throughput (`serve.sh throughput`)
+
+`max_model_len 8192`, `max_num_seqs 64` (decode batch buckets 1, 16, 32, 48, 64), FP8 KV cache, FP8 expert weights,
+hybrid KV cache manager, verify width 7.
+
+| Area | Switches |
+|---|---|
+| Admission | `VLLM_NEURON_SWA_REAL_ADMISSION=1` + `VLLM_NEURON_ADMISSION_DECODE_ONLY=1` (charge each request its real KV peak; sliding-window groups shrink after prefill), `VLLM_NEURON_GEMMA4_KV_SAME_SHAPE=1`, `VLLM_NEURON_RESERVED_HEADROOM_GIB=5.0` |
+| Attention | `NKILIB_ATTN_TKG_GROUP_KTP=1` (batched K transpose), `NKILIB_ATTN_TKG_BHSD=1` (d-contiguous verify output store) |
+| Fused kernels | `VLLM_NEURON_GEMMA4_MOE_EPILOGUE_KERNEL=1`, `VLLM_NEURON_GEMMA4_ATTN_EPILOGUE_KERNEL=1` |
+| MoE | dedup decode as above with `_DEDUP_MAX_TOKENS=512`, `_DEDUP_SKIP_PAD=1`; `VLLM_NEURON_GEMMA4_MOE_FP8=1` + `VLLM_NEURON_GEMMA4_MOE_X_FP8=1` (FP8 expert weights and FP8 x FP8 double_row matmuls, **precision change**); prefill on the item-loop kernel (`VLLM_NEURON_GEMMA4_MOE_PREFILL=itemloop`) |
+| Prefill batching | `VLLM_NEURON_MAX_PREFILLS_PER_BATCH=4`, `VLLM_NEURON_PACKED_PREFILL_MAX_TOKENS=2048` (up to 4 short prompts per prefill step) |
+| DFlash | `VLLM_NEURON_AUX_HIDDEN_BUF=1` (persistent draft-feature buffer, no per-call allocation), `VLLM_NEURON_DFLASH_SWA_TRIM=1`, `VLLM_NEURON_DFLASH_TRIM_HEAD=1`, plus the draft options above |
+| Admission-side kernels | `VLLM_NEURON_SOV_TRANSCRIBE_ENCODER_DMAJOR=1`, `VLLM_NEURON_GEMMA4_PREFILL_ROUTER=nki8` |
+
+## Performance
+
+Measured on one `trn2.3xlarge`, Neuron SDK 2.34 (upgraded 2.33.1 DLAMI as above), with `serve.sh` from this folder, on a
+public 48-clip set, 3 clips per length bucket: 0-30 s clips from
+LibriSpeech test-clean/test-other and Earnings-22 chunks, 1-10 min deterministic cuts from Earnings-22 calls. Chat
+completions endpoint, greedy decoding, `max_tokens` 4096 (latency) / 64 + 6 per audio second (throughput).
+
+### Single request (`serve.sh latency`), median of 3 warm runs per clip, median over the bucket's clips
+
+| Audio length | Latency (s) | Audio length | Latency (s) |
+|---|---|---|---|
 | 0-5 s | 0.113 | 2 min | 0.906 |
 | 5-10 s | 0.136 | 3 min | 2.026 |
 | 10-15 s | 0.183 | 4 min | 3.386 |
@@ -111,12 +150,16 @@ Word error rate with the Open ASR Leaderboard English normalizer:
 | Set | `serve.sh latency` | `serve.sh throughput` (c=128) |
 |---|---|---|
 | LibriSpeech, 12 clips 0-30 s | 2.84 % | 2.95 % |
-| Earnings-22 cuts, 24 clips 1-8 min (same clips for both) | 18.3 % | 18.4 % |
-| Earnings-22 cuts, 30 clips 1-10 min | 14.6 % | — |
+| Earnings-22 cuts 1-10 min, 26 clips without decoding loops | 10.9 % | — |
+| Earnings-22 cuts 1-8 min, 24 clips (same clips for both) | 18.3 % | 18.4 % |
 
-The long-cut references are aligned-segment text, so insertions at the cut boundaries count as errors, and three clips
-account for most of the long-cut WER. Use it to compare configurations, not as an absolute quality number. Per clip,
-the two configurations differ by at most 0.8 WER points.
+The long-cut references are aligned-segment text, so insertions at the cut boundaries count as errors. On 2-4 of the 30
+long cuts (7, 8 and 9 minutes) greedy decoding falls into a loop and repeats a passage until it recovers or reaches
+`max_tokens`. It happens with and without speculative decoding, with BF16 and FP8 expert weights, and on 7- and 8-minute
+clips in every configuration we ran, so it is not caused by a serving option; which of the 9-minute clips loops depends
+on the verify width. Those clips dominate the WER of the full long-cut set; use that number to
+compare configurations, not as an absolute quality number. Per clip, the two configurations differ by at most 0.8 WER
+points on the clips without loops.
 
 Both configurations use FP8 expert weights (`VLLM_NEURON_GEMMA4_MOE_FP8=1`). Transcripts are not token-identical to a
 BF16-expert run (mostly punctuation and casing near ties); WER is unchanged within run-to-run noise.
