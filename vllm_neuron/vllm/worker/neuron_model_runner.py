@@ -3500,9 +3500,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         """
         # A packed prefill step (several text prompts) has no multimodal items; the
         # loop below then fills nothing. Multimodal requests are never packed.
-        assert (
-            sum(1 for r in req_ids if self.requests[r].mm_features) <= 1
-            and (len(req_ids) == 1 or not any(self.requests[r].mm_features for r in req_ids))
+        assert sum(1 for r in req_ids if self.requests[r].mm_features) <= 1 and (
+            len(req_ids) == 1 or not any(self.requests[r].mm_features for r in req_ids)
         ), (
             f"_gather_mm_embeddings expects single-request prefill but got "
             f"{len(req_ids)} requests. The prefill read path assumes one request "

@@ -880,8 +880,12 @@ class LlamaAttention(nn.Module):
                 bmax = attn_metadata[layer_name]["packed_bound_max"]
                 nh = q_flash.shape[0]
                 bounds = dict(
-                    bound_min=bmin.view(1, tokens, 1).expand(nh, tokens, 1).contiguous(),
-                    bound_max=bmax.view(1, tokens, 1).expand(nh, tokens, 1).contiguous(),
+                    bound_min=bmin.view(1, tokens, 1)
+                    .expand(nh, tokens, 1)
+                    .contiguous(),
+                    bound_max=bmax.view(1, tokens, 1)
+                    .expand(nh, tokens, 1)
+                    .contiguous(),
                 )
 
             attn_output = NF.flash_attention(
