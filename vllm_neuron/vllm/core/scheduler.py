@@ -1240,7 +1240,14 @@ class NeuronScheduler(Scheduler):
         if total > self._packed_token_budget:
             return False
         live = self._kv_in_use() + len(self.waiting) + 1
-        return live <= min(self.max_num_seqs, self._max_kv_concurrent)
+        if live > min(self.max_num_seqs, self._max_kv_concurrent):
+            return False
+        # Real-peak KV admission (VLLM_NEURON_SWA_REAL_ADMISSION), when the
+        # scheduler has it: the whole packed step must fit the pool.
+        room_for = getattr(self, "_real_kv_room_for", None)
+        if getattr(self, "_real_admission", None) is not None and room_for is not None:
+            return room_for(request)
+        return True
 
     def _has_prefix_cache_hit(self, request: Request) -> bool:
         """Return whether the prefix cache holds a block of this prompt.
