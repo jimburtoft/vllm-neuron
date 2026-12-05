@@ -2682,6 +2682,8 @@ class NeuronWorker(WorkerBase):
         # the packed limit also compiles the packed full-prefill graph.
         rows = getattr(self.model_runner, "packed_prefill_rows", 1)
         limit = getattr(self.model_runner, "packed_prefill_limit", 0)
+        if not (isinstance(rows, int) and isinstance(limit, int)):
+            rows, limit = 1, 0  # a runner without packed prefill
         if rows > 1 and any(effective_kv_buckets):
             for bucket_size in num_batched_tokens_buckets:
                 if bucket_size <= limit:
