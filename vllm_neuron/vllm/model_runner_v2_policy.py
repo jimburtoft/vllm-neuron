@@ -801,12 +801,6 @@ def get_neuron_model_runner_v2_policy(
             and lm_head_dp_size > 1
         ):
             unsupported.append("structured outputs with LM-head data parallelism")
-    # Packed multi-request prefill (VLLM_NEURON_MAX_PREFILLS_PER_BATCH > 1) is
-    # implemented in the V1 runner only (vllm_neuron/vllm/core/packed_prefill.py).
-    from vllm_neuron.vllm.core import packed_prefill
-
-    if packed_prefill.requested_max_prefills() > 1:
-        unsupported.append("packed multi-request prefill")
     kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
     # A pooling model runs prefill graphs only, and its output is read back in
     # the same step. vLLM turns async scheduling off for pooling by default.
