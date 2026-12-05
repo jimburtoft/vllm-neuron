@@ -130,8 +130,6 @@ def unsupported_reason(vllm_config: "VllmConfig") -> str | None:
         return "data parallelism is enabled"
     if getattr(pc, "decode_context_parallel_size", 1) > 1:
         return "decode context parallelism is enabled"
-    if getattr(vllm_config.cache_config, "enable_prefix_caching", False):
-        return "prefix caching is enabled"
     if getattr(vllm_config, "lora_config", None) is not None:
         return "LoRA is configured"
     if getattr(mc, "enable_prompt_embeds", False):
@@ -142,12 +140,22 @@ def unsupported_reason(vllm_config: "VllmConfig") -> str | None:
         return "structured outputs are enabled"
     if nc.get("max_jump_forward_tokens", 0):
         return "jump-forward decoding is enabled"
-    if (
-        nc.get("kv_segment_size_buckets")
-        or sc.max_num_batched_tokens < mc.max_model_len
-    ):
-        return "segmented (chunked) prefill is possible (max_num_batched_tokens < max_model_len)"
     return None
+
+
+def packed_segment_size() -> int:
+    """KV segment size of the packed prefill graphs: 0, full prefill with bounds.
+
+    With segmented prefill on (mixed mode), each prefill bucket up to the packed
+    limit compiles a second graph without a KV segment. A step of whole, fresh
+    prompts runs that graph. A prompt chunk, or a prompt with a prefix-cache
+    hit, runs the segmented one-row graph.
+
+    Example:
+        >>> packed_segment_size()
+        0
+    """
+    return 0
 
 
 def resolve_max_prefills(vllm_config: "VllmConfig") -> tuple[int, str | None]:
