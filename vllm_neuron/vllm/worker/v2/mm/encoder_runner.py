@@ -24,6 +24,20 @@ from vllm_neuron.metrics import (
 from .encoder_cache import NeuronEncoderCache
 
 
+def _encoder_cache_item_rows():
+    """``neuron_model_runner.encoder_cache_item_rows``, imported once at runner init.
+
+    Importing ``neuron_model_runner`` imports ``vllm_neuron.accuracy``, which sets
+    ``torch.use_deterministic_algorithms`` at import time. A first import during a
+    served step changes torch's global state after warmup, so the next forward fails
+    the ``fail_on_recompile`` guard. ``NeuronEncoderRunner.__init__`` calls this once,
+    before any graph compiles.
+    """
+    from vllm_neuron.vllm.worker.neuron_model_runner import encoder_cache_item_rows
+
+    return encoder_cache_item_rows
+
+
 def build_encoder_neuron_config(vllm_config: Any) -> Any | None:
     """Build the encoder Neuron configuration of a multimodal model.
 
@@ -88,6 +102,8 @@ class NeuronEncoderRunner:
         self.ec_connector = ec_connector
         self._encoder_timing: dict[str, Any] = {}
         self._encoder_timing_lock = threading.Lock()
+        # Import now, not inside a served step (see _encoder_cache_item_rows).
+        self._item_rows = _encoder_cache_item_rows()
 
     # ------------------------------------------------------------------
     # Encoder execution.
@@ -369,9 +385,7 @@ class NeuronEncoderRunner:
             ECLoadFailure,
             EncoderCacheReadError,
         )
-        from vllm_neuron.vllm.worker.neuron_model_runner import (
-            encoder_cache_item_rows,
-        )
+        encoder_cache_item_rows = self._item_rows
 
         cache = self.encoder_cache.blocks
         features = self.encoder_cache.mm_features.get(req_id, [])
