@@ -61,7 +61,9 @@ def _packed_causal_segments(
     hi = bound_max[0, :, 0].to(torch.int64)
     if lo.shape[0] != seqlen or not (
         torch.equal(bound_min[..., 0].to(torch.int64), lo.expand_as(bound_min[..., 0]))
-        and torch.equal(bound_max[..., 0].to(torch.int64), hi.expand_as(bound_max[..., 0]))
+        and torch.equal(
+            bound_max[..., 0].to(torch.int64), hi.expand_as(bound_max[..., 0])
+        )
     ):
         return None
     segs = []
