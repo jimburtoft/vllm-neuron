@@ -41,6 +41,12 @@ class MistralForCausalLM(nn.Module):
     # vLLM front-end interface tag (inspected, never instantiated there).
     is_text_generation_model: ClassVar[bool] = True
 
+    # Several whole prompts per prefill step, on a vllm-neuron that has packed
+    # prefill (VLLM_NEURON_MAX_PREFILLS_PER_BATCH): the BF16 full-prefill
+    # attention honours the per-token segment bounds (model.py). Ignored by a
+    # vllm-neuron without packed prefill.
+    supports_packed_prefill: ClassVar[bool] = True
+
     def __init__(self, *, vllm_config=None, prefix: str = "", **kwargs) -> None:
         raise RuntimeError(
             "MistralForCausalLM (contrib) is a factory; the Neuron model runner "

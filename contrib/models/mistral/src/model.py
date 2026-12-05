@@ -754,6 +754,24 @@ class MistralAttention(nn.Module):
             k_flash = k.transpose(1, 2)  # [Nh, Dh, T]
             v_flash = v  # [Nh, T, Dh]
 
+            # Packed prefill (several prompts back to back): a plugin that
+            # supports it (``supports_packed_prefill`` in factory.py) puts
+            # per-token [start, end) bounds in the attention metadata, which
+            # make the causal attention block-diagonal. Absent otherwise.
+            bounds = {}
+            bmin = attn_metadata[layer_name].get("packed_bound_min")
+            if bmin is not None:
+                bmax = attn_metadata[layer_name]["packed_bound_max"]
+                nh = q_flash.shape[0]
+                bounds = dict(
+                    bound_min=bmin.view(1, tokens, 1)
+                    .expand(nh, tokens, 1)
+                    .contiguous(),
+                    bound_max=bmax.view(1, tokens, 1)
+                    .expand(nh, tokens, 1)
+                    .contiguous(),
+                )
+
             attn_output = NF.flash_attention(
                 q_flash,
                 k_flash,
@@ -762,6 +780,7 @@ class MistralAttention(nn.Module):
                 tp_q=False,
                 tp_out=True,
                 allow_vector_exp=False,
+                **bounds,
             )  # [Nh, Dh, T]
 
         # ── Step 5: Output Projection ────────────────────────────────────
