@@ -1179,11 +1179,55 @@ class NeuronScheduler(Scheduler):
             return False
         if not all(self._is_packable_prefill(r) for r in self.waiting):
             return False
+        # With prefix caching, the base scheduler gives a request its cached
+        # prefix after admission, so it is no longer a fresh prompt. Pack only
+        # requests without a cache hit (a hit runs alone on the segmented path).
+        if self._has_prefix_cache_hit(request) or any(
+            self._has_prefix_cache_hit(r) for r in self.waiting
+        ):
+            return False
+        # Two prompts of one step that share a full first block would also give
+        # the later one a cache hit when the earlier one allocates its blocks.
+        if self._shares_first_block(request, self.waiting):
+            return False
         total = request.num_tokens + sum(r.num_tokens for r in self.waiting)
         if total > self._packed_token_budget:
             return False
         live = self._kv_in_use() + len(self.waiting) + 1
         return live <= min(self.max_num_seqs, self._max_kv_concurrent)
+
+    def _has_prefix_cache_hit(self, request: Request) -> bool:
+        """Return whether the prefix cache holds a block of this prompt.
+
+        Example:
+            >>> scheduler._has_prefix_cache_hit(request)  # doctest: +SKIP
+            False
+        """
+        if not getattr(self.cache_config, "enable_prefix_caching", False):
+            return False
+        _, num_cached, _ = self.kv_cache_manager.get_computed_blocks(request)
+        return num_cached > 0
+
+    def _shares_first_block(self, request: Request, others) -> bool:
+        """Return whether ``request`` has the same first full KV block as another prompt.
+
+        With prefix caching, a later prompt of a step gets a cache hit from the
+        blocks that an earlier prompt of the same step allocates. A packed step
+        needs fresh prompts, so keep such a prompt for a later step.
+
+        Example:
+            >>> scheduler._shares_first_block(request, [])  # doctest: +SKIP
+            False
+        """
+        if not getattr(self.cache_config, "enable_prefix_caching", False):
+            return False
+        hashes = getattr(request, "block_hashes", None)
+        if not hashes:
+            return False
+        first = hashes[0]
+        return any(
+            (getattr(r, "block_hashes", None) or [None])[0] == first for r in others
+        )
 
     def _kv_in_use(self) -> int:
         """Requests currently pinning KV blocks against the worst-case cap
