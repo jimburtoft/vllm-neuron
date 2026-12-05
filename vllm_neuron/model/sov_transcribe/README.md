@@ -46,7 +46,7 @@ Both use DFlash and greedy decoding. All switches are environment variables read
 
 ### Single-request latency (`serve.sh latency`)
 
-`max_model_len 16384`, `max_num_seqs 1`, BF16 KV cache, verify width 15 drafts (7 from 2279 prompt tokens, 5 from 3029).
+`max_model_len 16384`, `max_num_seqs 1`, BF16 KV cache, verify width 15 drafts (7 from 2279 prompt tokens).
 
 | Area | Switches |
 |---|---|

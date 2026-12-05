@@ -22,8 +22,8 @@ export VLLM_NEURON_SOV_TRANSCRIBE_ENCODER_DMAJOR=1 VLLM_NEURON_GEMMA4_PREFILL_RO
 ENC='{"encoder_graph_shapes": [[375, 1], [375, 2], [375, 4], [375, 8], [375, 20]], "tp_size": 4, "dp_size": 1}'
 NC='"quantization": "bf16", "num_batched_tokens_buckets": [512, 1024, 2048, 4096, 8192], "on_device_sampling_config": {"all_greedy": true}, "max_logprobs": 0'
 if [ "$MODE" = latency ]; then
-  # Verify width: 15 drafts, 7 from 2279 prompt tokens (3 min of audio), 5 from 3029 (4 min)
-  export VLLM_NEURON_DFLASH_LONG_PROMPT_TOKENS=2279 VLLM_NEURON_DFLASH_LONG_VERIFY_TOKENS=7 VLLM_NEURON_DFLASH_VERIFY_TIERS=3029:5
+  # Verify width: 15 drafts, 7 from 2279 prompt tokens (3 min of audio)
+  export VLLM_NEURON_DFLASH_LONG_PROMPT_TOKENS=2279 VLLM_NEURON_DFLASH_LONG_VERIFY_TOKENS=7
   export VLLM_NEURON_GEMMA4_MOE_DEDUP_KMAJOR=1
   # Item-loop prefill MoE with FP8 expert weights (precision change)
   export VLLM_NEURON_GEMMA4_MOE_FP8=1 VLLM_NEURON_GEMMA4_MOE_PREFILL=itemloop VLLM_NEURON_GEMMA4_MOE_ITEMLOOP_MAX_TOKENS=8192
