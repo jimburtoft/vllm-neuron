@@ -246,7 +246,16 @@ for the full 2048-token chunk. Each entry must be a multiple of 128 and the last
 `max_num_batched_tokens`. Leave `VLLM_NEURON_BACKEND` unset and do not pass
 `--optimization-level`.
 
-TRN3_RESULTS
+Measured on one Trn3 instance (2 devices, TP=8, LNC=2), SDK 2.34 (vllm-neuron 0.32.0.1.3.0), offline, greedy:
+
+| | time to first token, 128 / 512 / 2,048 / 4,096 tokens | decode step, batch 1 / 8 / 32 |
+|---|---|---|
+| 2.34 release plugin (with `--hf-overrides`) | 22.5 / 34.3 / 74.3 / 146.8 ms | 3.01 / 11.71 / 12.04 ms |
+| this branch | 22.2 / 33.3 / 73.8 / 144.9 ms | 2.99 / 11.71 / 12.04 ms |
+
+On SDK 2.34 the release plugin is as fast as this branch on Trn3, and greedy outputs are identical. On SDK 2.33 this
+branch was 4x faster on time to first token. On Trn3 the branch is needed only to load the published checkpoint without
+`--hf-overrides '{"quantization_config": {}}'`.
 
 ## Accuracy Evaluation
 
