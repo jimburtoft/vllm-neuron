@@ -310,6 +310,24 @@ At `max_model_len` > 4096 the LongRoPE long factors apply to every position
 (94.25 % at 4096 vs 87.75 % at 16384), and `PHI3_LONGROPE_SCALE_TO_MAX_MODEL_LEN=1`
 recovers most of it.
 
+#### With the plugin performance changes (branch `phi3-trn2-perf-0.32`)
+
+The `phi3-trn2-perf-0.32` branch adds plugin-level options that the Llama
+3-backed implementation uses: packed prefill (`VLLM_NEURON_MAX_PREFILLS_PER_BATCH`),
+real-peak KV admission (`VLLM_NEURON_SWA_REAL_ADMISSION`), fused decode norms
+(`VLLM_NEURON_FUSE_DECODE_NORMS`), FP8 ROW MLP weights quantized at load
+(`VLLM_NEURON_FP8_ROW_MLP`), and decode context buckets from 256
+(`decode_context_min_batch`). Same instance and DLAMI:
+
+| Checkpoint | `max_model_len` | Options | GSM8K-400 | 128/128 | 1k/1k | 4k/512 | 8k/1k | TPOT c1 |
+|---|---|---|---|---|---|---|---|---|
+| Phi-4 | 10240 | all of the above, packed FP8 KV, `PHI3_SHARED_KV=1` | 96.5 % | 2,148 | 2,501 | 618 | 521 | 11.0 ms |
+| Phi-4-mini | 4096 | all but FP8 ROW MLP, packed FP8 KV, `PHI3_IMPL` auto (Llama 3-backed) | 93.0 % | 4,321 | 4,776 | | | 5.5 ms |
+| Phi-4-mini | 4096 | all of the above, packed FP8 KV | 91.75 % | 4,511 | 5,094 | | | 5.2 ms |
+
+For Phi-4-mini the FP8 ROW MLP costs about 1.25 points of GSM8K for 4-7 %
+more throughput; leave it off unless throughput matters more.
+
 #### Fix in this release: LongRoPE selection in the native implementation
 
 The 0.29 native rotary chose the factor set per forward pass from the largest
