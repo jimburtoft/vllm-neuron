@@ -212,7 +212,8 @@ the speculative-decoding row buckets.
 
 Add `--kv-cache-dtype fp8` and `"fp8_packed_kv": true`. KV cache 1,511,925 tokens (2x the BF16 cache) at the same
 speed: 620 / 1,155 tokens/s at 512-token prompts and 306 / 394 at 4,000-token prompts (16 / 64 concurrent),
-GSM8K 0.864. With EAGLE3 and packed prefill: 219 / 420 / 1,022 tokens/s, GSM8K 0.892. It helps when the BF16 cache cannot hold every running request.
+GSM8K 0.864. With EAGLE3 and packed prefill: 219 / 420 / 1,022 tokens/s, GSM8K 0.892. It helps when the BF16 cache cannot hold every running request. With `--max-num-seqs 128`, 6,000-token prompts and 1,024 output tokens: 882 / 1,122 / 1,196 tokens/s at 32 / 64 /
+128 concurrent requests (BF16 cache: 789 / 966 / 789), and 128 requests beat 64 at short prompts too (1,426 vs 1,323).
 
 ## Trn3 performance options
 
