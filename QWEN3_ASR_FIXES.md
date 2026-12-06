@@ -4,9 +4,9 @@ This branch is the public `v0.32.0.1.3.0` release (vLLM 0.32.0, SDK 2.34) plus t
 first written and measured on vllm-neuron 0.29.0.1.2.0 / SDK 2.33 (branch `qwen3-asr/0.29-champion`) and are ported
 to 0.32 here.
 
-> **Status: ported, not yet re-measured on SDK 2.34.** Every number on this page marked **TBD** will be re-measured
-> on SDK 2.34 hardware. The 0.29 / SDK 2.33 results are kept in the "0.29 reference" column only so the expected
-> direction of each change is visible. Do not quote them as 0.32 results.
+> **Status: ported and measured on SDK 2.34 for throughput (Model Runner V2, the default).** Rows still marked **TBD**
+> (single stream, speculative decoding, per-change A/Bs) are not re-measured yet. The 0.29 / SDK 2.33 column is kept
+> only so the expected direction of each change is visible.
 
 **On SDK 2.33 / vllm-neuron 0.29.0.1.2.0?** The 0.29 branch and its instructions stay as they were:
 [`qwen3-asr/0.29-champion`, QWEN3_ASR_FIXES.md](https://github.com/jimburtoft/vllm-neuron/blob/qwen3-asr/0.29-champion/QWEN3_ASR_FIXES.md)
@@ -31,10 +31,16 @@ Run inside an SDK 2.34 vLLM environment (vllm 0.32.0, nki 0.8.x). SDK 2.34 ships
 
 ## What changed in vllm-neuron 0.32 that matters here
 
-- **Model Runner V2 is the default runner for Qwen3-ASR.** Every runner-side change on this branch (packed prefill,
-  multimodal packing) is implemented for Model Runner V2 as well as V1. The in-graph async reorders
-  (`VLLM_NEURON_MM_ASYNC_REORDER`, `VLLM_NEURON_ASYNC_PREFILL_REORDER`) belong to the V1 runner; Model Runner V2 reads
-  the decode tokens from device-resident request state and has no host swap to remove.
+- **Model Runner V2 is the default runner for Qwen3-ASR, and the recommended one.** Every runner-side change on this
+  branch (packed prefill, block-aligned packed rows, multimodal packing) is implemented for Model Runner V2 as well as
+  V1. The in-graph async reorders (`VLLM_NEURON_MM_ASYNC_REORDER`, `VLLM_NEURON_ASYNC_PREFILL_REORDER`) belong to the
+  V1 runner; Model Runner V2 reads the decode tokens from device-resident request state and has no host swap to remove.
+- **Model Runner V2 at TP=1 no longer waits for the in-flight step before a new request's prefill.** The stock runner
+  read the previous step's tokens back before every admission that runs the prefill graph (to complete the lazy TP
+  sampling collective). At TP=1 there is no such collective; the read left the device idle 4.5-7 ms per admission
+  (2 s clips: device 84 % busy, 267 req/s). This branch skips it at TP=1 and keeps spare request-state rows so an
+  admission never needs a slot of the in-flight step: 315 req/s, device 98.6 % busy, transcripts unchanged.
+  `VLLM_NEURON_V2_ADMISSION_JOIN=1` restores the stock behavior.
 - **LNC=1 is the default on trn2.** Set `NEURON_LOGICAL_NC_CONFIG=2` for an LNC=2 layout.
 - **Encoder config:** use `encoder_graph_shapes` (`[[block_size, num_blocks], ...]`). `num_encoder_input_buckets` /
   `encoder_attention_block_size` are deprecated. The encoder cache block is 1 token by default.
@@ -58,7 +64,9 @@ Run inside an SDK 2.34 vLLM environment (vllm 0.32.0, nki 0.8.x). SDK 2.34 ships
 | Async prefill→decode reorder (V1 runner) | `VLLM_NEURON_ASYNC_PREFILL_REORDER` (on; `0` = off) | +1.6 % RTFx | TBD (V1 only) |
 | Prefill KV write in whole blocks | `VLLM_NEURON_QWEN3_ASR_PREFILL_OPT` (`kvblock`; `none` = per-token write; also takes the opt-in `mlpfuse`, `gqa`) | +3.3 % RTFx | TBD |
 | Prefill bucket 416 for 30 s clips | config: `"num_batched_tokens_buckets": [128,256,416,512,1024]` | +3.9 % RTFx | TBD |
-| Packed prefill for short clips | `VLLM_NEURON_MAX_PREFILLS_PER_BATCH` (1 = off), `VLLM_NEURON_PACK_MULTIMODAL=1`, `VLLM_NEURON_PACKED_PREFILL_MAX_TOKENS` (2048) | 2 s clips +60 % req/s | TBD (V1 and Model Runner V2) |
+| Packed prefill for short clips | `VLLM_NEURON_MAX_PREFILLS_PER_BATCH` (1 = off), `VLLM_NEURON_PACK_MULTIMODAL=1`, `VLLM_NEURON_PACKED_PREFILL_MAX_TOKENS` (2048) | 2 s clips +60 % req/s | with FP8 KV needs the alignment below; then 2 s +12-23 %, 8 s +10 % (both runners) |
+| Block-aligned packed rows | `VLLM_NEURON_PACKED_PREFILL_ALIGN=32` (= KV block size; 0 = off) | — (not needed on 0.29) | keeps the whole-block KV write on packed steps: packed prefill 256 x 16 rows 86 -> 26 ms with FP8 KV |
+| Model Runner V2: no admission join at TP=1 | always at TP=1 (`VLLM_NEURON_V2_ADMISSION_JOIN=1` = stock) | — | 2 s +18 %, 8 s +17 %, 30 s +6 % (MRv2) |
 | Encoder call grouping for packed steps | always (with packing) | needed for packing | TBD |
 | No split of a multimodal prompt when prefill is single-shot | always | fixes wrong transcripts under load | TBD |
 | DFlash / Eagle3 target | `--speculative-config` (off) | 1.75x single stream on in-domain audio | TBD (V1 runner) |
@@ -68,25 +76,31 @@ Run inside an SDK 2.34 vLLM environment (vllm 0.32.0, nki 0.8.x). SDK 2.34 ships
 
 ## Results (SDK 2.34)
 
-All TBD. To be measured on one trn2.3xlarge with the SDK 2.34 vLLM environment and `qwen3_asr/setup_champion.sh`,
-with the same client and workloads as on 0.29 (`vllm bench serve --backend openai-audio --endpoint
-/v1/audio/transcriptions`, Earnings22 30 s / 8 s clips, greedy, 256-token cap, 3 interleaved reps):
+One trn2.3xlarge, SDK 2.34 vLLM environment, `qwen3_asr/setup_champion.sh`, Model Runner V2 (default), TP1 × DP8,
+LNC=1, FP8 KV, `--max-num-seqs 48`. Client: `vllm bench serve --backend openai-audio --endpoint
+/v1/audio/transcriptions`, Earnings22 clips, greedy, 256-token cap, `--mm-processor-cache-gb 0`. Throughput is the
+plateau (the next concurrency step adds < 5 %); session-to-session spread on 2 s clips is about ±7 %.
 
 | configuration | 30 s clips (RTFx) | 8 s clips (RTFx) | 2 s clips (req/s) |
 |---|---|---|---|
-| stock v0.32.0.1.3.0 | TBD | TBD | TBD |
-| champion, TP1 × DP8, LNC=1, FP8 KV | TBD | TBD | TBD |
-| champion + packed prefill (budget 256) | TBD | TBD | TBD |
+| stock v0.32.0.1.3.0 | 1,522–1,557 | 1,063 | 201 |
+| champion (no packing) | 2,360–2,369 | 1,705–1,718 | 315 |
+| champion + packed prefill, aligned rows (budget 1024) | not measured | **1,816–1,895** | **349–387** |
+| 0.29 champion on SDK 2.33 (reference) | 2,431–2,440 | 1,783–1,792 | 319 (512 packed) |
 
 | single stream (TP4, LNC=2, 30 s clip) | TTFT p50 | ITL p50 | E2E p50 |
 |---|---|---|---|
 | stock v0.32.0.1.3.0 | TBD | TBD | TBD |
 | champion | TBD | TBD | TBD |
 
+- **FLEURS (400 utterances per language, forced / auto language), champion + aligned packing on Model Runner V2:**
+  en 4.62 / 4.69, de 6.33 / 6.12, fr 5.83 / 5.81 WER; zh 4.32 / 4.30 CER. Unpacked: en 4.65, de 6.31, fr 5.80 WER,
+  zh 4.27 CER (forced). Parity.
+- **Transcripts (2,048 × 2 s clips):** Model Runner V2 unpacked is identical to the V1 runner (0 differ); packed
+  differs on 16 clips (one-word near-ties, e.g. "five percent" / "5%"), as packing did on 0.29.
 - **Earnings22 WER:** TBD (0.29 champion: 6.01 %).
-- **FLEURS en/de/fr/zh (400 utterances each), packed vs unpacked:** TBD.
 
-## Recommended settings (to be re-validated on SDK 2.34)
+## Recommended settings
 
 ```bash
 source vllm-neuron/qwen3_asr/setup_champion.sh $PWD/nki-library   # OMP_NUM_THREADS=1, UNSAFE_FP8FNCAST=1, low-latency completion off
@@ -99,9 +113,11 @@ vllm serve Qwen/Qwen3-ASR-1.7B --tensor-parallel-size 1 --data-parallel-size 8 -
 
 - `VLLM_NEURON_RESERVED_HEADROOM_GIB` and `VLLM_NEURON_DISABLE_PARALLEL_TRACE` were needed on 0.29; whether 0.32
   still needs them is TBD.
-- **Short clips (packed prefill):** add
-  `VLLM_NEURON_MAX_PREFILLS_PER_BATCH=16 VLLM_NEURON_PACK_MULTIMODAL=1 VLLM_NEURON_PACKED_PREFILL_MAX_TOKENS=256` and
-  use `"num_batched_tokens_buckets":[128,256,512,1024]`, `"decode_context_length_buckets":[256,512]`. Packing needs
+- **Short clips (packed prefill, up to about 10 s):** add
+  `VLLM_NEURON_MAX_PREFILLS_PER_BATCH=16 VLLM_NEURON_PACK_MULTIMODAL=1 VLLM_NEURON_PACKED_PREFILL_MAX_TOKENS=1024 VLLM_NEURON_PACKED_PREFILL_ALIGN=32`
+  and use `"num_batched_tokens_buckets":[128,256,512,1024]`, `"decode_context_length_buckets":[256,512]`.
+  `VLLM_NEURON_PACKED_PREFILL_ALIGN=32` is required with FP8 KV: without it a packed step writes the FP8 K cache per
+  token, and packing gains nothing (2 s: 311 vs 309 req/s unpacked). Packing needs
   single-shot prefill (`--max-num-batched-tokens` >= `--max-model-len`, no `kv_segment_size_buckets`, no prefix
   caching); otherwise it logs why it is off and runs one prompt per step. The encoder cache size for packed steps
   (`encoder_cache_num_blocks`, now in 1-token blocks by default) is TBD.
