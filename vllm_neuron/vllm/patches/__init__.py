@@ -37,6 +37,12 @@ def apply_patches():
 
     apply_kill_process_tree_patch()
 
+    # The API server decodes request audio: skip the per-request torchcodec
+    # attempt on hosts where its FFmpeg core does not load.
+    from vllm_neuron.vllm.patches.audio_backend_patch import apply_audio_backend_patch
+
+    apply_audio_backend_patch()
+
     # patches/jf_grammar_patch.py wraps a specific
     # StructuredOutputManager and is applied from NeuronScheduler.__init__.
 
