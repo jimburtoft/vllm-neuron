@@ -42,6 +42,8 @@ _TKG_H_SHARDING_T_LIMIT = 128
 _MIN_H_FOR_I_SHARDING = 7168
 _MIN_I_FOR_I_SHARDING = 1024
 _MAX_T_FOR_I_SHARDING = 256
+# nkilib mlp_cte_sharding: I at or above this is always sharded across the 2 cores.
+_NKILIB_FORCE_SHARD_ON_INTER_MIN_I = 4096
 
 # A ROW-packed MX activation has a per-row FP32 dequantization scale in its
 # last 4 bytes. The input shape is [T, H+4].
@@ -65,6 +67,8 @@ def _patch_nkilib_cte_row_scale_footprint() -> None:
     Example:
         >>> _patch_nkilib_cte_row_scale_footprint()  # doctest: +SKIP
     """
+    import functools
+
     import nki.language as nl
     from nkilib.core.mlp.mlp_cte.basic import mlp_cte_basic_tile_info as tile_info
 
@@ -74,6 +78,10 @@ def _patch_nkilib_cte_row_scale_footprint() -> None:
         return
     original = tile_info.calc_peak_footprint
 
+    # functools.wraps sets __wrapped__: the NKI compile cache finds a kernel
+    # helper by name and accepts it when any function in its __wrapped__ chain
+    # has the recorded source. Without it every warm restore is reported stale.
+    @functools.wraps(original)
     def calc_peak_footprint(mlp_params, constants, *args, **kwargs):
         footprint = original(mlp_params, constants, *args, **kwargs)
         if mlp_params.quant_params.is_logical_quant_row():
@@ -778,6 +786,18 @@ def _can_use_kernel(
     # CTE: PSUM bank constraint on intermediate dimension
     I = gate_w.shape[1]
     has_bias = gate_b is not None or up_b is not None or down_b is not None
+    # nkilib's CTE sharding always shards I when intermediate >= 4096
+    # (_FORCE_SHARD_ON_INTER_MIN_INTERMEDIATE_SIZE), whatever H and T are. A
+    # quantized weight has no scaled torch fallback, so follow nkilib's rule for
+    # it instead of rejecting a shape the kernel runs (Phi-4 FP8 ROW at TP4:
+    # I per rank 4480).
+    if (
+        quantization_type != QuantizationType.NONE
+        and I >= _NKILIB_FORCE_SHARD_ON_INTER_MIN_I
+        and lnc_degree == 2
+        and not has_bias
+    ):
+        return math.ceil(I // lnc_degree / _SRC_PROJ_INT_DIM_TILE_SIZE) <= _NUM_HW_PSUM_BANKS
     return _cte_i_tiles_fit(T, H, I, has_bias, lnc_degree)
 
 
