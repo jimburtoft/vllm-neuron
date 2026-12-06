@@ -1193,6 +1193,17 @@ def segmented_attention(
             "ships the segmented packed FP8 read path."
         )
 
+    # The packed FP8 K read scales each block id by num_kv_heads * block_size // 2
+    # in uint32. A -1 pad entry then wraps to an in-range row offset, so the
+    # kernel's out-of-bounds skip does not drop it, and the prior segment reads
+    # bytes outside the cache (NaN on device). Point pad entries at the null
+    # block 0 instead: its positions are past the prior count and masked, and
+    # it only holds finite values. The unpacked read keeps -1 out of bounds.
+    if fp8_packed:
+        block_tables = torch.where(
+            block_tables < 0, torch.zeros_like(block_tables), block_tables
+        )
+
     result = _wrapped_attention_segmented_cte[get_logical_nc_config()](
         q=q_seg,
         k_cache=k_cache,
