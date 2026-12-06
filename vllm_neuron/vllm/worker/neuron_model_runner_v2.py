@@ -6915,7 +6915,8 @@ class NeuronModelRunnerV2:
             # A row attends its cached prefix and its W tokens, so the context
             # bucket must hold the last of them.
             decode_ctx_bucket = self._select_decode_ctx_bucket(
-                int(num_computed.max()) + max(jf_width - 1, 0)
+                int(num_computed.max()) + max(jf_width - 1, 0),
+                batch_bucket=row_bucket,
             )
             if self._prompt_embeds is not None:
                 # A decode row that consumes its last prompt position (a
@@ -7032,7 +7033,9 @@ class NeuronModelRunnerV2:
             return False
         return int(query_lens.sum()) <= self.packed_prefill_limit
 
-    def _select_decode_ctx_bucket(self, max_num_computed: int) -> int | None:
+    def _select_decode_ctx_bucket(
+        self, max_num_computed: int, batch_bucket: int | None = None
+    ) -> int | None:
         """Pick the decode context-length bucket for one decode step.
 
         The longest row's first query token sits at position
@@ -7058,6 +7061,16 @@ class NeuronModelRunnerV2:
             if self._speculator is None
             else self._speculator.decode_window_positions()
         )
+        min_batch = getattr(self.neuron_config, "decode_context_min_batch", None)
+        if min_batch and batch_bucket is not None:
+            from vllm_neuron.utils.bucket_utils import get_decode_ctx_bucket
+
+            return get_decode_ctx_bucket(
+                max_num_computed + positions,
+                list(buckets) + [self.max_model_len],
+                batch_bucket,
+                min_batch,
+            )
         return get_bucket_for_count(
             max_num_computed + positions, list(buckets) + [self.max_model_len]
         )

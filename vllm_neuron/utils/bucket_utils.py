@@ -756,3 +756,51 @@ def get_max_num_batched_tokens(
         min(configured_value, max_model_len).
     """
     return min(configured_value, max_model_len)
+
+
+def decode_ctx_bucket_allowed(
+    ctx_bucket: int, batch_bucket: int, min_batch: dict[int, int] | None
+) -> bool:
+    """Whether the decode graph (batch_bucket, ctx_bucket) exists.
+
+    ``min_batch`` maps a context bucket to the smallest decode batch bucket that
+    compiles it (``neuron_config.decode_context_min_batch``). Buckets without an
+    entry are allowed at every batch.
+
+    Example:
+        >>> decode_ctx_bucket_allowed(256, 4, {256: 16, 512: 16})
+        False
+        >>> decode_ctx_bucket_allowed(256, 16, {256: 16})
+        True
+        >>> decode_ctx_bucket_allowed(1024, 1, {256: 16})
+        True
+    """
+    if not min_batch:
+        return True
+    return batch_bucket >= int(min_batch.get(int(ctx_bucket), 0))
+
+
+def get_decode_ctx_bucket(
+    count: int,
+    ctx_buckets: list[int],
+    batch_bucket: int,
+    min_batch: dict[int, int] | None,
+) -> int:
+    """Smallest allowed context bucket >= count for this decode batch bucket.
+
+    Like :func:`get_bucket_for_count` but skips context buckets that are not
+    compiled at ``batch_bucket`` (see :func:`decode_ctx_bucket_allowed`). The
+    last bucket (``max_model_len`` fallback) is always allowed.
+
+    Example:
+        >>> get_decode_ctx_bucket(200, [256, 512, 1024, 4096], 4, {256: 16, 512: 16})
+        1024
+        >>> get_decode_ctx_bucket(200, [256, 512, 1024, 4096], 64, {256: 16, 512: 16})
+        256
+    """
+    allowed = [
+        b
+        for i, b in enumerate(ctx_buckets)
+        if i == len(ctx_buckets) - 1 or decode_ctx_bucket_allowed(b, batch_bucket, min_batch)
+    ]
+    return get_bucket_for_count(count, allowed)

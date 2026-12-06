@@ -166,6 +166,12 @@ class NeuronConfig:
     # (batch_bucket, ctx_bucket) pair plus a max_model_len fallback NEFF.
     # See docs/design/vllm/decode-context-length-bucketing.md.
     decode_context_length_buckets: list[int] | None = None
+    # Optional {ctx_bucket: min decode batch}. A decode step whose row bucket is
+    # below the minimum for a context bucket uses the next larger context
+    # bucket, and that (batch, ctx) graph is not compiled. Lets small context
+    # buckets (e.g. 256 / 512) serve large batches when the attention kernel
+    # cannot lay them out at small batch.
+    decode_context_min_batch: dict[int, int] | None = None
     # Structured outputs are request-level. Keep this disabled by default for
     # SO-off perf mode. Set true for servers that need to accept SO requests.
     enable_structured_outputs: bool = False
@@ -281,6 +287,11 @@ class NeuronConfig:
             modules_to_not_convert=config_dict.get("modules_to_not_convert"),
             num_batched_tokens_buckets=config_dict.get("num_batched_tokens_buckets"),
             num_seqs_buckets=config_dict.get("num_seqs_buckets"),
+            decode_context_min_batch=(
+                {int(k): int(v) for k, v in config_dict["decode_context_min_batch"].items()}
+                if config_dict.get("decode_context_min_batch")
+                else None
+            ),
             decode_context_length_buckets=config_dict.get(
                 "decode_context_length_buckets"
             ),

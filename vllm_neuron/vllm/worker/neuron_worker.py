@@ -3123,7 +3123,17 @@ class NeuronWorker(WorkerBase):
             return [(b, max_model_len) for b in num_seqs_buckets]
 
         ctx_buckets_with_fallback = list(decode_ctx_buckets) + [max_model_len]
-        return [(b, s) for b in num_seqs_buckets for s in ctx_buckets_with_fallback]
+        from vllm_neuron.utils.bucket_utils import decode_ctx_bucket_allowed
+
+        min_batch = getattr(
+            self.model_runner.neuron_config, "decode_context_min_batch", None
+        )
+        return [
+            (b, s)
+            for b in num_seqs_buckets
+            for s in ctx_buckets_with_fallback
+            if s == max_model_len or decode_ctx_bucket_allowed(s, b, min_batch)
+        ]
 
     def _extract_decode_graphs_sequential(self, targets: list[tuple[int, int]]) -> None:
         """In-process decode extraction for every (batch, seq) compile
