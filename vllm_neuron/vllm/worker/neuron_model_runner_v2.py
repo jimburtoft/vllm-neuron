@@ -711,6 +711,16 @@ class NeuronModelRunnerV2:
         )
         self._cp_rank_value: int | None = None
         self.neuron_config = self._build_neuron_config()
+        # Without a TP group (TP=1, no cross-DP collectives in the graphs), there is no
+        # lazy sampling collective to complete, so a prefill-graph admission does not
+        # join the in-flight step (see _drain_async_output_for_new_request_join). The
+        # request then needs a slot that no in-flight graph touches: the slots of
+        # requests that finished in the in-flight step stay quarantined until its
+        # output is read back. Spare state rows (one per schedulable request) keep a
+        # free slot available, so admission never waits for that read either.
+        self._skip_admission_join = self._resolve_skip_admission_join(vllm_config)
+        if self._skip_admission_join:
+            self._state_capacity += self.max_num_reqs
         self._check_decode_context_length_buckets_dp()
         self.num_batched_tokens_buckets = list(
             self.neuron_config.num_batched_tokens_buckets
@@ -5101,6 +5111,10 @@ class NeuronModelRunnerV2:
         """
         if not self.use_async_scheduling or self._is_pooling:
             return False
+        if self._skip_admission_join:
+            # One TP rank: admission takes a spare, unquarantined slot, so no step
+            # needs the superseded fences before its submit.
+            return True
         padded = getattr(scheduler_output, "num_scheduled_tokens_padded", None)
         return (
             bool(padded)
@@ -5175,6 +5189,12 @@ class NeuronModelRunnerV2:
             # sampled carry. No host join is needed.
             return
 
+        if self._skip_admission_join:
+            # One TP rank: no lazy collective to complete. The new request takes a
+            # free, unquarantined slot (spare state rows), so the device keeps
+            # running the in-flight step while this step is prepared.
+            return
+
         if self._pure_producer:
             # Prefill-only node: the new request's prefill reads only its own
             # admitted row, the previous request is never decoded here, and its
@@ -5184,6 +5204,27 @@ class NeuronModelRunnerV2:
             return
 
         self._force_drain_async_output()
+
+    def _resolve_skip_admission_join(self, vllm_config) -> bool:
+        """Whether prefill-graph admissions skip the async-output join.
+
+        The join completes the previous step's lazy TP sampling collective on every
+        rank. With one TP rank and no cross-DP collectives in the graphs there is no
+        such collective, and admission correctness does not depend on the join (slot
+        quarantine protects in-flight rows). ``VLLM_NEURON_V2_ADMISSION_JOIN=1``
+        keeps the join.
+        """
+        if os.environ.get("VLLM_NEURON_V2_ADMISSION_JOIN", "").strip() == "1":
+            return False
+        if not self.use_async_scheduling:
+            return False
+        parallel_config = vllm_config.parallel_config
+        if getattr(parallel_config, "tensor_parallel_size", 1) != 1:
+            return False
+        if getattr(parallel_config, "pipeline_parallel_size", 1) != 1:
+            return False
+        # Cross-DP collectives (expert parallelism, component DP) also complete lazily.
+        return not self._dp_collectives_active()
 
     def _admission_runs_prefill_graph(self, scheduler_output) -> bool:
         """Return whether an admission step runs the prefill graph.
