@@ -63,8 +63,12 @@ F32, BF = nl.float32, nl.bfloat16
 # buffers (146 or 175 KB of the 192 KB partition) the output on Trn2 changed
 # from run to run with no compiler error. With 3 or 4 it was exact. The NKI
 # simulator does not check SBUF capacity, so it does not show this.
-_NUM_WEIGHT_BUFFERS = 6
+_NUM_WEIGHT_BUFFERS = int(__import__("os").environ.get("VLLM_NEURON_GEMMA4_MOE_DEDUP_NUM_BUFS", "6"))
 _WEIGHT_RING_BYTES = 120 * 1024
+# VLLM_NEURON_GEMMA4_MOE_DEDUP_FP8_RING=1: size the ring with the real weight
+# element size (1 byte for FP8). The default counts 2 bytes, so FP8 weights get
+# 4 buffers instead of _NUM_WEIGHT_BUFFERS.
+_FP8_RING = __import__("os").environ.get("VLLM_NEURON_GEMMA4_MOE_DEDUP_FP8_RING", "0") == "1"
 # Split the gate_up load of each expert into this many DMAs, so the matmuls on
 # the first K tiles start before the whole expert has arrived.
 _GATE_UP_SPLIT = 2
@@ -219,7 +223,7 @@ def moe_dedup_decode_kernel(
     # Rotating weight buffers. A padded slot skips its DMA, so a buffer it can
     # reach must hold finite data: zero it once. Slots 0 .. min_unique - 1 are
     # always real, and buffers that only those slots use need no memset.
-    buf_bytes = 2 * (KT * I2 + len(I_TILES) * H)
+    buf_bytes = (1 if (FP8 and _FP8_RING) else 2) * (KT * I2 + len(I_TILES) * H)
     num_bufs = max(2, min(_NUM_WEIGHT_BUFFERS, _WEIGHT_RING_BYTES // buf_bytes))
     if tail:
         # Slot k of a tail iteration uses buffer k % num_bufs of the ring, so

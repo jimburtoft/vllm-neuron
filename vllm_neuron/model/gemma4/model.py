@@ -2399,6 +2399,11 @@ _FP8_MAX = 240.0
 # iteration (0: the number of weight buffers of the kernel).
 _DEDUP_SLOTS_ENV = os.environ.get("VLLM_NEURON_GEMMA4_MOE_DEDUP_SLOTS", "")
 MOE_DEDUP_STATIC_SLOTS = int(_DEDUP_SLOTS_ENV) if _DEDUP_SLOTS_ENV else None
+# VLLM_NEURON_GEMMA4_MOE_DEDUP_SLOTS_WIDE=S1 with _WIDE_MIN_ROWS=N: steps of at least N rows use S1 static
+# slots instead of DEDUP_SLOTS (e.g. 40 for the 16-row DFlash verify, 88 for the 6-8-row long-clip verify).
+_DEDUP_SLOTS_WIDE_ENV = os.environ.get("VLLM_NEURON_GEMMA4_MOE_DEDUP_SLOTS_WIDE", "")
+MOE_DEDUP_STATIC_SLOTS_WIDE = int(_DEDUP_SLOTS_WIDE_ENV) if _DEDUP_SLOTS_WIDE_ENV else None
+MOE_DEDUP_WIDE_MIN_ROWS = int(os.environ.get("VLLM_NEURON_GEMMA4_MOE_DEDUP_SLOTS_WIDE_MIN_ROWS", "16"))
 MOE_DEDUP_TAIL_UNROLL = int(os.environ.get("VLLM_NEURON_GEMMA4_MOE_DEDUP_TAIL_UNROLL", "0"))
 # VLLM_NEURON_GEMMA4_MOE_DEDUP_KMAJOR=1 maps the hidden index to the K tiles of
 # the unique-expert kernel so that each partition reads its gate_up rows of an
@@ -3205,9 +3210,12 @@ class Gemma4MoE(nn.Module):
 
         E, H_p, _, I_r = self.gate_up_proj_weight.shape
         extra = {}
-        if MOE_DEDUP_STATIC_SLOTS is not None:
+        slots = MOE_DEDUP_STATIC_SLOTS
+        if MOE_DEDUP_STATIC_SLOTS_WIDE is not None and hidden.shape[0] >= MOE_DEDUP_WIDE_MIN_ROWS:
+            slots = MOE_DEDUP_STATIC_SLOTS_WIDE
+        if slots is not None:
             extra = {
-                "static_slots": MOE_DEDUP_STATIC_SLOTS,
+                "static_slots": slots,
                 "tail_unroll": MOE_DEDUP_TAIL_UNROLL,
             }
         if MOE_DEDUP_KMAJOR:
