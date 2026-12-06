@@ -20,12 +20,11 @@ PARALLELISM SHARDING:
 
 import logging
 import math
-
 import os
 
 import torch
 from torch import nn
-from nkilib.core.utils.common_types import NormType
+from nkilib.core.utils.common_types import NormType, QuantizationType
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.model_executor.models.interfaces import SupportsEagle3, SupportsLoRA
 
@@ -38,7 +37,9 @@ from vllm_neuron.utils.dtype_utils import (
     FP8_CLAMP_MAX,
     validate_fp8_segmented_supported,
 )
+from vllm_neuron.utils.neuron_utils import can_run_kernel
 from vllm_neuron.utils.weight_loader import (
+    SafetensorsWeightLoader,
     fused_qkv_weight_loader,
     set_weight_loader,
     sharding_weight_loader,
@@ -1144,6 +1145,83 @@ class LlamaAttention(nn.Module):
 
 
 # =============================================================================
+# FP8 ROW MLP (opt-in): load-time per-output-channel FP8 from a BF16 checkpoint
+# =============================================================================
+
+# nkilib's MLP decode/prefill split (TKG_BS_SEQLEN_THRESHOLD): above it the
+# prefill kernel needs a ROW-quantized [T, H+4] input.
+_FP8_ROW_MLP_TKG_MAX_T = 96
+
+
+def _fp8_row_mlp() -> bool:
+    """Return whether the BF16 llama3 MLP stores FP8 ROW weights.
+
+    ``VLLM_NEURON_FP8_ROW_MLP=1`` quantizes gate/up/down at load from the BF16
+    checkpoint to e4m3 with one scale per output channel (absmax / FP8 max).
+    Decode multiplies BF16 activations by the FP8 weights (nkilib ``mlp`` TKG,
+    ``QuantizationType.ROW``). Prefill quantizes the activation per token
+    (``rmsnorm_quant`` ROW) and runs the ROW prefill kernel. Off by default.
+
+    Example:
+        >>> _fp8_row_mlp()  # doctest: +SKIP
+        False
+    """
+    return os.environ.get("VLLM_NEURON_FP8_ROW_MLP") == "1"
+
+
+def _fp8_row_quantize(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize a ``[K, N]`` weight per output channel (column) to FP8.
+
+    Args:
+        w: ``[K, N]`` weight, contraction dim first.
+
+    Returns:
+        ``(q, scale)``: ``q`` float8_e4m3fn ``[K, N]`` with
+        ``|q| <= FP8_CLAMP_MAX``, and ``scale`` fp32 ``[128, N]`` (one row per
+        partition, as the nkilib kernel reads it) with ``w ~= q * scale[0]``.
+        An all-zero column gets the smallest scale, so its FP8 values are 0.
+
+    Example:
+        >>> q, scale = _fp8_row_quantize(torch.randn(8, 4))
+        >>> tuple(q.shape), tuple(scale.shape)
+        ((8, 4), (128, 4))
+    """
+    wf = w.to(torch.float32)
+    scale = (wf.abs().amax(dim=0, keepdim=True) / FP8_CLAMP_MAX).clamp(min=1e-12)
+    q = (wf / scale).clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX).to(torch.float8_e4m3fn)
+    return q, scale.expand(128, scale.shape[1]).contiguous()
+
+
+def _fp8_row_loader(
+    loader: SafetensorsWeightLoader, part: str
+) -> SafetensorsWeightLoader:
+    """Wrap a BF16 ``[K, N]`` weight loader to return the FP8 weight or its scale.
+
+    Args:
+        loader: The BF16 sharding loader of the parameter.
+        part: ``"weight"`` for the FP8 values, ``"scale"`` for the ``[128, N]``
+            scales. Both run the same deterministic quantization.
+
+    Example:
+        >>> _fp8_row_loader(SafetensorsWeightLoader(), "scale")  # doctest: +SKIP
+    """
+    base = loader.transform or (lambda slices, rank: slices[0][:])
+
+    def transform(slices, rank):
+        q, scale = _fp8_row_quantize(base(slices, rank))
+        return q if part == "weight" else scale
+
+    return SafetensorsWeightLoader(transform=transform)
+
+
+def _fp8_row_dequantize(
+    w: torch.Tensor, scale: torch.Tensor, dtype: torch.dtype
+) -> torch.Tensor:
+    """Return the ``dtype`` weight ``w * scale[0]`` (CPU / fallback path)."""
+    return (w.to(torch.float32) * scale[0:1].to(torch.float32)).to(dtype)
+
+
+# =============================================================================
 # Section 4: MLP (Dense)
 # Mixed: PARALLELISM (TP intermediate sharding, SP collectives) +
 #        MODEL-SPECIFIC (SiLU activation, gate/up/down structure)
@@ -1221,6 +1299,39 @@ class LlamaMLP(nn.Module):
             )
         )
 
+        # <-- QUANTIZATION: VLLM_NEURON_FP8_ROW_MLP=1 stores FP8 weights and
+        # per-output-channel scales, quantized from the BF16 checkpoint at load.
+        # The draft MLP of a speculative model stays BF16.
+        self.fp8_row = _fp8_row_mlp() and not config.use_draft_mlp_groups
+        if self.fp8_row:
+            H, inter = config.hidden_size, self.intermediate_size_per_rank
+            for name, shape in (
+                ("gate_proj_weight", (H, inter)),
+                ("up_proj_weight", (H, inter)),
+                ("down_proj_weight", (inter, H)),
+            ):
+                setattr(
+                    self,
+                    name,
+                    nn.Parameter(
+                        torch.empty(shape, dtype=torch.float8_e4m3fn),
+                        requires_grad=False,
+                    ),
+                )
+            for name, n in (
+                ("gate_proj_scale", inter),
+                ("up_proj_scale", inter),
+                ("down_proj_scale", H),
+            ):
+                setattr(
+                    self,
+                    name,
+                    nn.Parameter(
+                        torch.empty(128, n, dtype=torch.float32), requires_grad=False
+                    ),
+                )
+            self.fp8_row_output_dtype = str(config.torch_dtype).removeprefix("torch.")
+
         self._setup_weight_loaders(config)
 
     def _setup_weight_loaders(self, config):
@@ -1241,6 +1352,19 @@ class LlamaMLP(nn.Module):
         gate_up_loader = with_rank_override(gate_up_loader, rank=self.mlp_tp_rank)
         down_loader = with_rank_override(down_loader, rank=self.mlp_tp_rank)
 
+        if self.fp8_row:
+            for proj, loader in (
+                ("gate_proj", gate_up_loader),
+                ("up_proj", gate_up_loader),
+                ("down_proj", down_loader),
+            ):
+                set_weight_loader(
+                    getattr(self, f"{proj}_weight"), _fp8_row_loader(loader, "weight")
+                )
+                set_weight_loader(
+                    getattr(self, f"{proj}_scale"), _fp8_row_loader(loader, "scale")
+                )
+            return
         set_weight_loader(self.gate_proj_weight, gate_up_loader)
         set_weight_loader(self.up_proj_weight, gate_up_loader)
         set_weight_loader(self.down_proj_weight, down_loader)
@@ -1272,6 +1396,21 @@ class LlamaMLP(nn.Module):
         # equal the plain TP group, which keeps the plain SP path. <<<
         if is_prefill and self.mlp_tp_size > 1:
             hidden_states = self.mlp_tp_group.all_gather(hidden_states, dim=0)
+
+        if self.fp8_row:
+            if fused_add_tensor is not None:
+                raise ValueError(
+                    "The FP8 ROW MLP does not support a fused residual add"
+                )
+            if getattr(self, "lora_gate_A", None) is not None:
+                raise ValueError("The FP8 ROW MLP does not support LoRA")
+            output = self._forward_fp8_row(hidden_states, is_prefill, ln_w, eps)
+            if is_prefill:
+                if self.mlp_tp_size > 1:
+                    output = self.mlp_tp_group.reduce_scatter(output, dim=0)
+            else:
+                self.mlp_tp_group.all_reduce(output)
+            return output
 
         result = NF.mlp(
             hidden_states,
@@ -1314,6 +1453,77 @@ class LlamaMLP(nn.Module):
         if fused_add_tensor is not None:
             return output, fused_add_result
         return output
+
+    def _forward_fp8_row(
+        self,
+        x: torch.Tensor,
+        is_prefill: bool,
+        ln_w: torch.Tensor | None,
+        eps: float,
+    ) -> torch.Tensor:
+        """FP8 ROW MLP on the (gathered) ``[T, H]`` activation.
+
+        ``x`` is the raw residual and ``ln_w`` the post-attention RMSNorm weight
+        (the norm runs in the kernel), or ``x`` is already normalized and
+        ``ln_w`` is None.
+
+        - Decode (any T): nkilib ``mlp`` decode kernel, ROW weights, BF16
+          activation, RMSNorm fused.
+        - Prefill above 96 tokens: ``rmsnorm_quant`` ROW (per-token FP8
+          activation, [T, H+4]), then the ROW prefill kernel.
+        - CPU / no kernel: the BF16 MLP on the dequantized weights.
+        """
+        weights = (self.gate_proj_weight, self.up_proj_weight, self.down_proj_weight)
+        scales = (self.gate_proj_scale, self.up_proj_scale, self.down_proj_scale)
+        if not can_run_kernel(x):
+            if ln_w is not None:
+                xf = x.to(torch.float32)
+                xf = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)
+                x = (xf * ln_w.view(1, -1).to(torch.float32)).to(x.dtype)
+            return NF.mlp(
+                x,
+                *(
+                    _fp8_row_dequantize(w, sc, x.dtype)
+                    for w, sc in zip(weights, scales)
+                ),
+            )
+        scale_kwargs = {
+            "gate_w_scale": self.gate_proj_scale,
+            "up_w_scale": self.up_proj_scale,
+            "down_w_scale": self.down_proj_scale,
+            "output_dtype": self.fp8_row_output_dtype,
+        }
+        if is_prefill and x.shape[0] > _FP8_ROW_MLP_TKG_MAX_T:
+            if ln_w is None:
+                raise ValueError(
+                    "The FP8 ROW MLP prefill needs the raw residual and ln_w"
+                )
+            packed = NF.rmsnorm_quant(
+                x,
+                ln_w.view(1, -1),
+                None,
+                eps=eps,
+                quantization_type=QuantizationType.ROW,
+            )
+            return NF.mlp(
+                packed,
+                *weights,
+                quantization_type=QuantizationType.ROW,
+                allow_packed_row_input=True,
+                **scale_kwargs,
+            )
+        return NF.mlp(
+            x,
+            *weights,
+            eps=eps,
+            ln_w=ln_w.view(1, -1) if ln_w is not None else None,
+            norm_type=NormType.RMS_NORM if ln_w is not None else NormType.NO_NORM,
+            quantization_type=QuantizationType.ROW,
+            # Decode at any batch size: nkilib's own choice moves to the prefill
+            # kernel above 96 tokens, which needs a quantized input.
+            force_decode_mode=not is_prefill,
+            **scale_kwargs,
+        )
 
 
 # =============================================================================
@@ -1509,8 +1719,9 @@ class LlamaDecoderLayer(nn.Module):
                 ln_w=self.post_attention_layernorm.weight,
                 eps=self.rms_norm_eps,
             )
-        elif _fuse_decode_norms():
+        elif _fuse_decode_norms() or getattr(self.mlp, "fp8_row", False):
             # <-- MODEL-SPECIFIC: Pre-MLP RMSNorm fused into the MLP kernel
+            # (fused decode norms, or the FP8 ROW MLP which always fuses it)
             hidden_states = self.mlp(
                 hidden_states,
                 is_prefill=False,
@@ -1565,6 +1776,14 @@ class LlamaDecoderLayer(nn.Module):
         # prefill (they fuse it with the static activation quant via
         # ``NF.rmsnorm_quant``). The bf16 path keeps the explicit norm call.
         if self._mlp_scheme is QuantScheme.FP8_STATIC_PER_TENSOR:
+            hidden_states = self.mlp(
+                hidden_states,
+                is_prefill=True,
+                ln_w=self.post_attention_layernorm.weight,
+                eps=self.rms_norm_eps,
+            )
+        elif getattr(self.mlp, "fp8_row", False):
+            # FP8 ROW MLP: RMSNorm + per-token quantization after the SP gather.
             hidden_states = self.mlp(
                 hidden_states,
                 is_prefill=True,
@@ -2174,6 +2393,12 @@ class LlamaForCausalLM(SplitSamplingMixin, nn.Module, SupportsEagle3, SupportsLo
             mappings[f"{prefix}.mlp.down_proj_weight"] = (
                 f"{prefix}.mlp.down_proj.weight"
             )
+            if getattr(self.model.layers[layer_id].mlp, "fp8_row", False):
+                # FP8 ROW scales are derived from the same BF16 tensors.
+                for proj in ("gate_proj", "up_proj", "down_proj"):
+                    mappings[f"{prefix}.mlp.{proj}_scale"] = (
+                        f"{prefix}.mlp.{proj}.weight"
+                    )
 
             # <-- MX FP8 dual-buffer (trn3): CTE (MX swizzled) + TKG
             # (plain fp8 STATIC decode) MLP buffers.

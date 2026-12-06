@@ -43,11 +43,51 @@ _MIN_H_FOR_I_SHARDING = 7168
 _MIN_I_FOR_I_SHARDING = 1024
 _MAX_T_FOR_I_SHARDING = 256
 
-# A ROW-packed MX activation carries a per-row fp32 dequant scale in a trailing
-# 4 bytes (one fp8 byte each), so the input is [T, H+4]. Not every MX caller packs
-# (e.g. a bf16-in TKG path passes [T, H]); _can_use_kernel strips this tail only
-# when present (H % 128 == 4).
+# A ROW-packed MX activation has a per-row FP32 dequantization scale in its
+# last 4 bytes. The input shape is [T, H+4].
 _MX_PACKED_SCALE_BYTES = 4
+
+# A packed FP8 ROW activation uses the same trailing scale layout.
+_ROW_PACKED_SCALE_BYTES = 4
+
+
+def _patch_nkilib_cte_row_scale_footprint() -> None:
+    """Count the ROW gate/up weight scales in nkilib's CTE MLP tile-size model.
+
+    ``mlp_cte_basic`` sizes its BxS tile with ``calc_peak_footprint`` and then
+    allocates the ROW gate and up weight scales (``[128, I]`` fp32 each) for the
+    whole shard. The model leaves them out, so a large I at T >= 2048 picks a
+    tile that overflows SBUF: ``[NCC_INKI016] Stack out of memory`` for
+    H=4096, I=3584 (Llama-3-8B at TP=4). Adding them picks the next smaller
+    tile. Other quantization types are unchanged. Remove once the installed
+    nkilib counts them (``calc_row_weight_scales_footprint``).
+
+    Example:
+        >>> _patch_nkilib_cte_row_scale_footprint()  # doctest: +SKIP
+    """
+    import nki.language as nl
+    from nkilib.core.mlp.mlp_cte.basic import mlp_cte_basic_tile_info as tile_info
+
+    if hasattr(tile_info, "calc_row_weight_scales_footprint"):
+        return
+    if getattr(tile_info.calc_peak_footprint, "_counts_row_scales", False):
+        return
+    original = tile_info.calc_peak_footprint
+
+    def calc_peak_footprint(mlp_params, constants, *args, **kwargs):
+        footprint = original(mlp_params, constants, *args, **kwargs)
+        if mlp_params.quant_params.is_logical_quant_row():
+            scale_count = 1 if mlp_params.skip_gate_proj else 2
+            footprint += scale_count * tile_info.footprint_B(
+                (nl.tile_size.pmax, mlp_params.intermediate_size), nl.float32
+            )
+        return footprint
+
+    calc_peak_footprint._counts_row_scales = True
+    tile_info.calc_peak_footprint = calc_peak_footprint
+
+
+_patch_nkilib_cte_row_scale_footprint()
 
 # MX weight-packing tile geometry (shared MX kernel layout, NOT model-specific).
 # The H_X4_* / MX_CONTIGUOUS swizzles tile the contraction dim into 512-element
@@ -269,6 +309,8 @@ def mlp(
     lora_down_B: Tensor | None = None,
     adapter_ids: Tensor | None = None,
     lora_shared_adapter: bool = False,
+    allow_packed_row_input: bool = False,
+    force_decode_mode: bool = False,
 ) -> Tensor | tuple[Tensor, Tensor]:
     """MLP API that automatically selects between nkilib NKI kernel and PyTorch fallback.
 
@@ -321,6 +363,12 @@ def mlp(
         lora_shared_adapter: Every token uses ``adapter_ids[0]`` (a prefill of one
             request). The kernel then loads only that adapter. Mixed ids give wrong
             results. Ignored by an nkilib without the argument.
+        allow_packed_row_input: Accept a packed ROW input with shape [T, H+4].
+            The default keeps the standard ROW input contract.
+        force_decode_mode: Run nkilib's decode (TKG) kernel at any T when it can
+            run the shape. nkilib's own choice switches to the prefill kernel above
+            96 tokens. Use it for decode steps whose prefill-kernel contract the
+            caller does not meet, such as ROW weights with a BF16 activation.
 
     Returns:
         Tensor with shape [T, H] normally, or tuple[Tensor, Tensor] when
@@ -377,9 +425,18 @@ def mlp(
         and _can_fuse_decode_norm(hidden, quantization_type)
         else ComputationMode.AUTO
     )
+    if force_decode_mode and can_run_kernel(hidden) and _tkg_runs_shape(T, H):
+        computation_mode = ComputationMode.DECODE
 
     if _can_use_kernel(
-        hidden, gate_w, gate_b, up_b, down_b, quantization_type, computation_mode
+        hidden,
+        gate_w,
+        gate_b,
+        up_b,
+        down_b,
+        quantization_type,
+        computation_mode,
+        allow_packed_row_input=allow_packed_row_input,
     ):
         # Reshape [T, H] -> [1, T, H] for kernel (kernel expects [B, S, H])
         hidden_3d = hidden.unsqueeze(0)
@@ -493,6 +550,11 @@ def mlp(
             return result[0].squeeze(0)
         return result.squeeze(0)
     else:
+        if allow_packed_row_input:
+            raise ValueError(
+                "A packed ROW input requires the NKI MLP kernel. "
+                "The PyTorch fallback does not consume the trailing scale bytes."
+            )
         if lora_weights_given:
             raise NotImplementedError(
                 "LoRA needs the NKI MLP kernel. The PyTorch MLP fallback does not "
@@ -588,6 +650,7 @@ def _can_use_kernel(
     down_b: Tensor | None = None,
     quantization_type: QuantizationType = QuantizationType.NONE,
     computation_mode: ComputationMode = ComputationMode.AUTO,
+    allow_packed_row_input: bool = False,
 ) -> bool:
     """Check if the nkilib NKI kernel can be used for the given dimensions.
 
@@ -656,7 +719,7 @@ def _can_use_kernel(
     Callers are responsible for providing tensors with a supported dtype.
 
     Args:
-        hidden: Input hidden state tensor with shape [T, H] (or [T, H+4] for MX).
+        hidden: Input tensor with shape [T, H]. MX can use [T, H+4].
         gate_w: Gate projection weights with shape [H, I] (or 6D for MX).
         gate_b: Optional gate projection bias with shape [1, I].
         up_b: Optional up projection bias with shape [1, I].
@@ -664,6 +727,7 @@ def _can_use_kernel(
         quantization_type: Quantization type; ``MX`` takes the packed-input path.
         computation_mode: The ``mode`` ``mlp`` will pass the kernel. ``DECODE`` routes
             to TKG at any T, so it selects a TKG constraint above.
+        allow_packed_row_input: Accept a ROW input with shape [T, H+4].
 
     Returns:
         True if the NKI kernel can be used, False otherwise.
@@ -679,15 +743,23 @@ def _can_use_kernel(
     T, H = hidden.shape
     lnc_degree = get_logical_nc_config()
 
-    # Native-MX: strip a row-packed +4 tail when present (see _MX_PACKED_SCALE_BYTES),
-    # then require 128-alignment. A real MX weight always has H % 128 == 0 (the
-    # H_X4_INNERMOST swizzle requires it), so the H % 128 == 4 arm only ever fires on
-    # a genuine ROW-packed [T, H+4] activation -- it can't silently eat 4 real
-    # elements of an unpacked input. The kernel does its own I-tiling/PSUM-bank
-    # validation, so skip the 2D-weight-derived bank check below.
+    if allow_packed_row_input and quantization_type != QuantizationType.ROW:
+        return False
+
+    # Remove a ROW-packed scale from a native-MX input when it is present.
+    # A real MX weight has an aligned hidden dimension.
+    # The MX kernel validates its intermediate dimension.
     if quantization_type == QuantizationType.MX:
         H_eff = H - _MX_PACKED_SCALE_BYTES if H % 128 == _MX_PACKED_SCALE_BYTES else H
         return H_eff % 128 == 0
+
+    # A caller must explicitly select the packed ROW input contract.
+    if allow_packed_row_input:
+        if H % 128 != _ROW_PACKED_SCALE_BYTES:
+            return False
+        if T <= TKG_BS_SEQLEN_THRESHOLD:
+            return False
+        H -= _ROW_PACKED_SCALE_BYTES
 
     if H % 128 != 0:
         return False
