@@ -8,6 +8,11 @@ to 0.32 here.
 > on SDK 2.34 hardware. The 0.29 / SDK 2.33 results are kept in the "0.29 reference" column only so the expected
 > direction of each change is visible. Do not quote them as 0.32 results.
 
+**On SDK 2.33 / vllm-neuron 0.29.0.1.2.0?** The 0.29 branch and its instructions stay as they were:
+[`qwen3-asr/0.29-champion`, QWEN3_ASR_FIXES.md](https://github.com/jimburtoft/vllm-neuron/blob/qwen3-asr/0.29-champion/QWEN3_ASR_FIXES.md)
+(with nkilib branch `qwen3-asr/2.33-champion`). Do not mix the two: the 0.32 branch needs the SDK 2.34 environment
+and the `qwen3-asr/2.34-champion` nkilib.
+
 **Champion stack (clone both):**
 - vllm-neuron: `https://github.com/jimburtoft/vllm-neuron`, branch `qwen3-asr/0.32-champion` (this branch)
 - nkilib: `https://github.com/jimburtoft/nki-library`, branch `qwen3-asr/2.34-champion`. It holds two single-token

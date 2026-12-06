@@ -4,6 +4,17 @@ The vLLM Neuron plugin is the recommended serving solution for large language mo
 
 > **If you are using vLLM with NxD Inference (0.5.x plugin version),** see the [release-0.5.3 branch](https://github.com/aws-neuron/private-vllm-neuron/tree/release-0.5.3) and the [NxD Inference + vLLM documentation](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/libraries/nxd-inference/index.html). To migrate to the plugin based on 0.21.0+, see the [migration guide](docs/getting-started/migration-nxdi-to-vllm-neuron.md).
 
+## Qwen3-ASR on this branch
+
+This branch adds the Qwen3-ASR fixes and serving settings, ported to vllm-neuron 0.32.0.1.3.0 (SDK 2.34); see
+[QWEN3_ASR_FIXES.md](QWEN3_ASR_FIXES.md).
+
+**On SDK 2.33 (vllm-neuron 0.29.0.1.2.0)?** Use the 0.29 branch and its instructions, unchanged:
+[`qwen3-asr/0.29-champion`](https://github.com/jimburtoft/vllm-neuron/tree/qwen3-asr/0.29-champion) --
+[QWEN3_ASR_FIXES.md (0.29)](https://github.com/jimburtoft/vllm-neuron/blob/qwen3-asr/0.29-champion/QWEN3_ASR_FIXES.md),
+[full command for the highest-throughput layout](https://github.com/jimburtoft/vllm-neuron/blob/qwen3-asr/0.29-champion/QWEN3_ASR_FIXES.md#full-command-for-the-highest-throughput-layout-lnc1-8-replicas-fp8-kv),
+[full command for short clips](https://github.com/jimburtoft/vllm-neuron/blob/qwen3-asr/0.29-champion/QWEN3_ASR_FIXES.md#full-command-for-short-clips-lnc1-8-replicas-fp8-kv-packed-prefill).
+
 ## Installation
 
 ```bash
