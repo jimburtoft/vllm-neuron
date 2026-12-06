@@ -29,8 +29,14 @@ from vllm.distributed.parallel_state import get_tp_group
 from vllm.model_executor.models.interfaces import SupportsEagle3, SupportsLoRA
 
 import vllm_neuron.functional as NF
+from vllm_neuron import envs as neuron_envs
 from vllm_neuron.functional.attention.attention_decode import scatter_packed_k
-from vllm_neuron.model.kv_cache import KVSpec, LayerSpec
+from vllm_neuron.model.kv_cache import (
+    KVSpec,
+    LayerSpec,
+    paged_slot_indices,
+    scatter_packed_k_by_position,
+)
 from vllm_neuron.parallel.neuron_parallel_state import shard_select
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
 from vllm_neuron.utils.dtype_utils import (
@@ -391,6 +397,23 @@ def _fuse_decode_norms() -> bool:
     return os.environ.get("VLLM_NEURON_FUSE_DECODE_NORMS") == "1"
 
 
+def _fp8_row_attn() -> bool:
+    """Return whether the BF16 llama3 attention stores FP8 ROW QKV and O weights.
+
+    ``VLLM_NEURON_FP8_ROW_ATTN=1`` quantizes the fused QKV and the O projection at
+    load from the BF16 checkpoint to e4m3 with one scale per output channel, as
+    ``VLLM_NEURON_FP8_ROW_MLP`` does for the MLP. Decode runs both projections in
+    the attention block kernel with ``QuantizationType.ROW`` (BF16 activations).
+    Prefill runs the QKV projection on the ROW ``qkv_cte`` kernel and the O
+    projection on dequantized weights. Off by default.
+
+    Example:
+        >>> _fp8_row_attn()  # doctest: +SKIP
+        False
+    """
+    return os.environ.get("VLLM_NEURON_FP8_ROW_ATTN") == "1"
+
+
 class LlamaAttention(nn.Module):
     """Multi-head attention with TP head sharding.
 
@@ -518,12 +541,33 @@ class LlamaAttention(nn.Module):
             self.num_attention_heads * self.head_dim
         ) // effective_q_shards
 
+        # FP8 ROW attention weights (opt-in): e4m3 weights and fp32 [128, N] scales.
+        # LoRA, attention DP and DCP keep the BF16 weights.
+        # The torch fallbacks of the QKV and attention block kernels take no
+        # quantized weights, so CPU mode keeps the BF16 weights.
+        self.fp8_row = (
+            _fp8_row_attn()
+            and self.attention_dp_size == 1
+            and getattr(self, "dcp_size", 1) <= 1
+            and not neuron_envs.VLLM_NEURON_CPU_MODE
+        )
+        w_dtype = torch.float8_e4m3fn if self.fp8_row else self.dtype
         self.qkv_proj_weight = nn.Parameter(
-            torch.empty(self.hidden_size, qkv_size, dtype=self.dtype)
+            torch.empty(self.hidden_size, qkv_size, dtype=w_dtype),
+            requires_grad=False,
         )
         self.o_proj_weight = nn.Parameter(
-            torch.empty(o_proj_in_features, self.hidden_size, dtype=self.dtype)
+            torch.empty(o_proj_in_features, self.hidden_size, dtype=w_dtype),
+            requires_grad=False,
         )
+        if self.fp8_row:
+            self.qkv_proj_scale = nn.Parameter(
+                torch.empty(128, qkv_size, dtype=torch.float32), requires_grad=False
+            )
+            self.o_proj_scale = nn.Parameter(
+                torch.empty(128, self.hidden_size, dtype=torch.float32),
+                requires_grad=False,
+            )
 
         self.q_size = q_size
         self.kv_size = kv_size
@@ -572,32 +616,35 @@ class LlamaAttention(nn.Module):
 
         # QKV: Q and KV need different shard ranks with attention DP
         # (Q uses effective_rank, KV uses tp_rank). The loader handles this internally.
-        set_weight_loader(
-            self.qkv_proj_weight,
-            fused_qkv_weight_loader(
-                q_size=self.q_size,
-                kv_size=self.kv_size,
-                shard_dim=1,
-                num_shards=self.world_size,
+        qkv_loader = fused_qkv_weight_loader(
+            q_size=self.q_size,
+            kv_size=self.kv_size,
+            shard_dim=1,
+            num_shards=self.world_size,
+            is_storage_transposed=True,
+            num_kv_replicas=self.num_kv_replicas,
+            attention_dp_rank=self.attention_dp_rank,
+            attention_dp_size=ddp,
+            kv_sharded_across_attention_dp=self.kv_needs_a2a,
+        )
+        o_loader = with_rank_override(
+            sharding_weight_loader(
+                shard_dim=0,
+                shard_size=o_shard_size,
+                num_shards=self.world_size * ddp,
                 is_storage_transposed=True,
-                num_kv_replicas=self.num_kv_replicas,
-                attention_dp_rank=self.attention_dp_rank,
-                attention_dp_size=ddp,
-                kv_sharded_across_attention_dp=self.kv_needs_a2a,
             ),
+            rank=effective_q_rank,
         )
-        set_weight_loader(
-            self.o_proj_weight,
-            with_rank_override(
-                sharding_weight_loader(
-                    shard_dim=0,
-                    shard_size=o_shard_size,
-                    num_shards=self.world_size * ddp,
-                    is_storage_transposed=True,
-                ),
-                rank=effective_q_rank,
-            ),
-        )
+        if getattr(self, "fp8_row", False):
+            # Per output channel of the [K, N] shard, as the FP8 ROW MLP.
+            set_weight_loader(self.qkv_proj_weight, _fp8_row_loader(qkv_loader, "weight"))
+            set_weight_loader(self.qkv_proj_scale, _fp8_row_loader(qkv_loader, "scale"))
+            set_weight_loader(self.o_proj_weight, _fp8_row_loader(o_loader, "weight"))
+            set_weight_loader(self.o_proj_scale, _fp8_row_loader(o_loader, "scale"))
+            return
+        set_weight_loader(self.qkv_proj_weight, qkv_loader)
+        set_weight_loader(self.o_proj_weight, o_loader)
 
     # ── Forward dispatch ─────────────────────────────────────────────────
 
@@ -651,31 +698,36 @@ class LlamaAttention(nn.Module):
 
     # ── Prefill path ─────────────────────────────────────────────────────
 
-    def _write_paged_kv_cache(self, k, v, slot_mapping, block_size):
+    def _write_paged_kv_cache(self, k, v, slot_mapping, block_size, packed_step=False):
         """Write K/V to the paged cache at ``slot_mapping`` positions.
 
         FP8 caches store ``fp8(clamp(tensor * scale))``. V is never packed. A
-        packed K is written as whole token pairs into its slots.
+        packed K is written as whole token pairs into its slots. In a packed
+        prefill step (several prompts back to back, odd lengths allowed) the
+        packed K is paired by cache position instead of by step token.
         """
+        if packed_step and self.fp8_packed:
+            k_f, v_f = self._fp8_kv_rows(k, v)
+            blocks, positions = paged_slot_indices(
+                slot_mapping, block_size, self.v_cache.shape[0]
+            )
+            nkh = self.num_key_value_heads_per_rank
+            index = (
+                blocks.repeat(nkh),
+                torch.arange(nkh, dtype=blocks.dtype, device=blocks.device).repeat_interleave(
+                    slot_mapping.shape[0]
+                ),
+                positions.repeat(nkh),
+            )
+            self.v_cache.index_put_(index, v_f)
+            scatter_packed_k_by_position(self.k_cache, k_f, slot_mapping, block_size)
+            return
         blk_idx = slot_mapping // block_size
         pos_idx = slot_mapping % block_size
         num_slots = slot_mapping.shape[0]
         nkh = self.num_key_value_heads_per_rank
 
-        if self.k_cache.dtype in [torch.float8_e4m3fn, torch.float8_e5m2]:
-            k_f = (
-                (k.reshape(-1, self.head_dim) * self.k_scale)
-                .clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX)
-                .to(self.k_cache.dtype)
-            )
-            v_f = (
-                (v.reshape(-1, self.head_dim) * self.v_scale)
-                .clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX)
-                .to(self.k_cache.dtype)
-            )
-        else:
-            k_f = k.reshape(-1, self.head_dim).to(self.k_cache.dtype)
-            v_f = v.reshape(-1, self.head_dim).to(self.v_cache.dtype)
+        k_f, v_f = self._fp8_kv_rows(k, v)
 
         h_idx = torch.arange(nkh, dtype=torch.long, device=k.device).repeat_interleave(
             num_slots
@@ -692,6 +744,38 @@ class LlamaAttention(nn.Module):
             scatter_packed_k(self.k_cache, k_f, *index)
         else:
             self.k_cache.index_put_(index, k_f)
+
+    def _fp8_kv_rows(self, k, v):
+        """K/V as ``[nkh * T, Dh]`` rows in the cache dtype (FP8: scaled and clamped)."""
+        if self.k_cache.dtype in [torch.float8_e4m3fn, torch.float8_e5m2]:
+            k_f = (
+                (k.reshape(-1, self.head_dim) * self.k_scale)
+                .clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX)
+                .to(self.k_cache.dtype)
+            )
+            v_f = (
+                (v.reshape(-1, self.head_dim) * self.v_scale)
+                .clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX)
+                .to(self.k_cache.dtype)
+            )
+        else:
+            k_f = k.reshape(-1, self.head_dim).to(self.k_cache.dtype)
+            v_f = v.reshape(-1, self.head_dim).to(self.v_cache.dtype)
+        return k_f, v_f
+
+    def _fp8_row_qkv_kwargs(self) -> dict:
+        """ROW quantization kwargs for the prefill QKV projection, or none."""
+        if not getattr(self, "fp8_row", False):
+            return {}
+        return dict(
+            quantization_type=QuantizationType.ROW, qkv_w_scale=self.qkv_proj_scale
+        )
+
+    def _o_proj_prefill_weight(self) -> torch.Tensor:
+        """The O weight for the prefill projection: BF16, dequantized for FP8 ROW."""
+        if not getattr(self, "fp8_row", False):
+            return self.o_proj_weight
+        return _fp8_row_dequantize(self.o_proj_weight, self.o_proj_scale, self.dtype)
 
     def forward_prefill(
         self,
@@ -767,6 +851,7 @@ class LlamaAttention(nn.Module):
                 hidden=hidden_states.unsqueeze(0),
                 qkv_weights=self.qkv_proj_weight,
                 bias=None,
+                **self._fp8_row_qkv_kwargs(),
                 d_head=self.head_dim,
                 cos_cache=cos_cache,
                 sin_cache=sin_cache,
@@ -800,6 +885,7 @@ class LlamaAttention(nn.Module):
                 hidden=hidden_states.unsqueeze(0),
                 qkv_weights=self.qkv_proj_weight,
                 bias=None,
+                **self._fp8_row_qkv_kwargs(),
                 d_head=self.head_dim,
                 cos_cache=cos_cache,
                 sin_cache=sin_cache,
@@ -883,7 +969,10 @@ class LlamaAttention(nn.Module):
                 allow_vector_exp=False,
             )  # [Nh, Dh, T]
         else:
-            self._write_paged_kv_cache(k, v, slot_mapping, block_size)
+            packed_step = attn_metadata[layer_name].get("packed_bound_min") is not None
+            self._write_paged_kv_cache(
+                k, v, slot_mapping, block_size, packed_step=packed_step
+            )
 
             # Full prefill: standard flash attention
             k = k.repeat_interleave(self.num_key_value_groups, dim=0)
@@ -929,7 +1018,7 @@ class LlamaAttention(nn.Module):
                 attn_output.permute(2, 0, 1).contiguous().view(attn_output.shape[2], -1)
             )
         attn_output = attn_output.unsqueeze(0)  # [1, Nh, Dh, T]
-        attn_output = NF.o_proj(attn_output, self.o_proj_weight, None)  # [1, T, H]
+        attn_output = NF.o_proj(attn_output, self._o_proj_prefill_weight(), None)  # [1, T, H]
         attn_output = attn_output.squeeze(0)  # [T, H]
 
         if lora_o_A is not None:
@@ -1080,6 +1169,19 @@ class LlamaAttention(nn.Module):
         # self.k_cache/self.v_cache (including across the recurrent passes of
         # Eagle3 fused propose). With update_cache=True the API returns only the
         # attention output.
+        # FP8 ROW attention: both projections dequantize per output channel in the
+        # kernel. v_scale is fused into the O scale instead of W_out.
+        if getattr(self, "fp8_row", False):
+            quant_kwargs = dict(
+                quantization_type_qkv=QuantizationType.ROW,
+                weight_dequant_scale_qkv=self.qkv_proj_scale,
+                quantization_type_out=QuantizationType.ROW,
+                weight_dequant_scale_out=self.o_proj_scale / self.v_scale_float,
+            )
+            w_out = self.o_proj_weight
+        else:
+            quant_kwargs = {}
+            w_out = self.o_proj_weight / self.v_scale_float
         output = NF.attention_decode(
             X=X,
             X_hidden_dim_actual=self.hidden_size,
@@ -1088,6 +1190,7 @@ class LlamaAttention(nn.Module):
             rmsnorm_X_gamma=ln_w.view(1, -1) if ln_w is not None else None,
             W_qkv=self.qkv_proj_weight,
             bias_qkv=None,
+            **quant_kwargs,
             rmsnorm_QK_pre_rope_enabled=False,
             rmsnorm_QK_post_rope_enabled=False,
             cos=cos_kernel,
@@ -1105,7 +1208,7 @@ class LlamaAttention(nn.Module):
             kv_cache_update_idx=slot_mapping.view(B_local, S_decode).to(torch.uint32),
             fp8_packed=self.fp8_packed,
             # Kernel currently requires fusing the V scale dequantization into W_out for KV quantization
-            W_out=self.o_proj_weight / self.v_scale_float,
+            W_out=w_out,
             bias_out=None,
             transposed_out=False,
             out_in_sb=False,
@@ -2363,6 +2466,14 @@ class LlamaForCausalLM(SplitSamplingMixin, nn.Module, SupportsEagle3, SupportsLo
             mappings[f"{prefix}.self_attn.o_proj_weight"] = (
                 f"{prefix}.self_attn.o_proj.weight"
             )
+            if getattr(self.model.layers[layer_id].self_attn, "fp8_row", False):
+                # FP8 ROW attention scales come from the same BF16 tensors.
+                mappings[f"{prefix}.self_attn.qkv_proj_scale"] = list(
+                    mappings[f"{prefix}.self_attn.qkv_proj_weight"]
+                )
+                mappings[f"{prefix}.self_attn.o_proj_scale"] = (
+                    f"{prefix}.self_attn.o_proj.weight"
+                )
 
             # <-- MX FP8 dual-buffer (trn3): CTE (MX prefill) + TKG
             # (STATIC decode) attention buffers. The pipelined loader
