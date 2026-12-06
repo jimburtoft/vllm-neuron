@@ -236,7 +236,15 @@ def _has_sliding_window(model_config: object) -> bool:
         False
     """
     get_sliding_window = getattr(model_config, "get_sliding_window", None)
-    return callable(get_sliding_window) and get_sliding_window() is not None
+    if not callable(get_sliding_window):
+        return False
+    window = get_sliding_window()
+    if window is None:
+        return False
+    # A window that covers every position is full attention. Phi-4-mini, for
+    # example, sets sliding_window 262144 with max_position_embeddings 131072.
+    max_model_len = getattr(model_config, "max_model_len", None)
+    return not (isinstance(max_model_len, int) and window >= max_model_len)
 
 
 def _v2_dflash_unsupported_features(vllm_config: object) -> list[str]:
