@@ -44,6 +44,9 @@ def _use_llama3_backed(
 class Phi3ForCausalLM(nn.Module):
     """Factory that validates the config and selects the Phi3 implementation.
 
+    Packed prefill (``VLLM_NEURON_MAX_PREFILLS_PER_BATCH``) runs on the Llama
+    3-backed implementation only, which honors the per-token segment bounds.
+
     This class extends nn.Module to satisfy the vLLM ModelRegistry requirements.
     The factory keeps the selected implementation and sends forward() calls to it.
     """
@@ -58,6 +61,28 @@ class Phi3ForCausalLM(nn.Module):
     ) -> None:
         super().__init__()
         self._model = self._select_implementation(hf_config, neuron_config)
+
+    supports_packed_prefill = True
+
+    @classmethod
+    def packed_prefill_unsupported_reason(cls, vllm_config) -> str | None:
+        """Packed prefill needs the Llama 3-backed implementation."""
+        nc_dict = (vllm_config.additional_config or {}).get("neuron_config", {}) or {}
+
+        class _NC:
+            fp8_packed_kv = bool(nc_dict.get("fp8_packed_kv", False))
+
+        hf = vllm_config.model_config.hf_config
+        try:
+            from vllm.config import set_current_vllm_config
+
+            with set_current_vllm_config(vllm_config):
+                llama3 = _use_llama3_backed(hf, _NC())
+        except Exception:
+            llama3 = _use_llama3_backed(hf, _NC())
+        if not llama3:
+            return "the Phi-3 native implementation does not pack prefill (use PHI3_IMPL=llama3)"
+        return None
 
     def forward(
         self,

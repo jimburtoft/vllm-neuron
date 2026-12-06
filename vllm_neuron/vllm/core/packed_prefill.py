@@ -131,6 +131,15 @@ def unsupported_reason(vllm_config: "VllmConfig") -> str | None:
     nc = (vllm_config.additional_config or {}).get("neuron_config", {}) or {}
     if not _model_supports(vllm_config):
         return "the model does not declare supports_packed_prefill"
+    # A model class may veto a configuration it cannot pack (for example a contrib
+    # factory that picks between implementations).
+    from vllm_neuron.model.registry import get_models
+
+    models = dict(get_models())
+    for a in list(getattr(mc, "architectures", None) or []):
+        veto = getattr(_model_class(a, models), "packed_prefill_unsupported_reason", None)
+        if callable(veto) and (why := veto(vllm_config)):
+            return why
     archs = list(getattr(mc, "architectures", None) or [])
     if "GptOssForCausalLM" in archs:
         # Only the bf16 GPT-OSS module honours the bounds (not mxfp4 / trn3 defaults).
