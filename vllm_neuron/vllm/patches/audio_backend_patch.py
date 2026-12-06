@@ -15,11 +15,14 @@ soundfile. On trn2.3xlarge that costs about 7 ms of API-server CPU per request v
 The patch probes the torchcodec core once per process. If it does not load, it
 sets the module's ``AudioDecoder`` to ``None``, so ``load_audio_torchcodec`` raises
 the backend-unavailable ``ImportError`` at once and ``auto`` goes straight to
-soundfile. It logs the reason once. An explicit ``audio_backend`` and hosts where
+soundfile. It logs the reason once, and keeps only the first of the per-request
+"torchcodec unavailable" fallback warnings (a log line per request costs
+API-server time too). An explicit ``audio_backend`` and hosts where
 torchcodec works are unchanged. ``VLLM_NEURON_AUDIO_TORCHCODEC_PROBE=0`` turns the
 patch off.
 """
 
+import logging
 import os
 
 from vllm.logger import init_logger
@@ -27,6 +30,24 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 
 _applied = False
+
+_FALLBACK_PREFIX = "torchcodec unavailable"
+
+
+class _FirstFallbackOnly(logging.Filter):
+    """Pass the first per-request torchcodec fallback warning, drop the rest."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._seen = False
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not str(record.msg).startswith(_FALLBACK_PREFIX):
+            return True
+        if self._seen:
+            return False
+        self._seen = True
+        return True
 
 
 def _torchcodec_core_loads() -> tuple[bool, str]:
@@ -69,6 +90,9 @@ def apply_audio_backend_patch() -> None:
     if ok:
         return
     audio_mod.AudioDecoder = None
+    audio_logger = getattr(audio_mod, "logger", None)
+    if isinstance(audio_logger, logging.Logger):
+        audio_logger.addFilter(_FirstFallbackOnly())
     if getattr(audio_mod, "_torchcodec_import_exc", None) is None:
         audio_mod._torchcodec_import_exc = ImportError(reason)
     logger.info(

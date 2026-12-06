@@ -72,3 +72,21 @@ def test_probe_reads_ffmpeg_flag(monkeypatch):
     monkeypatch.setitem(sys.modules, "torchcodec", types.SimpleNamespace(_core=types.SimpleNamespace(ops=fake_ops)))
     ok, reason = abp._torchcodec_core_loads()
     assert not ok and reason.startswith("RuntimeError: Could not load libtorchcodec")
+
+
+def test_fallback_warning_logged_once(monkeypatch, audio_mod):
+    import logging
+
+    mod, _ = audio_mod
+    monkeypatch.setattr(abp, "_torchcodec_core_loads", lambda: (False, "x"))
+    before = list(mod.logger.filters)
+    abp.apply_audio_backend_patch()
+    added = [f for f in mod.logger.filters if f not in before]
+    assert len(added) == 1
+    f = added[0]
+    rec = lambda m: logging.LogRecord("a", logging.WARNING, "", 0, m, (), None)
+    assert f.filter(rec("torchcodec unavailable (%r); falling back"))
+    assert not f.filter(rec("torchcodec unavailable (%r); falling back"))
+    assert f.filter(rec("something else"))
+    for x in added:
+        mod.logger.removeFilter(x)
