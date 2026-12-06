@@ -26,7 +26,7 @@ BUCKETS = [128, 256, 512, 1024]
 ROWS = 8
 
 
-def _runner(packed_rows=ROWS, limit=1024):
+def _runner(packed_rows=ROWS, limit=1024, align=0):
     from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec
 
     r = object.__new__(NeuronModelRunnerV2)
@@ -52,6 +52,7 @@ def _runner(packed_rows=ROWS, limit=1024):
     r.kv_segment_size = 0
     r.packed_prefill_rows = packed_rows
     r.packed_prefill_limit = limit if packed_rows > 1 else 0
+    r._packed_align = align if packed_rows > 1 else 0
     r._kv_cache_config = SimpleNamespace(
         kv_cache_groups=[KVCacheGroupSpec(["layers.0.self_attn"], spec)]
     )
@@ -133,6 +134,49 @@ def test_packed_step_inputs():
     assert layer[pp.REAL_TOKENS_KEY].tolist() == [123]
     # The block table has one row per packed request row.
     assert mi.block_tables[0].shape[0] == ROWS
+
+
+def test_aligned_packed_step_inputs():
+    """VLLM_NEURON_PACKED_PREFILL_ALIGN=32: every prompt but the last starts at a block boundary."""
+    runner = _runner(align=BLOCK)
+    lens = [13, 40, 70]
+    ids = _admit(runner, lens)
+    padded = pp.pack_padding(lens, BUCKETS, align=BLOCK)
+    assert padded == [32, 64, 160]
+    # Aligned total 32 + 64 + 70 = 166 -> bucket 256 (back to back: 123 -> 128).
+    mi = runner._prepare_model_input(_sched(ids, lens, padded))
+    assert mi.padded_num_tokens == 256
+    assert mi.sampling_positions.tolist()[:3] == [12, 32 + 39, 96 + 69]
+    pos = mi.positions.tolist()
+    assert pos[:13] == list(range(13)) and pos[13:32] == [0] * 19
+    assert pos[32:72] == list(range(40)) and pos[72:96] == [0] * 24
+    assert pos[96:166] == list(range(70))
+    rs = runner.request_state
+    slots = mi.slot_mapping.tolist()
+    from vllm_neuron.vllm.worker.neuron_input_build import NULL_BLOCK_ID
+
+    # Alignment padding writes the null block; each prompt's first token is the
+    # first slot of its first block (block_size multiple).
+    assert all(x == NULL_BLOCK_ID for x in slots[13:32] + slots[72:96] + slots[166:])
+    for start, rid in zip([0, 32, 96], ids):
+        first_block = int(rs.block_rows_snapshot(0)[rs.req_id_to_index[rid]][0])
+        assert slots[start] == first_block * BLOCK
+    lo, hi = pp.segment_bounds(lens, 256, padded=[32, 64, 70])
+    assert mi.packed_bound_min.tolist() == lo.tolist()
+    assert mi.packed_bound_max.tolist() == hi.tolist()
+    meta = runner._build_step_attention_metadata(mi)
+    assert meta["layers.0.self_attn"][pp.ROW_ALIGN_KEY] == BLOCK
+
+
+def test_aligned_classification_uses_aligned_total():
+    runner = _runner(limit=128, align=BLOCK)
+    # 13 + 40 + 70 = 123 fits 128 back to back, but aligned 32 + 64 + 70 = 166 does not.
+    assert not runner._is_packed_prefill_step(
+        np.array([0, 0, 0]), np.array([13, 40, 70]), np.array([13, 40, 70])
+    )
+    assert runner._is_packed_prefill_step(
+        np.array([0, 0]), np.array([13, 40]), np.array([13, 40])
+    )
 
 
 def test_one_prompt_uses_the_packed_graph():

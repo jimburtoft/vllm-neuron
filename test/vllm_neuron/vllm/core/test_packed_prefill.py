@@ -313,14 +313,14 @@ def test_aligned_pack_padding_and_bounds():
     assert (lo[166:] == 166).all() and (hi[166:] == 256).all()
 
 
-def test_align_env_and_v2(monkeypatch):
+def test_align_env_both_runners(monkeypatch):
     monkeypatch.setenv(pp.ALIGN_ENV, "32")
     assert pp.requested_align() == 32
     cfg = _vllm_config(16, 1024, 1024, [128, 256])
     cfg.use_v2_model_runner = False
     assert pp.requested_align(cfg) == 32
     cfg.use_v2_model_runner = True
-    assert pp.requested_align(cfg) == 0
+    assert pp.requested_align(cfg) == 32  # both runners align
     monkeypatch.delenv(pp.ALIGN_ENV)
     assert pp.requested_align() == 0
 

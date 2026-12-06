@@ -318,18 +318,22 @@ class NeuronEncoderRunner:
         rows: Sequence[tuple[str | None, int, int]],
         num_tokens: int,
         device: torch.device,
+        row_widths: Sequence[int] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Build the encoder operands of a packed prefill step.
 
         A packed step (``vllm_neuron/vllm/core/packed_prefill.py``) lays its
-        whole prompts back to back from token 0. Each row fills the slots of its
-        own token range, as :meth:`prefill_operands` does for one row.
+        whole prompts from token 0, back to back or each at a multiple of
+        ``VLLM_NEURON_PACKED_PREFILL_ALIGN``. Each row fills the slots of its own
+        token range, as :meth:`prefill_operands` does for one row.
 
         Args:
             rows: ``(req_id, num_computed, num_scheduled)`` of each row, in
                 step order.
             num_tokens: Token width of the prefill graph.
             device: Device of the step operands.
+            row_widths: Token width of each row in the step (aligned rows);
+                ``None``: the scheduled count (back to back).
 
         Returns:
             The encoder buffer and the ``[num_tokens]`` int32 slot mapping.
@@ -345,12 +349,12 @@ class NeuronEncoderRunner:
             (num_tokens,), cache.num_blocks * cache.block_size, dtype=torch.int32
         )
         offset = 0
-        for req_id, num_computed, num_scheduled in rows:
+        for i, (req_id, num_computed, num_scheduled) in enumerate(rows):
             if req_id is not None and self.encoder_cache.mm_features.get(req_id):
                 self._fill_window_slots(
                     slot_mapping, req_id, num_computed, num_scheduled, num_tokens, offset
                 )
-            offset += num_scheduled
+            offset += num_scheduled if row_widths is None else int(row_widths[i])
         return cache.buffer, slot_mapping.to(cache.buffer.device)
 
     def _wait_for_ec_load(self) -> None:

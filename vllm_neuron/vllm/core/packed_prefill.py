@@ -228,9 +228,8 @@ ALIGN_ENV = "VLLM_NEURON_PACKED_PREFILL_ALIGN"
 def requested_align(vllm_config: "VllmConfig | None" = None) -> int:
     """``VLLM_NEURON_PACKED_PREFILL_ALIGN`` (default 0 = no alignment).
 
-    Model Runner V1 only: the V2 runner lays packed prompts back to back, so with
-    ``vllm_config`` on V2 this returns 0 (the scheduler and both runners pass the
-    config, so they agree).
+    Both runners and the scheduler read it, so they agree on the packed layout.
+    ``vllm_config`` is accepted for call-site symmetry and is not used.
 
     With N > 1 every packed prompt except the last is padded up to a multiple of N
     tokens. Set it to the KV cache block size so each prompt starts at a block
@@ -238,8 +237,6 @@ def requested_align(vllm_config: "VllmConfig | None" = None) -> int:
     block) instead of per token. The padding tokens write to the null block and
     form their own attention segment, so they never change a real token.
     """
-    if vllm_config is not None and getattr(vllm_config, "use_v2_model_runner", False):
-        return 0
     raw = (os.getenv(ALIGN_ENV) or "").strip()
     try:
         return max(0, int(raw)) if raw else 0

@@ -752,6 +752,13 @@ class NeuronModelRunnerV2:
         )
         if self.packed_prefill_limit == 0:
             self.packed_prefill_rows = 1
+        # VLLM_NEURON_PACKED_PREFILL_ALIGN: every packed prompt but the last starts
+        # at a multiple of this many tokens (0 = back to back).
+        self._packed_align = (
+            packed_prefill.requested_align(vllm_config)
+            if self.packed_prefill_rows > 1
+            else 0
+        )
         if self.packed_prefill_rows > 1:
             logger.info(
                 "Packed prefill: prefill buckets <= %d take %d request rows.",
@@ -4015,6 +4022,9 @@ class NeuronModelRunnerV2:
                 per_layer[packed_prefill.REAL_TOKENS_KEY] = (
                     model_input.packed_real_tokens
                 )
+                # Python int, static per graph: lets the model take the
+                # whole-block KV write when rows start at block boundaries.
+                per_layer[packed_prefill.ROW_ALIGN_KEY] = self._packed_align
         return metadata
 
     def _build_draft_adapter_kwargs(
@@ -6878,9 +6888,14 @@ class NeuronModelRunnerV2:
             )
             # Sync the token-bucket INPUT across the DP group, then pick
             # locally (see _dp_sync_shape).
-            group_tokens, _, _ = self._dp_sync_shape(
-                int(scheduler_output.total_num_scheduled_tokens), 0
-            )
+            step_tokens = int(scheduler_output.total_num_scheduled_tokens)
+            if packed and self._packed_align > 1:
+                from vllm_neuron.vllm.core import packed_prefill
+
+                step_tokens = packed_prefill.packed_total(
+                    [int(q) for q in query_lens], self._packed_align
+                )
+            group_tokens, _, _ = self._dp_sync_shape(step_tokens, 0)
             token_bucket = self._select_bucket(
                 group_tokens,
                 self.neuron_config.num_batched_tokens_buckets,
@@ -7103,7 +7118,14 @@ class NeuronModelRunnerV2:
             (query_lens != prefill_lens).any()
         ):
             return False
-        return int(query_lens.sum()) <= self.packed_prefill_limit
+        from vllm_neuron.vllm.core import packed_prefill
+
+        return (
+            packed_prefill.packed_total(
+                [int(q) for q in query_lens], self._packed_align
+            )
+            <= self.packed_prefill_limit
+        )
 
     def _assemble_model_input(
         self,
@@ -7201,11 +7223,54 @@ class NeuronModelRunnerV2:
         # chunked windows uniformly.
         positions_flat, req_indices = build_flat_positions(num_computed, query_lens)
         total_scored = positions_flat.shape[0]
+        # Packed prefill with VLLM_NEURON_PACKED_PREFILL_ALIGN: row r starts at
+        # row_starts[r] (a multiple of the alignment), so the step is not back to
+        # back. token_index maps each scored token to its index in the step; the
+        # alignment padding gets position 0, the null slot and no valid input.
+        packed_aligned = (
+            is_prefill
+            and row_bucket > 1
+            and self._packed_align > 1
+            and num_active > 1
+        )
+        if packed_aligned:
+            from vllm_neuron.vllm.core import packed_prefill
+
+            if (
+                self._rope_state is not None
+                or self._prompt_embeds is not None
+                or self.lora_enabled
+            ):
+                raise NotImplementedError(
+                    "VLLM_NEURON_PACKED_PREFILL_ALIGN supports models without "
+                    "M-RoPE state, prompt embeddings or LoRA; unset it."
+                )
+            row_widths = np.array(
+                [
+                    packed_prefill.aligned_len(int(q), self._packed_align)
+                    for q in query_lens[: num_active - 1]
+                ]
+                + [int(query_lens[num_active - 1])],
+                dtype=np.int64,
+            )
+            row_starts = np.cumsum(row_widths) - row_widths
+            token_index = row_starts[req_indices] + (
+                np.arange(total_scored, dtype=np.int64)
+                - (np.cumsum(query_lens[:num_active]) - query_lens[:num_active])[
+                    req_indices
+                ]
+            )
+            step_tokens = int(row_widths.sum())
+        else:
+            row_widths = None
+            row_starts = None
+            token_index = np.arange(total_scored, dtype=np.int64)
+            step_tokens = total_scored
         # Token capacity is the flavor's own width (P prefill / B decode) -- NOT P for decode, since a
         # valid config can have B > P (e.g. a small chunked-prefill max_num_batched_tokens with a large
         # max_num_seqs), and a full decode batch has total_scored == B.
-        assert total_scored <= padded_num_tokens, (
-            f"scored tokens {total_scored} > padded_num_tokens {padded_num_tokens}"
+        assert step_tokens <= padded_num_tokens, (
+            f"scored tokens {step_tokens} > padded_num_tokens {padded_num_tokens}"
         )
         assert total_scored == 0 or positions_flat.max() < self.max_model_len, (
             f"position >= max_model_len ({self.max_model_len})"
@@ -7360,11 +7425,11 @@ class NeuronModelRunnerV2:
 
         # Pad positions + slot mapping to the fixed token width (pad positions 0, pad slot NULL_BLOCK_ID).
         positions = np.zeros(padded_num_tokens, dtype=np.int32)
-        positions[:total_scored] = positions_flat
+        positions[token_index] = positions_flat
         slot_mappings: list[np.ndarray] = []
         for flat in slot_mappings_flat:
             padded = np.full(padded_num_tokens, NULL_BLOCK_ID, dtype=np.int64)
-            padded[:total_scored] = flat
+            padded[token_index] = flat
             slot_mappings.append(padded)
         slot_mapping = slot_mappings[self._primary_attention_group()]
 
@@ -7489,6 +7554,13 @@ class NeuronModelRunnerV2:
                 self.max_model_len,
                 token_bucket,
             )
+            if packed_aligned:
+                # Move each scored token to its aligned step index.
+                flat_idx = linear_idx[:total_scored].copy()
+                linear_idx = np.zeros(token_bucket, dtype=np.int64)
+                input_valid_mask_np = np.zeros(token_bucket, dtype=bool)
+                linear_idx[token_index] = flat_idx
+                input_valid_mask_np[token_index] = True
         else:
             linear_idx = None
             input_valid_mask_np = np.zeros(row_bucket, dtype=bool)
@@ -7501,7 +7573,10 @@ class NeuronModelRunnerV2:
         if packed:
             # Packed prefill: row r samples the last token of prompt r. Unused
             # rows repeat the last real index, and valid_rows drops them.
-            ends = np.cumsum(query_lens[:num_active]) - 1
+            if packed_aligned:
+                ends = row_starts + query_lens[:num_active] - 1
+            else:
+                ends = np.cumsum(query_lens[:num_active]) - 1
             sampling_positions[:num_active] = ends
             sampling_positions[num_active:] = ends[-1] if num_active else 0
         elif is_prefill:
@@ -7623,6 +7698,9 @@ class NeuronModelRunnerV2:
                         ],
                         padded_num_tokens,
                         device,
+                        row_widths=(
+                            [int(w) for w in row_widths] if packed_aligned else None
+                        ),
                     )
                 elif num_active:
                     encoder_operands = self._encoder_runner.prefill_operands(
@@ -7655,7 +7733,9 @@ class NeuronModelRunnerV2:
             # The padding after the last prompt is its own segment. A synthetic
             # (warmup) input has one prompt over the whole bucket.
             bound_min, bound_max = packed_prefill.segment_bounds(
-                query_lens[:num_active], padded_num_tokens
+                query_lens[:num_active],
+                padded_num_tokens,
+                row_widths if packed_aligned else None,
             )
             packed_operands = dict(
                 packed_bound_min=_to_dev(bound_min, "packed_bound_min"),

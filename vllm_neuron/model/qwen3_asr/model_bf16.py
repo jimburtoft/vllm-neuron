@@ -190,7 +190,7 @@ def _write_packed_k_pairs(
 def _packed_rows_block_aligned(meta: dict, block_size: int) -> bool:
     """Whether this packed prefill graph's rows start at KV block boundaries.
 
-    The V1 runner sets ``packed_row_align`` (a Python int, static per graph) in the
+    The runner (V1 or V2) sets ``packed_row_align`` (a Python int, static per graph) in the
     attention metadata when VLLM_NEURON_PACKED_PREFILL_ALIGN aligns the rows.
     """
     align = int(meta.get("packed_row_align") or 0)
@@ -576,7 +576,7 @@ class Qwen3ASRTextAttention(nn.Module):
         # back, a later prompt starts mid-block and the whole-block write would put its
         # tokens into the previous prompt's blocks, so packed steps use the per-slot
         # write -- unless every prompt starts at a block boundary
-        # (VLLM_NEURON_PACKED_PREFILL_ALIGN = the KV block size, Model Runner V1).
+        # (VLLM_NEURON_PACKED_PREFILL_ALIGN = the KV block size).
         # Then each block_size chunk belongs to one prompt (alignment padding maps to
         # the null block), the same layout as an unpacked prefill.
         packed_step = attn_metadata[layer_name].get("packed_bound_min") is not None
