@@ -55,8 +55,8 @@ Run inside an SDK 2.34 vLLM environment (vllm 0.32.0, nki 0.8.x). SDK 2.34 ships
   encoder sharding before the conv frontend, `rope_parameters` / `hf_text_config` reads, the GQA decode mask folded
   layout and the QK-swap `kv_heads` check, encoder warmup per graph, and the API-server accept fix (vLLM 0.32's
   least-loaded accept replaces our SO_REUSEPORT listeners).
-- **Speculative decoding** with a multimodal model is served by the V1 runner only (the 0.32 runner policy falls back
-  from Model Runner V2 by itself).
+- **Speculative decoding:** stock 0.32 serves a multimodal model with a draft on the V1 runner only. This branch
+  serves Qwen3-ASR with a DFlash draft on Model Runner V2 (other multimodal models still fall back to V1).
 
 ## The changes
 
