@@ -4,8 +4,7 @@ This branch is the public `v0.32.0.1.3.0` release (vLLM 0.32.0, SDK 2.34) plus t
 first written and measured on vllm-neuron 0.29.0.1.2.0 / SDK 2.33 (branch `qwen3-asr/0.29-champion`) and are ported
 to 0.32 here.
 
-> **Status: ported and measured on SDK 2.34** (Model Runner V2, the default; speculative decoding runs on the V1
-> runner). The "0.29 reference" column is the SDK 2.33 measurement; the "0.32 / SDK 2.34" column is a same-session
+> **Status: ported and measured on SDK 2.34** (Model Runner V2, the default, including speculative decoding). The "0.29 reference" column is the SDK 2.33 measurement; the "0.32 / SDK 2.34" column is a same-session
 > on/off A/B on 30 s clips (TP1 × DP8, LNC=1, FP8 KV, 4,096 requests, C=384, 2 runs each; base 2,361–2,406 RTFx).
 
 **On SDK 2.33 / vllm-neuron 0.29.0.1.2.0?** The 0.29 branch and its instructions stay as they were:
@@ -31,7 +30,7 @@ Run inside an SDK 2.34 vLLM environment (vllm 0.32.0, nki 0.8.x). SDK 2.34 ships
 
 ## What changed in vllm-neuron 0.32 that matters here
 
-- **Model Runner V2 is the default runner for Qwen3-ASR, and the recommended one.** Every runner-side change on this
+- **Model Runner V2 is the default runner for Qwen3-ASR, and the recommended one, with or without a DFlash draft.** Every runner-side change on this
   branch (packed prefill, block-aligned packed rows, multimodal packing) is implemented for Model Runner V2 as well as
   V1. The in-graph async reorders (`VLLM_NEURON_MM_ASYNC_REORDER`, `VLLM_NEURON_ASYNC_PREFILL_REORDER`) belong to the
   V1 runner; Model Runner V2 reads the decode tokens from device-resident request state and has no host swap to remove.
@@ -78,7 +77,7 @@ Run inside an SDK 2.34 vLLM environment (vllm 0.32.0, nki 0.8.x). SDK 2.34 ships
 | No per-request torchcodec attempt without FFmpeg | always (`VLLM_NEURON_AUDIO_TORCHCODEC_PROBE=0` = stock) | — (vLLM 0.29 had no torchcodec path) | 2 s packed 385 -> 513-517 req/s; 8 s packed +3 %; 30 s +1-2 % |
 | Encoder call grouping for packed steps | always (with packing) | needed for packing | needed for packing |
 | No split of a multimodal prompt when prefill is single-shot | always | fixes wrong transcripts under load | correctness (WER below) |
-| DFlash / Eagle3 target | `--speculative-config` (off) | 1.75x single stream on in-domain audio | **1.7x (Earnings22 30 s) / 2.3x (LibriSpeech)** single stream with the released draft (V1 runner) |
+| DFlash / Eagle3 target | `--speculative-config` (off) | 1.75x single stream on in-domain audio | **1.7x (Earnings22 30 s) / 2.3x (LibriSpeech)** single stream with the released draft; served on Model Runner V2 (same latency, acceptance and WER as V1) |
 | DFlash draft block mask with torch ops; > 256 verify tokens; reduced draft vocab | with a DFlash draft | fixes halved acceptance at LNC2, 2–8 requests | needed for the speculation rows below |
 | Skip speculation for long prompts | `"spec_decode_max_prompt_len": N` in neuron_config (off) | — | not measured (the released draft accepts 3.4 tokens per step on 30 s clips) |
 | Argmax ties to the lowest token id | always | matches `torch.argmax` | correctness |
@@ -144,8 +143,11 @@ vllm serve Qwen/Qwen3-ASR-1.7B --tensor-parallel-size 1 --data-parallel-size 8 -
 ## Speculative decoding with a DFlash draft (opt-in, off by default)
 
 Qwen3-ASR is a DFlash / Eagle3 speculative decoding target on this branch. Speculation runs only with
-`--speculative-config`; without it the graphs and outputs are unchanged. On vllm-neuron 0.32 the server runs it on
-the V1 runner. Keep `num_speculative_tokens = block_size - 1`.
+`--speculative-config`; without it the graphs and outputs are unchanged. Stock vllm-neuron 0.32 routes a multimodal
+model with a draft to the V1 runner; this branch serves Qwen3-ASR on Model Runner V2 (its decode reads no encoder output
+and uses 1-D positions, so the text-only verify graph applies). Same session, V2 vs V1: Earnings22 30 s C=1 190 vs
+187 ms, LibriSpeech 55 vs 57 ms, tokens accepted per step 3.36 / 7.35 on both, WER 5.96 % on both. With a draft, V2
+still needs DP = 1 and bf16 KV (no packed FP8 KV); packed prefill is off. Keep `num_speculative_tokens = block_size - 1`.
 
 Results on SDK 2.34 with the released draft `jburtoft/Qwen3-ASR-1.7B-DFlash` (block 16, K=15), TP4 LNC2 bf16 KV,
 `--max-num-seqs 16 --max-logprobs 0`, 128 requests per point, E2E p50 without -> with the draft:
