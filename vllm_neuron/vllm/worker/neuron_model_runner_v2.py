@@ -1372,6 +1372,13 @@ class NeuronModelRunnerV2:
             model: The loaded (uncompiled) model.
         """
         self._rope_state = get_rope_state(self.vllm_config.model_config, model)
+        if self._rope_state is not None and self._speculator is not None:
+            # The verify graph computes 1-D positions on the device; M-RoPE
+            # positions come from the host and would be wrong there.
+            raise NotImplementedError(
+                "Speculative decoding with an M-RoPE multimodal model is not "
+                "served on Model Runner V2. Use VLLM_USE_V2_MODEL_RUNNER=0."
+            )
         if self._mm_cache is not None:
             observability = getattr(self.vllm_config, "observability_config", None)
             self._encoder_runner = NeuronEncoderRunner(

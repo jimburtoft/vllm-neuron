@@ -268,6 +268,11 @@ class Qwen3ASRConfig:
     def num_hidden_layers(self) -> int:
         return self.text_config.num_hidden_layers
 
+    @property
+    def torch_dtype(self):
+        """Dtype of the text decoder's hidden states (read by the speculative draft)."""
+        return self.text_config.torch_dtype
+
     @classmethod
     def from_configs(
         cls,

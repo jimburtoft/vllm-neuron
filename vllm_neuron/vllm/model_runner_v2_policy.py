@@ -447,13 +447,36 @@ def _v2_multimodal_unsupported_features(vllm_config: object) -> list[str]:
         features.append("multimodal model with pooling")
     if getattr(model_config, "enable_prompt_embeds", False):
         features.append("multimodal model with prompt embeddings")
-    if getattr(vllm_config, "speculative_config", None) is not None:
+    if getattr(
+        vllm_config, "speculative_config", None
+    ) is not None and not _is_v2_multimodal_spec_target(model_config):
         features.append("multimodal model with speculative decoding")
     if getattr(vllm_config, "kv_transfer_config", None) is not None and not (
         _is_v2_epd_kv_pool(vllm_config)
     ):
         features.append("multimodal model with KV transfer")
     return features
+
+
+# Multimodal architectures whose decode reads no encoder output and uses 1-D
+# positions: the speculative verify graph (text-only) serves them unchanged, and
+# the prefill graph takes the encoder operands as it does without a draft.
+_V2_MULTIMODAL_SPEC_ARCHITECTURES = frozenset({"Qwen3ASRForConditionalGeneration"})
+
+
+def _is_v2_multimodal_spec_target(model_config: object) -> bool:
+    """Whether V2 serves this multimodal model with speculative decoding.
+
+    Args:
+        model_config: The vLLM model configuration.
+
+    Returns:
+        True when the architecture is in ``_V2_MULTIMODAL_SPEC_ARCHITECTURES``.
+    """
+    archs = getattr(getattr(model_config, "hf_config", None), "architectures", None) or ()
+    arch = getattr(model_config, "architecture", None)
+    names = set(archs) | ({arch} if isinstance(arch, str) else set())
+    return bool(names & _V2_MULTIMODAL_SPEC_ARCHITECTURES)
 
 
 def _is_v2_epd_kv_pool(vllm_config: object) -> bool:

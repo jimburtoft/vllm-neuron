@@ -165,8 +165,17 @@ class NeuronSpecVerifyAdapter(NeuronForwardAdapter):
         spec_block_rows_raw: tuple[torch.Tensor | None, ...] | None = None,
         draft_by_slot: torch.Tensor | None = None,
         recurrent_read_pages_by_group: tuple[torch.Tensor | None, ...] = (),
+        encoder_embedding_buffer: torch.Tensor | None = None,
+        encoder_slot_mapping: torch.Tensor | None = None,
+        rotary_position_ids: torch.Tensor | None = None,
     ):
         """Execute one prefill step, or one verify step for decode.
+
+        A multimodal target's prefill takes the encoder operands
+        (``encoder_embedding_buffer`` / ``encoder_slot_mapping``), as the base
+        adapter does; the verify graph takes none, so a multimodal target is
+        served only when its decode needs no encoder input and no M-RoPE
+        positions (see ``model_runner_v2_policy``).
 
         The verify-only arguments are ``spec_num_draft`` (``[R]`` int32 real
         drafts per row, from the scheduled token count),
@@ -225,6 +234,9 @@ class NeuronSpecVerifyAdapter(NeuronForwardAdapter):
                 rank=rank,
                 next_token_by_slot=next_token_by_slot,
                 linear_idx=linear_idx,
+                encoder_embedding_buffer=encoder_embedding_buffer,
+                encoder_slot_mapping=encoder_slot_mapping,
+                rotary_position_ids=rotary_position_ids,
             )
             if recurrent_read_pages_by_group:
                 pages = self._commit_recurrent_pages(
@@ -235,6 +247,17 @@ class NeuronSpecVerifyAdapter(NeuronForwardAdapter):
                 )
                 return result, pages
             return result
+        if (
+            encoder_embedding_buffer is not None
+            or encoder_slot_mapping is not None
+            or rotary_position_ids is not None
+        ):
+            raise ValueError(
+                "Speculative verify got encoder or M-RoPE operands. The verify "
+                "graph computes 1-D positions on the device and merges no encoder "
+                "output, so this target cannot be served with speculative decoding "
+                "on Model Runner V2."
+            )
         num_rows = row_to_slot.shape[0]
         width = positions.shape[0] // num_rows
         num_spec = width - 1
