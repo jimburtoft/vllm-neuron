@@ -129,7 +129,9 @@ vllm serve Qwen/Qwen3-ASR-1.7B --tensor-parallel-size 1 --data-parallel-size 8 -
   `VLLM_NEURON_MAX_PREFILLS_PER_BATCH=16 VLLM_NEURON_PACK_MULTIMODAL=1 VLLM_NEURON_PACKED_PREFILL_MAX_TOKENS=1024 VLLM_NEURON_PACKED_PREFILL_ALIGN=32`
   and use `"num_batched_tokens_buckets":[128,256,512,1024]`, `"decode_context_length_buckets":[256,512]`.
   `VLLM_NEURON_PACKED_PREFILL_ALIGN=32` is required with FP8 KV: without it a packed step writes the FP8 K cache per
-  token, and packing gains nothing (2 s: 311 vs 309 req/s unpacked). Packing needs
+  token, and packing gains nothing (2 s: 311 vs 309 req/s unpacked). Budget 1024 is best for 2 s clips (513–517
+  vs 474–483 req/s at 256) but lets 30 s prompts (403 tokens) pack in pairs, which costs 30 s clips about 6 %
+  (2,276 vs 2,413 RTFx): for mixed traffic with long clips use `VLLM_NEURON_PACKED_PREFILL_MAX_TOKENS=256`. Packing needs
   single-shot prefill (`--max-num-batched-tokens` >= `--max-model-len`, no `kv_segment_size_buckets`, no prefix
   caching); otherwise it logs why it is off and runs one prompt per step. The encoder cache size for packed steps
   (`encoder_cache_num_blocks`, now in 1-token blocks by default) is TBD.
