@@ -41,6 +41,14 @@ Run inside an SDK 2.34 vLLM environment (vllm 0.32.0, nki 0.8.x). SDK 2.34 ships
   (2 s clips: device 84 % busy, 267 req/s). This branch skips it at TP=1 and keeps spare request-state rows so an
   admission never needs a slot of the in-flight step: 315 req/s, device 98.6 % busy, transcripts unchanged.
   `VLLM_NEURON_V2_ADMISSION_JOIN=1` restores the stock behavior.
+- **No per-request torchcodec attempt when FFmpeg is missing.** vLLM 0.32 decodes request audio with torchcodec
+  first. The torchcodec wheel imports without a system FFmpeg (the Neuron DLAMI has none), so every request tried to
+  load libtorchcodec, failed, logged a warning and fell back to soundfile: ~7 ms of API-server CPU per request vs
+  0.16 ms for soundfile on a 2 s clip. On short clips this capped the server at ~385 req/s with the API servers at
+  ~580 % CPU. This branch checks once per process whether torchcodec's FFmpeg core loads and, if not, goes straight to
+  soundfile (one log line per process). Hosts with FFmpeg are unchanged; `VLLM_NEURON_AUDIO_TORCHCODEC_PROBE=0` turns
+  it off. `--media-io-kwargs '{"audio":{"audio_backend":"soundfile"}}'` does not reach the transcription path in
+  vLLM 0.32, so it is not a workaround.
 - **LNC=1 is the default on trn2.** Set `NEURON_LOGICAL_NC_CONFIG=2` for an LNC=2 layout.
 - **Encoder config:** use `encoder_graph_shapes` (`[[block_size, num_blocks], ...]`). `num_encoder_input_buckets` /
   `encoder_attention_block_size` are deprecated. The encoder cache block is 1 token by default.
@@ -67,6 +75,7 @@ Run inside an SDK 2.34 vLLM environment (vllm 0.32.0, nki 0.8.x). SDK 2.34 ships
 | Packed prefill for short clips | `VLLM_NEURON_MAX_PREFILLS_PER_BATCH` (1 = off), `VLLM_NEURON_PACK_MULTIMODAL=1`, `VLLM_NEURON_PACKED_PREFILL_MAX_TOKENS` (2048) | 2 s clips +60 % req/s | with FP8 KV needs the alignment below; then 2 s +12-23 %, 8 s +10 % (both runners) |
 | Block-aligned packed rows | `VLLM_NEURON_PACKED_PREFILL_ALIGN=32` (= KV block size; 0 = off) | — (not needed on 0.29) | keeps the whole-block KV write on packed steps: packed prefill 256 x 16 rows 86 -> 26 ms with FP8 KV |
 | Model Runner V2: no admission join at TP=1 | always at TP=1 (`VLLM_NEURON_V2_ADMISSION_JOIN=1` = stock) | — | 2 s +18 %, 8 s +17 %, 30 s +6 % (MRv2) |
+| No per-request torchcodec attempt without FFmpeg | always (`VLLM_NEURON_AUDIO_TORCHCODEC_PROBE=0` = stock) | — (vLLM 0.29 had no torchcodec path) | 2 s packed 385 -> 513-517 req/s; 8 s packed +3 %; 30 s +1-2 % |
 | Encoder call grouping for packed steps | always (with packing) | needed for packing | TBD |
 | No split of a multimodal prompt when prefill is single-shot | always | fixes wrong transcripts under load | TBD |
 | DFlash / Eagle3 target | `--speculative-config` (off) | 1.75x single stream on in-domain audio | TBD (V1 runner) |
@@ -84,17 +93,17 @@ plateau (the next concurrency step adds < 5 %); session-to-session spread on 2 s
 | configuration | 30 s clips (RTFx) | 8 s clips (RTFx) | 2 s clips (req/s) |
 |---|---|---|---|
 | stock v0.32.0.1.3.0 | 1,522–1,557 | 1,063 | 201 |
-| champion (no packing) | 2,360–2,369 | 1,705–1,718 | 315 |
-| champion + packed prefill, aligned rows (budget 1024) | not measured | **1,816–1,895** | **349–387** |
-| 0.29 champion on SDK 2.33 (reference) | 2,431–2,440 | 1,783–1,792 | 319 (512 packed) |
+| champion (no packing) | 2,377–2,416 | 1,746–1,748 | 313–316 |
+| champion + packed prefill, aligned rows (budget 1024) | 2,276 (packing does not help 30 s; use budget 256 or off) | **1,876–1,949** | **511–517** |
+| 0.29 champion on SDK 2.33 (reference, same week) | 2,431–2,440 | 1,783–1,792 (1,817 packed) | 319 (505–515 packed) |
 
 | single stream (TP4, LNC=2, 30 s clip) | TTFT p50 | ITL p50 | E2E p50 |
 |---|---|---|---|
 | stock v0.32.0.1.3.0 | TBD | TBD | TBD |
 | champion | TBD | TBD | TBD |
 
-- **FLEURS (400 utterances per language, forced / auto language), champion + aligned packing on Model Runner V2:**
-  en 4.62 / 4.69, de 6.33 / 6.12, fr 5.83 / 5.81 WER; zh 4.32 / 4.30 CER. Unpacked: en 4.65, de 6.31, fr 5.80 WER,
+- **FLEURS (400 utterances per language, forced / auto language), champion + aligned packing (budget 1024) on Model
+  Runner V2:** en 4.61 / 4.68, de 6.33 / 6.12, fr 5.80 / 5.85 WER; zh 4.28 / 4.30 CER. Unpacked: en 4.65, de 6.31, fr 5.80 WER,
   zh 4.27 CER (forced). Parity.
 - **Transcripts (2,048 × 2 s clips):** Model Runner V2 unpacked is identical to the V1 runner (0 differ); packed
   differs on 16 clips (one-word near-ties, e.g. "five percent" / "5%"), as packing did on 0.29.
@@ -113,6 +122,9 @@ vllm serve Qwen/Qwen3-ASR-1.7B --tensor-parallel-size 1 --data-parallel-size 8 -
 
 - `VLLM_NEURON_RESERVED_HEADROOM_GIB` and `VLLM_NEURON_DISABLE_PARALLEL_TRACE` were needed on 0.29; whether 0.32
   still needs them is TBD.
+- **Firmware:** the SDK 2.34 runtime's firmware 1.26.4 (slower GpSimd loop-end DRAIN in NKI `fori_loop`s) was tested
+  by swapping in the 2.33.1 firmware file: end-to-end throughput within noise on every clip length (a few 25 ms decode
+  graphs are 4–5 % slower in isolation). No action needed for this model.
 - **Short clips (packed prefill, up to about 10 s):** add
   `VLLM_NEURON_MAX_PREFILLS_PER_BATCH=16 VLLM_NEURON_PACK_MULTIMODAL=1 VLLM_NEURON_PACKED_PREFILL_MAX_TOKENS=1024 VLLM_NEURON_PACKED_PREFILL_ALIGN=32`
   and use `"num_batched_tokens_buckets":[128,256,512,1024]`, `"decode_context_length_buckets":[256,512]`.
