@@ -113,6 +113,7 @@ from vllm_neuron.accuracy.tensor_replacement import (
     set_active_context,
 )
 from vllm_neuron.parallel.neuron_parallel_state import stamp_spmd_rank_tensors
+from vllm_neuron.utils import step_trace as _st
 
 logger = logging.getLogger(__name__)
 
@@ -452,8 +453,13 @@ class AsyncNeuronModelRunnerOutput(AsyncModelRunnerOutput):
         thread performs the materialization; the other sees the already-
         converted list and skips _update_batch_state_with_samples.
         """
+        _t0 = _st.now() if _st.enabled() else 0
         with self._lock:
             sampled_token_ids = self.model_runner_output.sampled_token_ids
+            if _st.enabled():
+                _st.emit("w", "get_output_lock", t=_t0, t1=_st.now(),
+                         pending=torch.is_tensor(sampled_token_ids),
+                         n=len(self.model_runner_output.req_ids))
             if torch.is_tensor(sampled_token_ids):
                 if self.is_all_partial_prefill():
                     # Intermediate segmented-prefill chunk: the sampled tokens
@@ -495,7 +501,10 @@ class AsyncNeuronModelRunnerOutput(AsyncModelRunnerOutput):
                             )
                 else:
                     # Non-spec: [bs] of sampled tokens.
+                    _tc = _st.now() if _st.enabled() else 0
                     sampled_token_ids = [[x] for x in sampled_token_ids.cpu().tolist()]
+                    if _st.enabled():
+                        _st.emit("w", "d2h_sampled", t=_tc, t1=_st.now())
                 self._discard_partial_prefill_samples(sampled_token_ids)
                 # If this output was marked for skip-emit (e.g. the last
                 # spec step's bonus will be re-emitted by the following
@@ -1301,6 +1310,18 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             # for tests to verify async scheduling is actually engaged.
             self._async_steps: int = 0
             self._sync_fallback_steps: int = 0
+            # VLLM_NEURON_PREFILL_ASYNC_BUILD=1 (off by default): build a step that only
+            # prefills new prompts while the previous step still runs, instead of first
+            # waiting for it (see _is_independent_prefill_step).
+            self._prefill_async_build: bool = (
+                os.environ.get("VLLM_NEURON_PREFILL_ASYNC_BUILD", "0") == "1"
+            )
+            self._independent_prefill_step: bool = False
+            # Outputs of steps whose host readback was skipped by an independent
+            # prefill step. They are read back (already complete) at the next
+            # sync, so every rank's host token state stays current.
+            self._deferred_async_outputs: list = []
+            self._deferred_decode_sync: bool = False
             self._batch_composition_changed: bool = False
             # Last accepted token tensor from prev spec step's rejection
             # sampler ([bs] int32 with default stride). Set at spec→non-spec
@@ -7262,6 +7283,74 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
     # ------------------------------------------------------------------------
     # MODEL EXECUTION
     # ------------------------------------------------------------------------
+    def _is_independent_prefill_step(self, scheduler_output: SchedulerOutput) -> bool:
+        """True when no input of this step depends on the previous step's samples.
+
+        That holds when every scheduled request is a brand-new prompt (first
+        appearance, no resumed or running rows): its input_ids are prompt
+        tokens from the scheduler. The decodes the Neuron scheduler hides
+        during the prefill step are removed from the persistent batch and are
+        re-seeded from the scheduler's ``all_token_ids`` when they return, so
+        they do not need the previous step's tokens either. The pending output
+        is still delivered by the async-output thread (rank 0), and the step
+        that follows a prefill keeps its usual sync.
+
+        Only used with ``VLLM_NEURON_PREFILL_ASYNC_BUILD=1``. Excludes spec
+        decode, multimodal, KV connectors, prompt embeds and streaming
+        re-submissions, which have extra host-side dependencies.
+        """
+        if not (self._prefill_async_build and self.use_async_scheduling):
+            return False
+        if (
+            self.is_spec_decode
+            or self.supports_mm_inputs
+            or has_kv_transfer_group()
+            or self.enable_prompt_embeds
+            or scheduler_output.scheduled_spec_decode_tokens
+            or scheduler_output.scheduled_cached_reqs.req_ids
+            or scheduler_output.scheduled_cached_reqs.resumed_req_ids
+        ):
+            return False
+        new_ids = {r.req_id for r in scheduler_output.scheduled_new_reqs}
+        if not new_ids or any(rid in self.requests for rid in new_ids):
+            return False
+        return set(scheduler_output.num_scheduled_tokens.keys()) <= new_ids
+
+    def _is_deferrable_decode_step(self, scheduler_output: SchedulerOutput) -> bool:
+        """True for a plain decode step whose sync can move after input prep.
+
+        Every scheduled request is a known request with one token, none is new
+        or resumed. Requests that come back into the batch (decodes hidden
+        during a prefill step) are re-seeded from the scheduler's
+        ``all_token_ids``, so ``_update_states`` does not need the pending
+        output. Only the decode rows' token values depend on it, and
+        ``_apply_async_fallback_token_fixup`` sets them from the output after
+        the sync. Only used with ``VLLM_NEURON_PREFILL_ASYNC_BUILD=1``.
+        """
+        if not (self._prefill_async_build and self.use_async_scheduling):
+            return False
+        if (
+            self.is_spec_decode
+            or self.supports_mm_inputs
+            or has_kv_transfer_group()
+            or self.enable_prompt_embeds
+            or scheduler_output.scheduled_spec_decode_tokens
+            or scheduler_output.scheduled_new_reqs
+            or scheduler_output.scheduled_cached_reqs.resumed_req_ids
+        ):
+            return False
+        sched = scheduler_output.num_scheduled_tokens
+        if not sched or any(n != 1 for n in sched.values()):
+            return False
+        return all(rid in self.requests for rid in sched)
+
+    def _drain_deferred_async_outputs(self) -> None:
+        """Read back outputs skipped by independent prefill steps, oldest first."""
+        while self._deferred_async_outputs:
+            out = self._deferred_async_outputs.pop(0)
+            out.get_output()
+            self._drained_outputs_this_step.append(out)
+
     def _materialize_pending_async_output(self, reason: str) -> bool:
         """Materialize the previous async step if it has not been consumed.
 
@@ -7312,6 +7401,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             return False
 
         logger.debug("Materializing pending async output: %s", reason)
+        if self._deferred_async_outputs:
+            self._drain_deferred_async_outputs()
         async_output.get_output()
         self._async_output_materialized_this_step = True
         return True
@@ -7384,11 +7475,20 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             return input_ids
 
         prev_req_ids = getattr(model_runner_output, "req_ids", None) or []
-        prev_token_by_req = {
+        prev_token_by_req = {}
+        # Outputs drained this step for independent prefill steps (older first),
+        # then the immediately previous output, which wins.
+        for older in getattr(self, "_drained_outputs_this_step", ()):
+            o = older.model_runner_output
+            if isinstance(o.sampled_token_ids, list):
+                for i, req_id in enumerate(o.req_ids or []):
+                    if i < len(o.sampled_token_ids) and o.sampled_token_ids[i]:
+                        prev_token_by_req[req_id] = o.sampled_token_ids[i][-1]
+        prev_token_by_req.update({
             req_id: prev_sampled[i][-1]
             for i, req_id in enumerate(prev_req_ids)
             if i < len(prev_sampled) and prev_sampled[i]
-        }
+        })
         if not prev_token_by_req:
             return input_ids
 
@@ -7472,6 +7572,22 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
         if self.use_async_scheduling:
             self._async_output_materialized_this_step = False
+            self._drained_outputs_this_step = []
+            self._independent_prefill_step = self._is_independent_prefill_step(
+                scheduler_output
+            )
+            self._deferred_decode_sync = (
+                not self._independent_prefill_step
+                and self._is_deferrable_decode_step(scheduler_output)
+            )
+            # Outputs skipped by an earlier independent prefill step are older
+            # than the in-flight step, so they are complete or nearly so. Read
+            # them back before _update_states, which may re-seed their rows.
+            if self._deferred_async_outputs:
+                self._drain_deferred_async_outputs()
+        _tr = _st.enabled()
+        if _tr:
+            _te = {"t0": _st.now()}
 
         logger.debug("=== Starting NeuronModelRunner.execute_model ===")
         logger.debug("scheduler_output=%s", scheduler_output)
@@ -7550,7 +7666,23 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                     has_resumed_request = bool(
                         scheduler_output.scheduled_cached_reqs.resumed_req_ids
                     )
-                    if self._use_async_reorder() and not has_resumed_request:
+                    if self._independent_prefill_step:
+                        # Nothing below reads the previous step's samples: build
+                        # this prefill while the previous step still runs. Keep
+                        # the skipped output for the next sync (all ranks).
+                        pending = self.async_execution_buffer.get("async_output")
+                        if pending is not None and torch.is_tensor(
+                            pending.model_runner_output.sampled_token_ids
+                        ):
+                            self._deferred_async_outputs.append(pending)
+                        self._batch_composition_changed = True
+                        self._transition_bonus_tensor = None
+                    elif self._deferred_decode_sync:
+                        # Build the decode inputs first; sync after prep and set
+                        # the decode rows' tokens with the fixup.
+                        self._batch_composition_changed = True
+                        self._transition_bonus_tensor = None
+                    elif self._use_async_reorder() and not has_resumed_request:
                         # Skip the device-to-host materialize: the in-graph reorder
                         # assembles the input_ids on the device. Keep the flag False so the
                         # execute path builds the reorder inputs. The swap remaps the future
@@ -7590,6 +7722,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                     self._transition_bonus_tensor = None
 
         self._drop_transition_spec_decode_if_cache_incomplete(scheduler_output)
+        if _tr:
+            _te["comp"] = _st.now()
+            _te["mat1"] = bool(self._async_output_materialized_this_step)
 
         # Update cached states (includes sequence ID management).
         # _update_states is a verbatim copy of upstream, so the lock goes here. It keeps the
@@ -7601,6 +7736,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
         # Register new requests for tensor replacement prompt matching.
         self._register_requests_for_replacement(scheduler_output)
+        if _tr:
+            _te["upd"] = _st.now()
 
         # Execute multimodal encoder for scheduled inputs (prefill only).
         # Gather happens later in _prepare_model_input_impl (also prefill-guarded)
@@ -7686,6 +7823,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 rotary_position_ids,
                 mm_kwargs,
             ) = self._prepare_model_input(scheduler_output)
+        if _tr:
+            _te["prep"] = _st.now()
 
         # Async scheduling: replace CPU-built input_ids with a device tensor
         # assembled from the previous step's NEFF output futures, eliminating
@@ -7713,7 +7852,28 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             else:
                 input_ids = self._maybe_swap_async_input_ids(input_ids)
             swap_declined = (not reorder_usable) and input_ids is original_input_ids
-            if swap_declined and not (
+            if swap_declined and self._independent_prefill_step:
+                # No input depends on the previous step (prompt tokens only).
+                pass
+            elif (
+                swap_declined
+                and self._prefill_async_build
+                and self._is_decode_shaped(attn_metadata)
+                and not self.is_spec_decode
+                and not self.supports_mm_inputs
+            ):
+                # Decode-shaped step after a sync: only the decode rows' token
+                # values can be stale, and the fixup takes each of them from the
+                # materialized previous output (all ranks). Positions, block
+                # tables and slot mappings come from the scheduler, so the full
+                # re-prep below would rebuild identical tensors.
+                if self._materialize_pending_async_output(
+                    "async future shape/dtype mismatch"
+                ) or self._async_output_materialized_this_step:
+                    input_ids = self._apply_async_fallback_token_fixup(
+                        input_ids, scheduler_output
+                    )
+            elif swap_declined and not (
                 self.supports_mm_inputs and not self._is_decode()
             ):
                 # The swap rejected the buffered future (shape/dtype mismatch
@@ -7790,6 +7950,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                     ).view(-1)
                     spec_decode_metadata.draft_token_ids = draft_token_ids
 
+        if _tr:
+            _te["swap"] = _st.now()
+            _te["mat2"] = bool(getattr(self, "_async_output_materialized_this_step", False))
         # num_valid_tokens tracks the pre-DP-padding count so we can strip
         # padding from logits later.  DP padding is applied inside
         # _prepare_model_input (before attn_metadata is built) so that
@@ -7921,6 +8084,19 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 model_output_tensor, cpu_grammar_bitmask
             )
 
+        if _tr:
+            _first = next(iter(attn_metadata.values())) if attn_metadata else None
+            _st.emit("w", "exec", t=_te["t0"], comp=_te["comp"], upd=_te["upd"],
+                     prep=_te["prep"], swap=_te["swap"], fwd=_st.now(),
+                     mat1=_te["mat1"], mat2=_te["mat2"],
+                     nreq=len(self.input_batch.req_ids), ntok=int(input_ids.shape[0]),
+                     sched=int(scheduler_output.total_num_scheduled_tokens),
+                     new=len(scheduler_output.scheduled_new_reqs),
+                     fin=len(scheduler_output.finished_req_ids),
+                     prefill=bool(_first is not None and _first["max_query_len"] > _first["decode_token_threshold"]),
+                     indep=bool(getattr(self, "_independent_prefill_step", False)),
+                     fwd_ms=round(getattr(self, "_st_fwd_ms", 0.0), 3),
+                     h2d_ms=round(getattr(self, "_st_h2d_ms", 0.0), 3))
         self.execute_model_state = ExecuteModelState(
             scheduler_output,
             model_output_tensor,
@@ -7968,6 +8144,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             output.kv_connector_output = kv_connector_output
             return output
 
+        _ts0 = _st.now() if _st.enabled() else 0
         # Unpack ephemeral state.
         (
             scheduler_output,
@@ -8291,6 +8468,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             logger.debug(f"Model runner output: {output}")
             return output
 
+        if _st.enabled():
+            _st.emit("w", "sample", t=_ts0, t1=_st.now())
         async_output = AsyncNeuronModelRunnerOutput(
             model_runner_output=output,
             model_runner=self,
@@ -9311,6 +9490,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 positions,
             )
 
+        _tf0 = _st.now() if _st.enabled() else 0
         # Move inputs to Neuron device
         input_ids = input_ids.to(self.device)
         positions = positions.to(self.device)
@@ -9483,6 +9663,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             and _first_am["max_query_len"] == 1
             and spec_decode_metadata is None
         )
+        _tf1 = _st.now() if _st.enabled() else 0
         with self._snapshot_capture_context(positions, spec_decode_metadata):
             with model_forward_context(self.vllm_config):
                 if is_plain_decode:
@@ -9492,6 +9673,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                     model_output = self.model(**model_kwargs)
         if self._tensor_replacer is not None:
             set_active_context(None)
+        if _st.enabled():
+            self._st_h2d_ms = (_tf1 - _tf0) / 1e6
+            self._st_fwd_ms = (_st.now() - _tf1) / 1e6
 
         if self._target_tensor_capture is not None:
             # Determine is_prefill early for capture write

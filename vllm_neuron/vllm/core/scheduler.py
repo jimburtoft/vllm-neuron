@@ -36,6 +36,7 @@ from vllm_neuron.utils.bucket_utils import (
     resolve_num_batched_tokens_buckets,
     validate_num_seqs_buckets,
 )
+from vllm_neuron.utils import step_trace as _st
 from vllm_neuron.vllm.patches.jf_grammar_patch import (
     apply_jf_grammar_rollback_patch,
 )
@@ -481,6 +482,15 @@ class NeuronScheduler(Scheduler):
         self._ec_locator_by_mm_hash: dict[str, dict] = {}
 
     def update_from_output(self, scheduler_output, model_runner_output):
+        if not _st.enabled():
+            return self._update_from_output_impl(scheduler_output, model_runner_output)
+        t0 = _st.now()
+        out = self._update_from_output_impl(scheduler_output, model_runner_output)
+        _st.emit("e", "update", t=t0, t1=_st.now(),
+                 tok=int(getattr(scheduler_output, "total_num_scheduled_tokens", 0)))
+        return out
+
+    def _update_from_output_impl(self, scheduler_output, model_runner_output):
         """Process output. Additionally, check if we can advance
         reqs with JF tokens in next iteration.
         """
@@ -560,6 +570,10 @@ class NeuronScheduler(Scheduler):
 
     def add_request(self, request: Request) -> None:
         """Reject requests when we have logprobs and JF enabled."""
+        if _st.enabled():
+            _st.emit("e", "add_request", rid=request.request_id,
+                     arrival=getattr(request, "arrival_time", None),
+                     plen=getattr(request, "num_prompt_tokens", None))
         if self.max_jump_forward_tokens > 0 and request.use_structured_output:
             sampling_params = request.sampling_params
             if sampling_params is not None and (
@@ -1490,6 +1504,17 @@ class NeuronScheduler(Scheduler):
         return scheduler_output
 
     def schedule(self, throttle_prefills: bool = False) -> "SchedulerOutput":
+        if not _st.enabled():
+            return self._schedule_impl(throttle_prefills)
+        t0 = _st.now()
+        out = self._schedule_impl(throttle_prefills)
+        _st.emit("e", "schedule", t=t0, t1=_st.now(),
+                 tok=int(getattr(out, "total_num_scheduled_tokens", 0)),
+                 new=len(getattr(out, "scheduled_new_reqs", []) or []),
+                 nreq=len(getattr(out, "num_scheduled_tokens", {}) or {}))
+        return out
+
+    def _schedule_impl(self, throttle_prefills: bool = False) -> "SchedulerOutput":
         """Schedule requests with prefill/decode separation and bucket padding.
 
         Flow:
