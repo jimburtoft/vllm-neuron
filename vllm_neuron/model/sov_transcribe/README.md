@@ -16,19 +16,16 @@ block-diffusion draft for speculative decoding.
 ## Requirements
 
 - One `trn2.3xlarge` (or one device of a `trn2.48xlarge`).
-- Neuron SDK 2.34: vLLM 0.32.0, `vllm-neuron` 0.32.0.1.3.0, `neuronx-cc` 2.29, `nki` 0.8.0, Neuron runtime 2.36.
-  - **Neuron DLAMI 2.34 (Ubuntu 24.04):** use its vLLM 0.32 virtual environment.
-  - **Until the 2.34 DLAMI is out:** start from the SDK 2.33.1 DLAMI and upgrade the host packages (driver 2.32.6.0,
-    runtime-lib 2.36.8.0, collectives 2.36.0.0, tools 2.34.29.0), reboot, then create a Python 3.12 virtual environment
-    with `vllm==0.32.0 vllm-neuron==0.32.0.1.3.0 neuronx-cc==2.29.16866.0 nki==0.8.0 libtorch-neuronx-lite==2.13.0.1.0.4452`
-    from `https://pip.repos.neuron.amazonaws.com`.
+- Neuron SDK 2.34: vLLM 0.32.0, `vllm-neuron` 0.32.0.1.3.0, `neuronx-cc` 2.29, `nki` 0.8.0, Neuron runtime 2.36. The
+  **Neuron DLAMI `Deep Learning AMI Neuron (Ubuntu 24.04) SDK 2.34.0 20261203`** has all of it in
+  `/opt/aws_neuronx_venv_pytorch_inference_vllm_0_32_0_1_3_0`.
 - About 60 GB of disk for the two checkpoints, and a 64 GB swap file (the compiler can use more than the host RAM on
   the large prefill graphs).
 
 ## Install
 
 ```bash
-source <your vLLM 0.32 Neuron venv>/bin/activate
+source /opt/aws_neuronx_venv_pytorch_inference_vllm_0_32_0_1_3_0/bin/activate
 git clone -b sov-transcribe/0.32.0.1.3.0 https://github.com/jimburtoft/vllm-neuron.git
 pip install --no-deps -e vllm-neuron          # replaces the venv's vllm-neuron with this branch
 pip install soundfile librosa
@@ -46,11 +43,12 @@ Both use DFlash and greedy decoding. All switches are environment variables read
 
 ### Single-request latency (`serve.sh latency`)
 
-`max_model_len 16384`, `max_num_seqs 1`, BF16 KV cache, verify width 15 drafts (7 from 2279 prompt tokens).
+`max_model_len 16384`, `max_num_seqs 1`, BF16 KV cache, verify width 15 drafts (7 from 2279 prompt tokens), prefill buckets
+512 / 1024 / 2048 / 2304 / 4096 / 8192 (2304 fits a 3-minute prompt).
 
 | Area | Switches |
 |---|---|
-| MoE decode / verify | `VLLM_NEURON_GEMMA4_MOE_DECODE=dedup` (each routed expert read once per step), `_DEDUP_MIN_TOKENS=1`, `_DEDUP_SLOTS=88`, `_DEDUP_KMAJOR=1`, `VLLM_NEURON_GEMMA4_ROUTER=exact` |
+| MoE decode / verify | `VLLM_NEURON_GEMMA4_MOE_DECODE=dedup` (each routed expert read once per step), `_DEDUP_MIN_TOKENS=1`, `_DEDUP_SLOTS=88`, `_DEDUP_SLOTS_WIDE=40` with `_DEDUP_SLOTS_WIDE_MIN_ROWS=16` (fewer unrolled expert slots for the 16-row verify step), `_DEDUP_KMAJOR=1`, `VLLM_NEURON_GEMMA4_ROUTER=exact` |
 | MoE prefill | `VLLM_NEURON_GEMMA4_MOE_PREFILL=itemloop` (per-expert token items, weights loaded once), with `_ITEMLOOP_*` options in `serve.sh` |
 | Expert weights | `VLLM_NEURON_GEMMA4_MOE_FP8=1`: FP8 expert weights with per-channel scales (**precision change**, see Accuracy) |
 | Prefill | `VLLM_NEURON_GEMMA4_PREFILL_ROUTER=nkif`, `VLLM_NEURON_GEMMA4_PREFILL_NORM_KERNEL=1`, `VLLM_NEURON_GEMMA4_MOE_ITEMLOOP_TABLES_KERNEL=1`, `VLLM_NEURON_GEMMA4_FUSED_QKV_KV2=1`, `VLLM_NEURON_FIRST_CHUNK_FULL_PREFILL=1` (+ `_MAX_TOKENS=2048`), `VLLM_NEURON_SOV_TRANSCRIBE_ENCODER_DMAJOR=1` |
@@ -74,7 +72,7 @@ hybrid KV cache manager, verify width 7.
 
 ## Performance
 
-Measured on one `trn2.3xlarge`, Neuron SDK 2.34 (upgraded 2.33.1 DLAMI as above), with `serve.sh` from this folder, on a
+Measured on one `trn2.3xlarge`, Neuron SDK 2.34, with `serve.sh` from this folder, on a
 public 48-clip set, 3 clips per length bucket: 0-30 s clips from
 LibriSpeech test-clean/test-other and Earnings-22 chunks, 1-10 min deterministic cuts from Earnings-22 calls. Chat
 completions endpoint, greedy decoding, `max_tokens` 4096 (latency) / 64 + 6 per audio second (throughput).
@@ -113,7 +111,7 @@ hybrid KV cache manager, verify width 7.
 
 ## Performance
 
-Measured on one `trn2.3xlarge`, Neuron SDK 2.34 (upgraded 2.33.1 DLAMI as above), with `serve.sh` from this folder, on a
+Measured on one `trn2.3xlarge`, Neuron SDK 2.34, with `serve.sh` from this folder, on a
 public 48-clip set, 3 clips per length bucket: 0-30 s clips from
 LibriSpeech test-clean/test-other and Earnings-22 chunks, 1-10 min deterministic cuts from Earnings-22 calls. Chat
 completions endpoint, greedy decoding, `max_tokens` 4096 (latency) / 64 + 6 per audio second (throughput).
