@@ -25,6 +25,8 @@ if [ "$MODE" = latency ]; then
   # Verify width: 15 drafts, 7 from 2279 prompt tokens (3 min of audio)
   export VLLM_NEURON_DFLASH_LONG_PROMPT_TOKENS=2279 VLLM_NEURON_DFLASH_LONG_VERIFY_TOKENS=7
   export VLLM_NEURON_GEMMA4_MOE_DEDUP_KMAJOR=1
+  # 16-draft verify steps unroll 40 expert slots instead of 88 (the 7-draft steps keep 88)
+  export VLLM_NEURON_GEMMA4_MOE_DEDUP_SLOTS_WIDE=40 VLLM_NEURON_GEMMA4_MOE_DEDUP_SLOTS_WIDE_MIN_ROWS=16
   # Item-loop prefill MoE with FP8 expert weights (precision change)
   export VLLM_NEURON_GEMMA4_MOE_FP8=1 VLLM_NEURON_GEMMA4_MOE_PREFILL=itemloop VLLM_NEURON_GEMMA4_MOE_ITEMLOOP_MAX_TOKENS=8192
   export VLLM_NEURON_GEMMA4_MOE_ITEMLOOP_SLOTS=64 VLLM_NEURON_GEMMA4_MOE_ITEMLOOP_SLOTS_MAX_TOKENS=512 VLLM_NEURON_GEMMA4_MOE_ITEMLOOP_UNROLL=8
@@ -36,6 +38,8 @@ if [ "$MODE" = latency ]; then
   export VLLM_NEURON_GEMMA4_MOE_HIDDEN_TILE=128 VLLM_NEURON_GEMMA4_MOE_ITEMLOOP_TABLES_KERNEL=1 VLLM_NEURON_GEMMA4_FUSED_QKV_KV2=1
   export VLLM_NEURON_GEMMA4_PREFILL_ROUTER=nkif
   export VLLM_NEURON_FIRST_CHUNK_FULL_PREFILL=1 VLLM_NEURON_FIRST_CHUNK_FULL_PREFILL_MAX_TOKENS=2048
+  # A 2304-token prefill bucket fits the 3-minute prompt (2279 tokens) instead of padding it to 4096
+  NC="${NC/\[512, 1024, 2048, 4096, 8192\]/[512, 1024, 2048, 2304, 4096, 8192]}"
   NC="$NC, \"num_seqs_buckets\": [1], \"decode_context_length_buckets\": [2048, 4096, 8192]"
   ARGS=(--max-model-len 16384 --max-num-seqs 1 --max-num-batched-tokens 8192 --gpu-memory-utilization 0.8 --disable-hybrid-kv-cache-manager)
   K=15
