@@ -36,9 +36,12 @@ from vllm_neuron.parallel.neuron_parallel_state import shard_select
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
 from vllm_neuron.utils.dtype_utils import FP8_CLAMP_MAX
 from vllm_neuron.utils.weight_loader import (
+    fused_qkv_bias_loader,
     fused_qkv_weight_loader,
+    scaled_bias_loader,
     set_weight_loader,
     sharding_weight_loader,
+    sharding_weight_loader_with_padding,
 )
 
 import vllm_neuron.nn as neuron_nn
@@ -180,6 +183,21 @@ class Qwen3Attention(nn.Module):
         self.kv_size = kv_size
         self.qkv_split_indices = [q_size, q_size + kv_size]
 
+        # Optional attention bias and hidden padding. Qwen3 has neither; the
+        # DFlash drafts of some targets (GPT-OSS) have both. Off by default.
+        self.attention_bias = bool(getattr(config, "attention_bias", False))
+        unpadded = getattr(config, "unpadded_hidden_size", None)
+        self.unpadded_hidden_size = (
+            unpadded if unpadded is not None else self.hidden_size
+        )
+        self.qkv_proj_bias = None
+        self.o_proj_bias = None
+        if self.attention_bias:
+            self.qkv_proj_bias = nn.Parameter(torch.zeros(qkv_size, dtype=self.dtype))
+            self.o_proj_bias = nn.Parameter(
+                torch.zeros(self.hidden_size, dtype=self.dtype)
+            )
+
         # <-- MODEL-SPECIFIC: Per-head QK-norm (on head_dim, not hidden_size)
         self.q_norm = Qwen3RMSNorm(self.head_dim, config.rms_norm_eps, self.dtype)
         self.k_norm = Qwen3RMSNorm(self.head_dim, config.rms_norm_eps, self.dtype)
@@ -196,8 +214,14 @@ class Qwen3Attention(nn.Module):
 
     def _setup_weight_loaders(self):
         """>>> PARALLELISM: TP sharding of QKV and O-proj weights. <<<
-        <-- MODEL-SPECIFIC: Separate Q, K, V (no bias). HF stores transposed.
+        <-- MODEL-SPECIFIC: Separate Q, K, V. HF stores transposed.
+
+        With a padded hidden size (``unpadded_hidden_size < hidden_size``), the
+        QKV input rows and the O-proj output columns are zero-padded at the
+        tail. Optional Q/K/V and O biases are sharded like their weights; the
+        O bias is divided by the TP size because the partial outputs are summed.
         """
+        padded = self.unpadded_hidden_size != self.hidden_size
         set_weight_loader(
             self.qkv_proj_weight,
             fused_qkv_weight_loader(
@@ -207,17 +231,51 @@ class Qwen3Attention(nn.Module):
                 num_shards=self.world_size,
                 is_storage_transposed=True,
                 num_kv_replicas=self.num_kv_replicas,
+                padded_hidden_size=self.hidden_size if padded else None,
+                unpadded_hidden_size=self.unpadded_hidden_size if padded else None,
             ),
         )
-        set_weight_loader(
-            self.o_proj_weight,
-            sharding_weight_loader(
+        o_shard = self.num_attention_heads * self.head_dim // self.world_size
+        if padded:
+            o_loader = sharding_weight_loader_with_padding(
                 shard_dim=0,
-                shard_size=self.num_attention_heads * self.head_dim // self.world_size,
+                shard_size=o_shard,
                 num_shards=self.world_size,
                 is_storage_transposed=True,
-            ),
-        )
+                pad_dim=1,
+                padded_size=self.hidden_size,
+                unpadded_size=self.unpadded_hidden_size,
+            )
+        else:
+            o_loader = sharding_weight_loader(
+                shard_dim=0,
+                shard_size=o_shard,
+                num_shards=self.world_size,
+                is_storage_transposed=True,
+            )
+        set_weight_loader(self.o_proj_weight, o_loader)
+        if self.attention_bias:
+            set_weight_loader(
+                self.qkv_proj_bias,
+                fused_qkv_bias_loader(
+                    q_size=self.q_size,
+                    kv_size=self.kv_size,
+                    num_shards=self.world_size,
+                    num_kv_replicas=self.num_kv_replicas,
+                ),
+            )
+            set_weight_loader(
+                self.o_proj_bias,
+                scaled_bias_loader(scale=self.world_size, padded_size=self.hidden_size),
+            )
+
+    def _qkv_bias_2d(self) -> torch.Tensor | None:
+        """Return the ``[1, q + 2 kv]`` QKV bias, or None without attention bias."""
+        return None if self.qkv_proj_bias is None else self.qkv_proj_bias.unsqueeze(0)
+
+    def _o_bias_2d(self) -> torch.Tensor | None:
+        """Return the ``[1, H]`` O-proj bias (pre-divided by TP), or None."""
+        return None if self.o_proj_bias is None else self.o_proj_bias.unsqueeze(0)
 
     # ── Forward dispatch ──────────────────────────────────────────────────
 
@@ -268,7 +326,7 @@ class Qwen3Attention(nn.Module):
         qkv = NF.qkv_proj(
             hidden=hidden_states.unsqueeze(0),
             qkv_weights=self.qkv_proj_weight,
-            bias=None,
+            bias=self._qkv_bias_2d(),
             d_head=self.head_dim,
             cos_cache=cos_cache,
             sin_cache=sin_cache,
@@ -375,7 +433,7 @@ class Qwen3Attention(nn.Module):
 
         # Step 5: Output projection
         attn_output = attn_output.unsqueeze(0)
-        attn_output = NF.o_proj(attn_output, self.o_proj_weight, None)
+        attn_output = NF.o_proj(attn_output, self.o_proj_weight, self._o_bias_2d())
         attn_output = attn_output.squeeze(0)
 
         # >>> PARALLELISM: Reduce-scatter to SP layout <<<
@@ -462,12 +520,12 @@ class Qwen3Attention(nn.Module):
 
             output, K_new, V_new = NF.attention_decode(
                 X=X,
-                X_hidden_dim_actual=self.hidden_size,
+                X_hidden_dim_actual=self.unpadded_hidden_size,
                 # Input RMSNorm intentionally NOT fused here (#3803 regressed BF16
                 # LongBench). See the decoder-layer forward.
                 rmsnorm_X_enabled=False,
                 W_qkv=self.qkv_proj_weight,
-                bias_qkv=None,
+                bias_qkv=self._qkv_bias_2d(),
                 rmsnorm_QK_pre_rope_enabled=True,
                 rmsnorm_QK_pre_rope_eps=self.q_norm.variance_epsilon,
                 rmsnorm_QK_pre_rope_W_Q=self.q_norm.weight.view(1, -1),
@@ -485,7 +543,7 @@ class Qwen3Attention(nn.Module):
                 sink=None,
                 update_cache=False,
                 W_out=self.o_proj_weight / self.v_scale_float,
-                bias_out=None,
+                bias_out=self._o_bias_2d(),
                 transposed_out=False,
                 out_in_sb=False,
                 k_scale=self.k_scale,
@@ -495,6 +553,12 @@ class Qwen3Attention(nn.Module):
                 attention_dp_rank=0,
                 kv_needs_a2a=False,
             )
+
+            # The kernel returns K_new as [d_head, B, kv_heads, S]. The torch
+            # fallback (CPU mode) returns [d_head, B * kv_heads, S] in the same
+            # order. Give scatter_new_kv the 4D layout in both cases.
+            if K_new.dim() == 3:
+                K_new = K_new.view(self.head_dim, B, nkh, S_decode)
 
             scatter_new_kv(
                 self.k_cache,
@@ -523,12 +587,12 @@ class Qwen3Attention(nn.Module):
         # must pass learned gamma weights so decode matches prefill.
         output, K_new, V_new = NF.attention_decode(
             X=X,
-            X_hidden_dim_actual=self.hidden_size,
+            X_hidden_dim_actual=self.unpadded_hidden_size,
             # Input RMSNorm intentionally NOT fused here (#3803 regressed BF16
             # LongBench). See the decoder-layer forward.
             rmsnorm_X_enabled=False,
             W_qkv=self.qkv_proj_weight,
-            bias_qkv=None,
+            bias_qkv=self._qkv_bias_2d(),
             rmsnorm_QK_pre_rope_enabled=True,
             rmsnorm_QK_pre_rope_eps=self.q_norm.variance_epsilon,
             rmsnorm_QK_pre_rope_W_Q=self.q_norm.weight.view(1, -1),
@@ -546,7 +610,7 @@ class Qwen3Attention(nn.Module):
             sink=None,
             update_cache=False,
             W_out=self.o_proj_weight / self.v_scale_float,
-            bias_out=None,
+            bias_out=self._o_bias_2d(),
             transposed_out=False,
             out_in_sb=False,
             k_scale=self.k_scale,
@@ -649,7 +713,36 @@ class Qwen3MLP(nn.Module):
         self._setup_weight_loaders(config)
 
     def _setup_weight_loaders(self, config: Qwen3Config):
-        """>>> PARALLELISM: TP sharding of MLP weights. <<<"""
+        """>>> PARALLELISM: TP sharding of MLP weights. <<<
+
+        A padded hidden size (``unpadded_hidden_size < hidden_size``, set for a
+        draft of a padded target) zero-pads the gate/up input rows and the down
+        output columns at the tail.
+        """
+        unpadded = getattr(config, "unpadded_hidden_size", None)
+        if unpadded is not None and unpadded != config.hidden_size:
+            gate_up_loader = sharding_weight_loader_with_padding(
+                shard_dim=1,
+                shard_size=self.intermediate_size_per_rank,
+                num_shards=self.world_size,
+                is_storage_transposed=True,
+                pad_dim=0,
+                padded_size=config.hidden_size,
+                unpadded_size=unpadded,
+            )
+            down_loader = sharding_weight_loader_with_padding(
+                shard_dim=0,
+                shard_size=self.intermediate_size_per_rank,
+                num_shards=self.world_size,
+                is_storage_transposed=True,
+                pad_dim=1,
+                padded_size=config.hidden_size,
+                unpadded_size=unpadded,
+            )
+            set_weight_loader(self.gate_proj_weight, gate_up_loader)
+            set_weight_loader(self.up_proj_weight, gate_up_loader)
+            set_weight_loader(self.down_proj_weight, down_loader)
+            return
         gate_up_loader = sharding_weight_loader(
             shard_dim=1,
             shard_size=self.intermediate_size_per_rank,

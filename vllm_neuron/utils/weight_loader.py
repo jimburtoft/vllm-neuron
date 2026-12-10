@@ -589,6 +589,40 @@ def fused_qkv_weight_loader(
     return SafetensorsWeightLoader(transform=transform, spec=spec)
 
 
+def fused_qkv_bias_loader(
+    q_size: int,
+    kv_size: int,
+    num_shards: int,
+    num_kv_replicas: int = 1,
+) -> SafetensorsWeightLoader:
+    """Fuse and shard separate Q, K, V bias tensors.
+
+    The companion of ``fused_qkv_weight_loader`` for 1-D biases. ``q_size`` and
+    ``kv_size`` are the per-rank sizes. With ``num_kv_replicas`` > 1 (fewer KV
+    heads than ranks), ranks ``r`` and ``r + 1 ...`` share KV shard
+    ``r // num_kv_replicas``.
+
+    Example:
+        >>> import torch
+        >>> q, k, v = torch.arange(8.0), torch.arange(4.0) + 10, torch.arange(4.0) + 20
+        >>> loader = fused_qkv_bias_loader(4, 2, num_shards=2)
+        >>> loader.load([q, k, v], 1).tolist()
+        [4.0, 5.0, 6.0, 7.0, 12.0, 13.0, 22.0, 23.0]
+    """
+
+    def transform(slices: list, rank: int) -> torch.Tensor:
+        assert len(slices) == 3, "fused_qkv_bias_loader expects [Q, K, V] biases"
+        q_slice, k_slice, v_slice = slices
+        local = rank % num_shards
+        kv_rank = local // num_kv_replicas
+        q = q_slice[local * q_size : (local + 1) * q_size]
+        k = k_slice[kv_rank * kv_size : (kv_rank + 1) * kv_size]
+        v = v_slice[kv_rank * kv_size : (kv_rank + 1) * kv_size]
+        return torch.cat([q, k, v], dim=0)
+
+    return SafetensorsWeightLoader(transform=transform)
+
+
 def scaled_bias_loader(
     scale: float,
     padded_size: int | None = None,

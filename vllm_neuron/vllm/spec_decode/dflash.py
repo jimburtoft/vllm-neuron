@@ -66,36 +66,81 @@ def dflash_checkpoint_block_size(draft_hf_config: Any) -> int:
 
 
 def validate_dflash_config(
-    num_speculative_tokens: int, max_num_seqs: int, draft_hf_config: Any
+    num_speculative_tokens: int,
+    max_num_seqs: int,
+    draft_hf_config: Any,
+    allow_partial_verify: bool = True,
 ) -> None:
     """Check that a speculative configuration fits a DFlash draft checkpoint.
 
+    There is no limit on the verification tokens of one step
+    (``max_num_seqs * (K + 1)``): the distributed argmax uses ``torch.max``
+    when the rows exceed the NKI kernel limit (``argmax._can_use_nki_max``).
+
+    With ``allow_partial_verify`` (default), ``K`` can be less than the
+    checkpoint width. The draft still runs its full trained block and the
+    target verifies only the first ``K`` drafts. Greedy verification of a
+    prefix of the proposal is exact, so the output does not change.
+
     Args:
         num_speculative_tokens: Configured drafts per step ``K``.
-        max_num_seqs: Largest number of decode rows per step.
+        max_num_seqs: Largest number of decode rows per step. Kept for the
+            callers; no limit applies.
         draft_hf_config: Draft model Hugging Face configuration.
+        allow_partial_verify: Accept ``1 <= K <= block_size - 1``. When
+            ``False``, ``K`` must equal ``block_size - 1``.
 
     Raises:
-        AssertionError: If one step verifies more than 256 tokens.
-        ValueError: If ``K`` differs from the checkpoint's ``block_size - 1``.
+        ValueError: If ``K`` does not fit the checkpoint's ``block_size - 1``.
     """
-    num_verify_tokens = max_num_seqs * (num_speculative_tokens + 1)
-    # TODO: Remove this guard once the distributed argmax kernel supports
-    # more than 256 verification rows.
-    assert num_verify_tokens <= 256, (
-        "DFlash currently supports at most 256 verification tokens; "
-        f"max_num_seqs={max_num_seqs} with "
-        f"num_speculative_tokens={num_speculative_tokens} would verify "
-        f"{num_verify_tokens} tokens at once"
-    )
+    del max_num_seqs
     checkpoint_block_size = dflash_checkpoint_block_size(draft_hf_config)
     checkpoint_draft_width = checkpoint_block_size - 1
+    if allow_partial_verify:
+        if not 1 <= num_speculative_tokens <= checkpoint_draft_width:
+            raise ValueError(
+                "DFlash num_speculative_tokens must be between 1 and the draft "
+                f"checkpoint width (block_size - 1 = {checkpoint_draft_width}); "
+                f"got {num_speculative_tokens} for block_size={checkpoint_block_size}"
+            )
+        return
     if num_speculative_tokens != checkpoint_draft_width:
         raise ValueError(
             "DFlash num_speculative_tokens must equal the draft checkpoint width "
             f"(block_size - 1 = {checkpoint_draft_width}); got "
             f"{num_speculative_tokens} for block_size={checkpoint_block_size}"
         )
+
+
+def prepare_draft_hidden_layout(
+    draft_hf_config: Any, target_hidden_size: int | None, target_hidden_pad_groups: int
+) -> None:
+    """Record the target's hidden layout on the draft config, in place.
+
+    The draft runs at the target's (possibly padded) hidden size, because it
+    reads the target's hidden states and shares its embedding and LM head.
+    ``unpadded_hidden_size`` keeps the checkpoint size for the weight loaders
+    and the padding-aware norms.
+
+    Raises:
+        NotImplementedError: For a deinterleaved padding layout
+            (``target_hidden_pad_groups > 1``, MXFP4 GPT-OSS on trn3).
+    """
+    if getattr(draft_hf_config, "unpadded_hidden_size", None) is None:
+        draft_hf_config.unpadded_hidden_size = draft_hf_config.hidden_size
+    if target_hidden_size is None or target_hidden_size == draft_hf_config.hidden_size:
+        draft_hf_config.target_hidden_pad_groups = 1
+        return
+    if target_hidden_pad_groups != 1:
+        # Only the tail-padded layout is wired into the draft loaders. A
+        # deinterleaved target would give the draft scrambled hidden states.
+        raise NotImplementedError(
+            f"The target deinterleaves its padded hidden dim into "
+            f"{target_hidden_pad_groups} groups, which the DFlash draft does "
+            f"not follow yet. Serve this target without DFlash speculation."
+        )
+    draft_hf_config.hidden_size = target_hidden_size
+    draft_hf_config.target_hidden_pad_groups = 1
 
 
 def dflash_target_layer_ids(draft_hf_config: Any) -> list[int]:
@@ -214,6 +259,17 @@ class DFlashProposer:
             self.vllm_config.scheduler_config.max_num_seqs,
             self.draft_model_config.hf_config,
         )
+        self.block_size = dflash_checkpoint_block_size(
+            self.draft_model_config.hf_config
+        )
+        if self.num_speculative_tokens < self.block_size - 1:
+            logger.info(
+                "DFlash verifies %d of the %d drafts of each block "
+                "(draft block_size=%d is unchanged)",
+                self.num_speculative_tokens,
+                self.block_size - 1,
+                self.block_size,
+            )
 
         self.model: nn.Module | None = None
         self.attn_layer_names: list[str] = []
@@ -281,20 +337,7 @@ class DFlashProposer:
                 "target hidden states."
             )
         self._weight_load_intervals = []
-        if target_hidden_pad_groups != 1:
-            # A deinterleaved target hidden layout needs the same fc treatment as
-            # the Eagle3 draft. Raise rather than warn: the draft would read
-            # scrambled hidden states and propose useless tokens, which costs
-            # decode time and produces no speedup. Every DFlash target today
-            # pads its hidden dim at the tail, so this path is unreachable until
-            # somebody adds a target that does not.
-            raise NotImplementedError(
-                f"The target deinterleaves its padded hidden dim into "
-                f"{target_hidden_pad_groups} groups, which the DFlash draft does "
-                f"not follow. Add the layout to the draft's fc weight loader, or "
-                f"serve this target without DFlash speculation."
-            )
-
+        self._target_hidden_pad_groups = target_hidden_pad_groups
         target_text_config = self.vllm_config.model_config.hf_text_config
         target_num_layers = target_text_config.num_hidden_layers
         self.model = self.compile_and_load_draft_model(
@@ -474,12 +517,11 @@ class DFlashProposer:
         model_cls = vllm_neuron_models[draft_model_arch]
 
         draft_hf_config = self.draft_model_config.hf_config
-        draft_hf_config.unpadded_hidden_size = draft_hf_config.hidden_size
-        if (
-            target_hidden_size is not None
-            and target_hidden_size != draft_hf_config.hidden_size
-        ):
-            draft_hf_config.hidden_size = target_hidden_size
+        prepare_draft_hidden_layout(
+            draft_hf_config,
+            target_hidden_size,
+            getattr(self, "_target_hidden_pad_groups", 1),
+        )
 
         on_device_sampling_config = None
         if self.on_device_sampling:

@@ -90,6 +90,12 @@ class NeuronDFlashDraftAdapter(torch.nn.Module):
         self.model = model
         self.block_len = model.config.block_size
         self.mask_token_id = model.config.mask_token_id
+        # Drafts the target verifies (K), at most block_len - 1. The query
+        # block keeps all block_len tokens, so its first K drafts are the same
+        # tokens as at full width.
+        self.num_drafts = int(
+            getattr(model, "num_speculative_tokens", None) or self.block_len - 1
+        )
 
     def _kv_caches(self) -> list[torch.Tensor]:
         """Return the K and V cache of every draft layer."""
@@ -166,6 +172,18 @@ class NeuronDFlashDraftAdapter(torch.nn.Module):
             meta["block_size"],
             self.block_len,
         )
+        if self.num_drafts < self.block_len - 1:
+            # The scheduler reserves slots only for K + 1 positions past the
+            # verify rows. The KV of the query offsets above K is never read
+            # again, so send those writes to the null slot.
+            offsets = torch.arange(
+                self.block_len, dtype=torch.int64, device=query_slots.device
+            ).repeat(num_rows)
+            query_slots = torch.where(
+                offsets <= self.num_drafts,
+                query_slots,
+                torch.full_like(query_slots, NULL_BLOCK_ID),
+            )
         query_positions = query_positions + context_kv_fence(
             self._kv_caches(), seq_lens
         )
@@ -181,6 +199,8 @@ class NeuronDFlashDraftAdapter(torch.nn.Module):
             ),
         )
         drafts = drafts.reshape(num_rows, self.block_len - 1)
+        if self.num_drafts < self.block_len - 1:
+            drafts = drafts[:, : self.num_drafts].contiguous()
         new_draft_by_slot = write_drafts_by_slot(
             draft_by_slot, row_to_slot, slot_active_row, drafts
         )

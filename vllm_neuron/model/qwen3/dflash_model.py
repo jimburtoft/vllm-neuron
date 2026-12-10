@@ -23,10 +23,16 @@ from vllm_neuron.model.qwen3.model import (
     Qwen3RMSNorm,
     Qwen3RotaryEmbedding,
 )
+from vllm_neuron.model.rope_utils import ScaledRotaryEmbedding, rope_type_of
 import vllm_neuron.nn as neuron_nn
 from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
 from vllm_neuron.nn.sampler import Sampler
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
+from vllm_neuron.utils.weight_loader import (
+    SafetensorsWeightLoader,
+    last_dim_padding_weight_loader,
+    set_weight_loader,
+)
 
 
 def _rotate_half(x: torch.Tensor) -> torch.Tensor:
@@ -106,6 +112,82 @@ def _paged_slots(
     return slot.clamp(min=0)
 
 
+class _PaddedTailRMSNorm(nn.Module):
+    """RMSNorm over a hidden axis zero-padded at the tail.
+
+    The variance is taken over the first ``unpadded_size`` elements only, so
+    the result equals an RMSNorm over the real hidden size. The padded weight
+    entries are zero, so the padded outputs stay zero.
+    """
+
+    def __init__(self, hidden_size: int, unpadded_size: int, eps: float, dtype):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(hidden_size, dtype=dtype))
+        self.unpadded_size = unpadded_size
+        self.variance_epsilon = eps
+        set_weight_loader(self.weight, last_dim_padding_weight_loader(hidden_size))
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
+        x = hidden_states.to(torch.float32)
+        variance = x[..., : self.unpadded_size].pow(2).mean(-1, keepdim=True)
+        x = x * torch.rsqrt(variance + self.variance_epsilon)
+        return (self.weight * x).to(input_dtype)
+
+
+def _make_norm(config: DFlashConfig) -> nn.Module:
+    """Hidden-size RMSNorm of the draft, padding-aware for a padded target."""
+    if config.hidden_is_padded:
+        return _PaddedTailRMSNorm(
+            config.hidden_size,
+            config.unpadded_hidden_size,
+            config.rms_norm_eps,
+            config.torch_dtype,
+        )
+    return Qwen3RMSNorm(config.hidden_size, config.rms_norm_eps, config.torch_dtype)
+
+
+def _make_rotary(config: DFlashConfig) -> nn.Module:
+    """Draft RoPE: plain Qwen3 RoPE, or the scaled RoPE of ``rope_scaling``."""
+    if rope_type_of(config.rope_scaling) == "default":
+        return Qwen3RotaryEmbedding(config)
+    return ScaledRotaryEmbedding(
+        config.head_dim,
+        config.rope_theta,
+        config.rope_scaling,
+        config.max_position_embeddings,
+    )
+
+
+def _fc_padded_loader(
+    n_features: int, unpadded: int, padded: int, num_shards: int
+) -> SafetensorsWeightLoader:
+    """Load ``fc.weight [unpadded, n * unpadded]`` into ``[padded / tp, n * padded]``.
+
+    Each of the ``n`` target features is zero-padded at the tail (the target's
+    tail-padded hidden layout), the output rows are zero-padded, and the
+    output rows are sharded over ``num_shards`` ranks.
+    """
+
+    def transform(slices: list, rank: int) -> torch.Tensor:
+        w = slices[0][:]
+        if tuple(w.shape) != (unpadded, n_features * unpadded):
+            raise ValueError(
+                f"DFlash fc weight has shape {tuple(w.shape)}, expected "
+                f"({unpadded}, {n_features * unpadded})"
+            )
+        pad = padded - unpadded
+        parts = [
+            torch.nn.functional.pad(c, (0, pad)) for c in torch.split(w, unpadded, 1)
+        ]
+        w = torch.nn.functional.pad(torch.cat(parts, dim=1), (0, 0, 0, pad))
+        shard = padded // num_shards
+        start = (rank % num_shards) * shard
+        return w[start : start + shard]
+
+    return SafetensorsWeightLoader(transform=transform)
+
+
 # =============================================================================
 # Decoder Layer
 # =============================================================================
@@ -116,12 +198,8 @@ class DFlashQwen3DecoderLayer(nn.Module):
         super().__init__()
         self.self_attn = Qwen3Attention(config, layer_idx)
         self.mlp = Qwen3MLP(config)
-        self.input_layernorm = Qwen3RMSNorm(
-            config.hidden_size, config.rms_norm_eps, config.torch_dtype
-        )
-        self.post_attention_layernorm = Qwen3RMSNorm(
-            config.hidden_size, config.rms_norm_eps, config.torch_dtype
-        )
+        self.input_layernorm = _make_norm(config)
+        self.post_attention_layernorm = _make_norm(config)
 
     def forward(
         self,
@@ -177,9 +255,35 @@ class DFlashQwen3Model(nn.Module):
             dtype=dtype,
             tp_group=get_tp_group().device_group,
         )
-        self.hidden_norm = Qwen3RMSNorm(config.hidden_size, config.rms_norm_eps, dtype)
-        self.norm = Qwen3RMSNorm(config.hidden_size, config.rms_norm_eps, dtype)
-        self.rotary_emb = Qwen3RotaryEmbedding(config)
+        if config.hidden_is_padded:
+            tp = get_tp_group().world_size
+            set_weight_loader(
+                self.fc.weight,
+                _fc_padded_loader(
+                    len(config.target_layer_ids),
+                    config.unpadded_hidden_size,
+                    config.hidden_size,
+                    tp,
+                ),
+            )
+        self.hidden_norm = _make_norm(config)
+        self.norm = _make_norm(config)
+        self.rotary_emb = _make_rotary(config)
+
+        # (sliding_window, causal) of each draft layer. A draft without
+        # layer_types gives (None, False) for every layer: one non-causal
+        # block mask over the full context.
+        self.layer_attention = [
+            config.layer_attention(i) for i in range(config.num_hidden_layers)
+        ]
+        for window, _ in self.layer_attention:
+            # The mask applies the window to the context keys only. Inside the
+            # block every query must reach the bonus token.
+            if window is not None and window < config.block_size:
+                raise ValueError(
+                    f"DFlash sliding_window ({window}) must be at least the "
+                    f"draft block size ({config.block_size})."
+                )
 
         # The checkpoint omits this embedding; alias_target_head supplies its weight.
         self.embed_tokens = VocabDimShardedEmbedding(
@@ -206,18 +310,60 @@ class DFlashQwen3Model(nn.Module):
             positions, device=hidden_states.device, dtype=hidden_states.dtype
         )
 
-        # Build one non-causal mask on device and share it across draft layers.
-        # Tests may provide a precomputed mask through attention metadata.
+        # Build the masks on device. Layers with the same attention mode share
+        # one mask; a draft without layer_types builds one non-causal mask for
+        # all layers (the same graph as before per-layer modes existed). Tests
+        # may provide a precomputed mask for all layers through attention
+        # metadata.
         attn0 = self.layers[0].self_attn
         layer0_meta = attn_metadata[f"layers.{attn0.layer_idx}.self_attn"]
-        attention_mask = layer0_meta.get("attention_mask", None)
-        if attention_mask is None:
-            bs = layer0_meta["block_table_tensor"].shape[0]
-            block_size = layer0_meta["block_size"]
-            s_prior = layer0_meta["max_blocks_per_seq"] * block_size
-            s_active = positions.shape[0] // bs
-            attention_mask = gen_attention_decode_mask(
-                pos_ids=positions.view(1, bs * s_active).to(torch.float32),
+        fixed_mask = layer0_meta.get("attention_mask", None)
+        layer_attention = getattr(
+            self, "layer_attention", [(None, False)] * len(self.layers)
+        )
+        masks: dict[tuple[int | None, bool], torch.Tensor] = {}
+        for i, layer in enumerate(self.layers):
+            if fixed_mask is not None:
+                attention_mask = fixed_mask
+            else:
+                mode = layer_attention[i]
+                if mode not in masks:
+                    masks[mode] = self._build_block_mask(positions, layer0_meta, *mode)
+                attention_mask = masks[mode]
+            hidden_states = layer(
+                hidden_states, (cos, sin), attn_metadata, attention_mask
+            )
+        return self.norm(hidden_states)
+
+    def _build_block_mask(
+        self,
+        positions: torch.Tensor,
+        layer_meta: dict,
+        sliding_window: int | None,
+        causal: bool,
+    ) -> torch.Tensor:
+        """Build the decode mask of the query block for one attention mode.
+
+        Every query token sees the context keys below the first block position
+        (the sequence length). A sliding layer sees only the context keys in
+        ``(p - sliding_window, p]`` of query position ``p``. A causal layer
+        sees the block keys at or below its own position; a non-causal layer
+        sees the full block.
+
+        The default mode (full, non-causal) may use the NKI mask kernel, as
+        before. The sliding and causal modes use the PyTorch build: the
+        SOV-Transcribe DFlash bring-up measured about half the acceptance with
+        the kernel-built mask at LNC=2 and 2-8 requests per step.
+        """
+        attn0 = self.layers[0].self_attn
+        bs = layer_meta["block_table_tensor"].shape[0]
+        block_size = layer_meta["block_size"]
+        s_prior = layer_meta["max_blocks_per_seq"] * block_size
+        s_active = positions.shape[0] // bs
+        pos_ids = positions.view(1, bs * s_active).to(torch.float32)
+        if sliding_window is None and not causal:
+            return gen_attention_decode_mask(
+                pos_ids=pos_ids,
                 bs=bs,
                 q_head=attn0.num_attention_heads_per_rank,
                 s_active=s_active,
@@ -226,25 +372,39 @@ class DFlashQwen3Model(nn.Module):
                 kv_heads=cache_kv_heads(attn0.v_cache),
                 is_causal=False,
             )
-
-        for layer in self.layers:
-            hidden_states = layer(
-                hidden_states, (cos, sin), attn_metadata, attention_mask
-            )
-        return self.norm(hidden_states)
+        start_pos = None
+        if sliding_window is not None:
+            start_pos = torch.clamp(pos_ids - (sliding_window - 1), min=0.0)
+        return gen_attention_decode_mask(
+            pos_ids=pos_ids,
+            bs=bs,
+            q_head=attn0.num_attention_heads_per_rank,
+            s_active=s_active,
+            s_prior=s_prior,
+            start_pos=start_pos,
+            block_len=block_size,
+            kv_heads=cache_kv_heads(attn0.v_cache),
+            is_causal=causal,
+            use_kernel=False,
+        )
 
     def _build_fused_kv_buffers(self) -> None:
-        """Stack layer K/V weights for one context projection matmul."""
+        """Stack layer K/V weights (and biases) for one context projection matmul."""
 
         first_qkv_weight = self.layers[0].self_attn.qkv_proj_weight
+        has_bias = self.layers[0].self_attn.qkv_proj_bias is not None
         if first_qkv_weight.is_meta:
             fused_kv_size = sum(2 * layer.self_attn.kv_size for layer in self.layers)
             self._fused_kv_weight = first_qkv_weight.new_empty(
                 (fused_kv_size, first_qkv_weight.shape[0])
             )
+            self._fused_kv_bias = (
+                first_qkv_weight.new_empty((fused_kv_size,)) if has_bias else None
+            )
             return
 
         kv_weights = []
+        kv_biases = []
         for layer in self.layers:
             attn = layer.self_attn
             q_size, kv_size = attn.q_size, attn.kv_size
@@ -253,8 +413,14 @@ class DFlashQwen3Model(nn.Module):
             k_w = qkv_cpu[:, q_size : q_size + kv_size]
             v_w = qkv_cpu[:, q_size + kv_size :]
             kv_weights.append(torch.cat([k_w.t(), v_w.t()], dim=0))
+            if has_bias:
+                kv_biases.append(attn.qkv_proj_bias.detach().cpu()[q_size:])
 
-        self._fused_kv_weight = torch.cat(kv_weights, dim=0).to(first_qkv_weight.device)
+        device = first_qkv_weight.device
+        self._fused_kv_weight = torch.cat(kv_weights, dim=0).to(device)
+        self._fused_kv_bias = (
+            torch.cat(kv_biases, dim=0).to(device) if has_bias else None
+        )
 
     @torch.no_grad()
     def precompute_and_store_context_kv(
@@ -282,7 +448,9 @@ class DFlashQwen3Model(nn.Module):
         num_ctx = context_states.shape[0]
 
         ctx = self.hidden_norm(self.fc(context_states))
-        all_kv_flat = nn.functional.linear(ctx, self._fused_kv_weight)
+        all_kv_flat = nn.functional.linear(
+            ctx, self._fused_kv_weight, getattr(self, "_fused_kv_bias", None)
+        )
 
         all_kv = all_kv_flat.view(num_ctx, L, 2, nkv, hd).permute(2, 1, 0, 3, 4)
         all_k = all_kv[0]
@@ -415,9 +583,17 @@ class DFlashQwen3ForCausalLM(nn.Module):
 
         batch_size = last_token_indices.shape[0]
         block_len = self.config.block_size
+        num_drafts = self._num_verified_drafts()
         draft_token_ids = draft_token_ids.view(batch_size, block_len - 1).to(
             torch.int32
         )
+        if num_drafts < block_len - 1:
+            # The draft block keeps all block_len tokens, so the first
+            # num_drafts drafts are the same tokens as at full width. The
+            # target verifies only those.
+            draft_token_ids = draft_token_ids[:, :num_drafts].contiguous()
+            logits = logits.view(batch_size, block_len - 1, -1)[:, :num_drafts]
+            logits = logits.reshape(batch_size * num_drafts, -1)
         draft_and_bonus_token_ids = torch.cat(
             [bonus_token_ids.view(batch_size, 1), draft_token_ids], dim=1
         )
@@ -631,6 +807,20 @@ class DFlashQwen3ForCausalLM(nn.Module):
             [bonus_token_ids.view(batch_size, 1), mask_token_ids], dim=1
         ).reshape(-1)
 
+        num_drafts = self._num_verified_drafts()
+        if num_drafts < block_len - 1:
+            # The scheduler reserves slots only for num_drafts + 1 positions
+            # past the verify rows, and _paged_slots clamps a position past the
+            # block table to its last column, which can hold live KV near
+            # max_model_len. The KV of the query offsets above num_drafts is
+            # never read again (the next step writes the context KV of every
+            # position below its block first), so send it to the null slot.
+            keep_write = (block_offsets <= num_drafts).repeat(batch_size)
+            block_slot_mapping = torch.where(
+                keep_write, block_slot_mapping, torch.zeros_like(block_slot_mapping)
+            )
+            per_layer["slot_mapping"] = block_slot_mapping
+
         # Used during sampling to select only draft positions from the block output.
         keep_offsets = torch.arange(1, block_len, device=device)
         keep_idx = (
@@ -647,6 +837,25 @@ class DFlashQwen3ForCausalLM(nn.Module):
             context_slot_mapping,
             bonus_token_ids,
         )
+
+    def _num_verified_drafts(self) -> int:
+        """Return the drafts per request that the target verifies.
+
+        This is ``num_speculative_tokens``, which can be less than the
+        checkpoint width ``block_size - 1``. The query block always has
+        ``block_size`` tokens.
+
+        Raises:
+            ValueError: If the width is not in ``[1, block_size - 1]``.
+        """
+        num_drafts = int(self.num_speculative_tokens)
+        block_len = self.config.block_size
+        if not 1 <= num_drafts <= block_len - 1:
+            raise ValueError(
+                f"DFlash num_speculative_tokens ({num_drafts}) must be between 1 "
+                f"and block_size - 1 ({block_len - 1})"
+            )
+        return num_drafts
 
     def _sample_draft_tokens(self, logits: torch.Tensor) -> torch.Tensor:
         if self.on_device_sampling_config is not None:
@@ -698,6 +907,15 @@ class DFlashQwen3ForCausalLM(nn.Module):
             mappings[f"model.layers.{layer_id}.self_attn.o_proj_weight"] = (
                 f"{ckpt_prefix}.self_attn.o_proj.weight"
             )
+            if self.config.attention_bias:
+                mappings[f"model.layers.{layer_id}.self_attn.qkv_proj_bias"] = [
+                    f"{ckpt_prefix}.self_attn.q_proj.bias",
+                    f"{ckpt_prefix}.self_attn.k_proj.bias",
+                    f"{ckpt_prefix}.self_attn.v_proj.bias",
+                ]
+                mappings[f"model.layers.{layer_id}.self_attn.o_proj_bias"] = (
+                    f"{ckpt_prefix}.self_attn.o_proj.bias"
+                )
 
             mappings[f"model.layers.{layer_id}.self_attn.q_norm.weight"] = (
                 f"{ckpt_prefix}.self_attn.q_norm.weight"
