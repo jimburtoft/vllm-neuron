@@ -2652,21 +2652,24 @@ class NeuronModelRunnerV2:
                 f"model={sorted(model_layers)}"
             )
 
-        # The draft model reads one block table: its layers must share one
-        # full-attention group. The check above puts every draft layer in a
+        # The draft model reads its layers' block tables: every draft layer
+        # must be in a full-attention group. EAGLE drafts read one table, so
+        # they need one group. A DFlash draft reads each layer's own table, so
+        # its layers may span several full-attention groups (a hybrid target
+        # groups a draft with more layers than its full-attention group size
+        # over several groups). The check above puts every draft layer in a
         # group.
-        draft_kv_group = None
         if self._speculator is not None:
             draft_groups = {group_of_layer[n] for n in self._speculator.layer_names}
-            draft_kv_group = next(iter(draft_groups))
-            if (
-                len(draft_groups) != 1
-                or group_sliding_windows[draft_kv_group] is not None
+            multi_group_ok = getattr(self._speculator, "supports_multi_group", False)
+            if any(group_sliding_windows[g] is not None for g in draft_groups) or (
+                len(draft_groups) != 1 and not multi_group_ok
             ):
                 raise NotImplementedError(
-                    "V2 speculative decoding needs every draft layer in one "
-                    f"full-attention KV cache group; got groups {draft_groups} "
-                    f"with sliding windows {group_sliding_windows}"
+                    "V2 speculative decoding needs every draft layer in "
+                    "full-attention KV cache groups (one group for EAGLE); got "
+                    f"groups {draft_groups} with sliding windows "
+                    f"{group_sliding_windows}"
                 )
 
         # per-layer page footprint must equal the tensor's block stride; config.num_blocks

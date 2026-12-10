@@ -489,15 +489,25 @@ class DFlashProposer:
             )
 
     def validate_same_kv_cache_group(self, kv_cache_config: KVCacheConfig) -> None:
-        """Validate that all DFlash layers share one KV-cache group."""
-        kv_cache_groups: dict[str, int] = {}
+        """Validate that every DFlash layer is in a full-attention KV-cache group.
+
+        The draft layers may span several groups (a hybrid target groups a
+        large draft over the groups of its full-attention layers). The draft
+        reads each layer's own block table, so that is served, but a
+        sliding-window group would drop context the draft attends to.
+        """
+        group_of: dict[str, int] = {}
         for group_id, kv_cache_group in enumerate(kv_cache_config.kv_cache_groups):
             for layer_name in kv_cache_group.layer_names:
-                kv_cache_groups[layer_name] = group_id
-        assert (
-            len({kv_cache_groups[layer_name] for layer_name in self.attn_layer_names})
-            == 1
-        ), "All DFlash layers should belong to the same KV-cache group"
+                group_of[layer_name] = group_id
+        groups = {group_of[layer_name] for layer_name in self.attn_layer_names}
+        for g in groups:
+            spec = kv_cache_config.kv_cache_groups[g].kv_cache_spec
+            window = getattr(spec, "sliding_window", None)
+            assert window is None, (
+                f"DFlash layers must be in full-attention KV-cache groups; group "
+                f"{g} has sliding window {window}"
+            )
 
     def compile_and_load_draft_model(
         self,

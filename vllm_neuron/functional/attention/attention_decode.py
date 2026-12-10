@@ -1444,6 +1444,7 @@ def _can_use_attention_block_kernel(
     *,
     attention_dp: int = 1,
     dcp_size: int = 1,
+    qk_norm: bool = False,
 ) -> bool:
     """
     Check whether the NKI attention_block_tkg kernel can be used.
@@ -1486,6 +1487,13 @@ def _can_use_attention_block_kernel(
     d_head = V_cache.shape[-1]
 
     if d_head % 2 != 0:
+        return False
+
+    # The kernel's Q/K RMSNorm (pre- or post-RoPE) tiles d_head over the 128
+    # partitions and asserts a full tile ("partition dim must be 128"), so a
+    # QK-normed head below 128 (e.g. the head_dim 64 DFlash drafts of GPT-OSS)
+    # takes the torch fallback.
+    if qk_norm and d_head % _PMAX != 0:
         return False
 
     return True
@@ -1849,6 +1857,7 @@ def attention_decode(
         active_blocks_table=active_blocks_table,
         attention_dp=attention_dp,
         dcp_size=dcp_size,
+        qk_norm=bool(rmsnorm_QK_pre_rope_enabled or rmsnorm_QK_post_rope_enabled),
     )
 
     if can_use_kernel:

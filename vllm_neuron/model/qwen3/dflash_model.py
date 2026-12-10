@@ -321,15 +321,25 @@ class DFlashQwen3Model(nn.Module):
         layer_attention = getattr(
             self, "layer_attention", [(None, False)] * len(self.layers)
         )
-        masks: dict[tuple[int | None, bool], torch.Tensor] = {}
+        masks: dict[tuple, torch.Tensor] = {}
         for i, layer in enumerate(self.layers):
             if fixed_mask is not None:
                 attention_mask = fixed_mask
             else:
                 mode = layer_attention[i]
-                if mode not in masks:
-                    masks[mode] = self._build_block_mask(positions, layer0_meta, *mode)
-                attention_mask = masks[mode]
+                # The draft layers can sit in several KV-cache groups; each
+                # group has its own block table, of the same width for the
+                # full-attention groups. One mask per mode and geometry.
+                meta = attn_metadata[f"layers.{layer.self_attn.layer_idx}.self_attn"]
+                key = (
+                    mode,
+                    meta["block_table_tensor"].shape[0],
+                    int(meta["max_blocks_per_seq"]),
+                    meta["block_size"],
+                )
+                if key not in masks:
+                    masks[key] = self._build_block_mask(positions, meta, *mode)
+                attention_mask = masks[key]
             hidden_states = layer(
                 hidden_states, (cos, sin), attn_metadata, attention_mask
             )
@@ -434,7 +444,9 @@ class DFlashQwen3Model(nn.Module):
         Args:
             context_states: Concatenated target states ``[num_ctx, n_target * H]``.
             context_positions: Position per context token ``[num_ctx]``.
-            context_slot_mapping: Paged-cache slot per token ``[num_ctx]``.
+            context_slot_mapping: Paged-cache slot per token ``[num_ctx]``, or
+                one such tensor per draft layer (draft layers in several
+                KV-cache groups).
         """
 
         assert hasattr(self, "_fused_kv_weight"), (
@@ -443,6 +455,14 @@ class DFlashQwen3Model(nn.Module):
 
         L = len(self.layers)
         attn0 = self.layers[0].self_attn
+        if isinstance(context_slot_mapping, torch.Tensor):
+            slots_per_layer = [context_slot_mapping] * L
+        else:
+            slots_per_layer = list(context_slot_mapping)
+            assert len(slots_per_layer) == L, (
+                f"one context slot mapping per draft layer: got "
+                f"{len(slots_per_layer)} for {L} layers"
+            )
         # The fused weight contains only this rank's KV heads.
         nkv, hd = attn0.num_key_value_heads_per_rank, attn0.head_dim
         num_ctx = context_states.shape[0]
@@ -463,16 +483,18 @@ class DFlashQwen3Model(nn.Module):
         sin = sin[:, None, :]
 
         block_size = attn0.k_cache.shape[2]
-
-        block_idx = context_slot_mapping // block_size
-        pos_idx = context_slot_mapping % block_size
         head_idx = torch.arange(nkv, device=ctx.device).repeat_interleave(num_ctx)
-
-        block_idx_put = block_idx.repeat(nkv)
-        pos_idx_put = pos_idx.repeat(nkv)
+        put_idx: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 
         for i, layer in enumerate(self.layers):
             attn = layer.self_attn
+            slots = slots_per_layer[i]
+            if id(slots) not in put_idx:
+                put_idx[id(slots)] = (
+                    (slots // block_size).repeat(nkv),
+                    (slots % block_size).repeat(nkv),
+                )
+            block_idx_put, pos_idx_put = put_idx[id(slots)]
             k = attn.k_norm(all_k[i])
             k = k * cos + _rotate_half(k) * sin
             v = all_v[i]
@@ -740,11 +762,7 @@ class DFlashQwen3ForCausalLM(nn.Module):
         block_positions = (seq_lens[:, None] + block_offsets[None, :]).reshape(-1)
 
         attn0 = self.model.layers[0].self_attn
-        first_layer_name = f"layers.{attn0.layer_idx}.self_attn"
-        base_meta = attn_metadata[first_layer_name]
         kv_block_size = attn0.k_cache.shape[2]
-        kv_block_table = base_meta["block_table_tensor"][0:batch_size].to(torch.int32)
-        kv_max_blocks_per_seq = int(base_meta["max_blocks_per_seq"])
 
         # Recover each flattened target row's request id from the per-request
         # last-row boundaries, then map each token/row to its paged KV slot.
@@ -753,35 +771,72 @@ class DFlashQwen3ForCausalLM(nn.Module):
         ctx_req = (ctx_rows[:, None] > last_token_indices[None, :]).sum(dim=1)
         ctx_is_pad = ctx_req >= batch_size
         ctx_req = torch.clamp(ctx_req, max=batch_size - 1)
-        context_slot_mapping = _paged_slots(
-            target_positions,
-            ctx_req,
-            kv_block_table,
-            kv_block_size,
-            kv_max_blocks_per_seq,
-        )
-        context_slot_mapping = torch.where(
-            ctx_is_pad, torch.zeros_like(context_slot_mapping), context_slot_mapping
-        )
-
         block_req = torch.arange(batch_size * block_len, device=device) // block_len
-        block_slot_mapping = _paged_slots(
-            block_positions,
-            block_req,
-            kv_block_table,
-            kv_block_size,
-            kv_max_blocks_per_seq,
+        num_drafts = self._num_verified_drafts()
+
+        # The draft layers can sit in several full-attention KV-cache groups
+        # (a hybrid target splits a large draft over the groups of its full
+        # layers). Each group has its own block table, so each gets its own
+        # slots. The groups share one metadata dict per group.
+        draft_attn_metadata: dict[str, dict] = {}
+        context_slots_per_layer: list[torch.Tensor] = []
+        per_group: dict[int, tuple[dict, torch.Tensor]] = {}
+        for layer in self.model.layers:
+            name = f"layers.{layer.self_attn.layer_idx}.self_attn"
+            base_meta = attn_metadata[name]
+            if id(base_meta) not in per_group:
+                kv_block_table = base_meta["block_table_tensor"][0:batch_size].to(
+                    torch.int32
+                )
+                kv_max_blocks_per_seq = int(base_meta["max_blocks_per_seq"])
+                context_slot_mapping = _paged_slots(
+                    target_positions,
+                    ctx_req,
+                    kv_block_table,
+                    kv_block_size,
+                    kv_max_blocks_per_seq,
+                )
+                context_slot_mapping = torch.where(
+                    ctx_is_pad,
+                    torch.zeros_like(context_slot_mapping),
+                    context_slot_mapping,
+                )
+                block_slot_mapping = _paged_slots(
+                    block_positions,
+                    block_req,
+                    kv_block_table,
+                    kv_block_size,
+                    kv_max_blocks_per_seq,
+                )
+                if num_drafts < block_len - 1:
+                    # The scheduler reserves slots only for num_drafts + 1
+                    # positions past the verify rows, and _paged_slots clamps a
+                    # position past the block table to its last column, which
+                    # can hold live KV near max_model_len. The KV of the query
+                    # offsets above num_drafts is never read again (the next
+                    # step writes the context KV of every position below its
+                    # block first), so send it to the null slot.
+                    keep_write = (block_offsets <= num_drafts).repeat(batch_size)
+                    block_slot_mapping = torch.where(
+                        keep_write,
+                        block_slot_mapping,
+                        torch.zeros_like(block_slot_mapping),
+                    )
+                per_layer = {
+                    "slot_mapping": block_slot_mapping,
+                    "block_size": kv_block_size,
+                    "block_table_tensor": kv_block_table,
+                    "max_blocks_per_seq": kv_max_blocks_per_seq,
+                }
+                per_group[id(base_meta)] = (per_layer, context_slot_mapping)
+            per_layer, context_slot_mapping = per_group[id(base_meta)]
+            draft_attn_metadata[name] = per_layer
+            context_slots_per_layer.append(context_slot_mapping)
+        context_slot_mapping = (
+            context_slots_per_layer[0]
+            if len(per_group) == 1
+            else context_slots_per_layer
         )
-        per_layer = {
-            "slot_mapping": block_slot_mapping,
-            "block_size": kv_block_size,
-            "block_table_tensor": kv_block_table,
-            "max_blocks_per_seq": kv_max_blocks_per_seq,
-        }
-        draft_attn_metadata = {
-            f"layers.{layer.self_attn.layer_idx}.self_attn": per_layer
-            for layer in self.model.layers
-        }
 
         # Extract each request's last valid sampled token as the bonus token.
         last_valid_idx = torch.clamp(valid_count - 1, min=0)
@@ -806,20 +861,6 @@ class DFlashQwen3ForCausalLM(nn.Module):
         input_ids = torch.cat(
             [bonus_token_ids.view(batch_size, 1), mask_token_ids], dim=1
         ).reshape(-1)
-
-        num_drafts = self._num_verified_drafts()
-        if num_drafts < block_len - 1:
-            # The scheduler reserves slots only for num_drafts + 1 positions
-            # past the verify rows, and _paged_slots clamps a position past the
-            # block table to its last column, which can hold live KV near
-            # max_model_len. The KV of the query offsets above num_drafts is
-            # never read again (the next step writes the context KV of every
-            # position below its block first), so send it to the null slot.
-            keep_write = (block_offsets <= num_drafts).repeat(batch_size)
-            block_slot_mapping = torch.where(
-                keep_write, block_slot_mapping, torch.zeros_like(block_slot_mapping)
-            )
-            per_layer["slot_mapping"] = block_slot_mapping
 
         # Used during sampling to select only draft positions from the block output.
         keep_offsets = torch.arange(1, block_len, device=device)

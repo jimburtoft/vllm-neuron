@@ -340,3 +340,95 @@ def test_zlab_gptoss_config_resolves():
     cfg5 = DFlashConfig.from_configs(hf5)
     assert cfg5.rope_scaling == {k: v for k, v in hf5["rope_parameters"].items() if k != "rope_theta"}
     assert cfg5.rope_theta == 150000
+
+
+def test_draft_over_two_kv_groups_matches_one_group(single_rank_tp, tmp_path):
+    """A draft whose layers sit in two KV-cache groups (two block tables, as a
+    hybrid target groups them) gives the same drafts as one group."""
+    from vllm_neuron.model.neuron_config import NeuronConfig
+    from vllm_neuron.model.qwen3.dflash_model import DFlashQwen3ForCausalLM
+
+    gen = torch.Generator().manual_seed(77)
+    cfg = _cfg(bias=True, rope_scaling=YARN)
+    cfg.neuron_config = NeuronConfig(on_device_sampling_config=None)
+    w = _weights(cfg, gen, cfg.hidden_size)
+    model = DFlashQwen3ForCausalLM(cfg, start_layer_idx=30).eval()
+    m = model.model
+    with torch.no_grad():
+        m.fc.weight.copy_(w["fc.weight"])
+        m.hidden_norm.weight.copy_(w["hidden_norm.weight"])
+        m.norm.weight.copy_(w["norm.weight"])
+        for i, layer in enumerate(m.layers):
+            p = f"layers.{i}."
+            a = layer.self_attn
+            a.qkv_proj_weight.copy_(torch.cat([w[p + f"self_attn.{x}_proj.weight"] for x in "qkv"]).t())
+            a.qkv_proj_bias.copy_(torch.cat([w[p + f"self_attn.{x}_proj.bias"] for x in "qkv"]))
+            a.o_proj_weight.copy_(w[p + "self_attn.o_proj.weight"].t())
+            a.o_proj_bias.copy_(w[p + "self_attn.o_proj.bias"])
+            a.q_norm.weight.copy_(w[p + "self_attn.q_norm.weight"])
+            a.k_norm.weight.copy_(w[p + "self_attn.k_norm.weight"])
+            layer.mlp.gate_proj_weight.copy_(w[p + "mlp.gate_proj.weight"].t())
+            layer.mlp.up_proj_weight.copy_(w[p + "mlp.up_proj.weight"].t())
+            layer.mlp.down_proj_weight.copy_(w[p + "mlp.down_proj.weight"].t())
+            layer.input_layernorm.weight.copy_(w[p + "input_layernorm.weight"])
+            layer.post_attention_layernorm.weight.copy_(w[p + "post_attention_layernorm.weight"])
+        embed = torch.randn(cfg.vocab_size, cfg.hidden_size, generator=gen) * 0.5
+        head = torch.randn(cfg.vocab_size, cfg.hidden_size, generator=gen) * 0.1
+        m.embed_tokens.weight.copy_(embed)
+        model.lm_head.weight.copy_(head)
+    model._return_logits = True
+    ctx_len = 50
+    ctx = torch.randn(ctx_len, 2 * cfg.hidden_size, generator=gen)
+
+    def run(tables):
+        kv = {}
+        for spec in model.get_kv_spec().layers:
+            shape = (16, spec.num_kv_heads, 16, spec.head_size)
+            kv[spec.name] = [torch.zeros(shape), torch.zeros(shape)]
+        model.bind_kv_cache(kv)
+        metas = [
+            {"slot_mapping": None, "block_size": 16, "block_table_tensor": t, "max_blocks_per_seq": 8}
+            for t in tables
+        ]
+        meta = {
+            f"layers.{layer.self_attn.layer_idx}.self_attn": metas[i % len(metas)]
+            for i, layer in enumerate(model.model.layers)
+        }
+        return model(
+            target_positions=torch.arange(ctx_len),
+            target_hidden_states=ctx,
+            last_token_indices=torch.tensor([ctx_len - 1]),
+            attn_metadata=meta,
+            raw_sampled_token_ids=torch.tensor([[17]], dtype=torch.int32),
+            prev_sampled_token_ids=None,
+            prev_num_draft_tokens=None,
+            req_indices_per_token=None,
+            cur_num_draft_tokens=None,
+        )
+
+    t_a = torch.tensor([[3, 9, 1, 12, 5, 7, 0, 14]], dtype=torch.int32)
+    t_b = torch.tensor([[2, 4, 6, 8, 10, 11, 13, 15]], dtype=torch.int32)
+    _, d1, l1 = run([t_a])
+    _, d2, l2 = run([t_a, t_b])
+    torch.testing.assert_close(l1, l2, atol=1e-5, rtol=1e-5)
+    assert torch.equal(d1, d2)
+    ids = torch.tensor([17] + [cfg.mask_token_id] * (cfg.block_size - 1))
+    ref = F.linear(_ref_block(w, cfg, embed[ids], ctx)[1:], head)
+    torch.testing.assert_close(l2, ref, atol=3e-4, rtol=3e-4)
+
+
+def test_attention_kernel_gate_qk_norm_head_dim():
+    """QK-normed heads below 128 take the torch fallback (kernel asserts a
+    128-partition tile in its Q/K RMSNorm); other cases are unchanged."""
+    from unittest import mock
+
+    from vllm_neuron.functional.attention import attention_decode as ad
+
+    X = torch.zeros(1, 8, 3072)
+    v64 = torch.zeros(4, 2, 16, 64)
+    v128 = torch.zeros(4, 2, 16, 128)
+    table = torch.zeros(1, 4, dtype=torch.int32)
+    with mock.patch.object(ad, "can_run_kernel", return_value=True):
+        assert ad._can_use_attention_block_kernel(X, v64, table) is True
+        assert ad._can_use_attention_block_kernel(X, v64, table, qk_norm=True) is False
+        assert ad._can_use_attention_block_kernel(X, v128, table, qk_norm=True) is True
