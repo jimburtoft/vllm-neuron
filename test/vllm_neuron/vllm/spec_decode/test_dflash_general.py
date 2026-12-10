@@ -432,3 +432,27 @@ def test_attention_kernel_gate_qk_norm_head_dim():
         assert ad._can_use_attention_block_kernel(X, v64, table) is True
         assert ad._can_use_attention_block_kernel(X, v64, table, qk_norm=True) is False
         assert ad._can_use_attention_block_kernel(X, v128, table, qk_norm=True) is True
+
+
+def test_dflash_sliding_target_defaults_to_one_kv_group(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm_neuron.vllm.platform import NeuronPlatform
+
+    def cfg(method, sw, hyb=None):
+        return SimpleNamespace(
+            speculative_config=SimpleNamespace(method=method),
+            scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=hyb),
+            model_config=SimpleNamespace(get_sliding_window=lambda: sw),
+        )
+
+    c = cfg("dflash", 128)
+    NeuronPlatform._default_dflash_single_kv_group(c)
+    assert c.scheduler_config.disable_hybrid_kv_cache_manager is True
+    for c in (cfg("eagle3", 128), cfg("dflash", None)):
+        NeuronPlatform._default_dflash_single_kv_group(c)
+        assert c.scheduler_config.disable_hybrid_kv_cache_manager is None
+    monkeypatch.setenv("VLLM_NEURON_DFLASH_HYBRID_KV", "1")
+    c = cfg("dflash", 128)
+    NeuronPlatform._default_dflash_single_kv_group(c)
+    assert c.scheduler_config.disable_hybrid_kv_cache_manager is None
