@@ -19,6 +19,13 @@ from dataclasses import dataclass, field
 from typing import Any, NamedTuple, cast
 
 import numpy as np
+
+from vllm_neuron.utils.stable_h2d import (
+    get_stable_h2d,
+    stable_full,
+    stable_tensor,
+    stable_to,
+)
 import torch
 from vllm import ModelRegistry
 from vllm.v1.attention.backend import AttentionMetadata
@@ -2749,8 +2756,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             # num_spec directly: it's always the scheduled draft count for
             # that step (we never mid-trim draft counts — NeuronAsyncScheduler
             # clears spec_token_ids entirely near max_model_len instead).
-            prev_num_draft_tokens_tensor = torch.full(
-                (num_reqs_padded,), prev_width, dtype=torch.int32, device=device
+            prev_num_draft_tokens_tensor = stable_full(
+                (num_reqs_padded,), prev_width, torch.int32, device
             )
         else:
             # First decode step after prefill, a shape mismatch, or an output
@@ -2860,10 +2867,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         )
         bs = prev_num_draft.shape[0]
         tokens_per_req = max(num_total_tokens // bs, 1)
-        req_indices_per_token = (
-            torch.arange(bs, dtype=torch.int64)
-            .repeat_interleave(tokens_per_req)
-            .to(device)
+        req_indices_per_token = stable_to(
+            torch.arange(bs, dtype=torch.int64).repeat_interleave(tokens_per_req),
+            device,
         )
         return {
             "prev_sampled_token_ids": prev_sampled,
@@ -3546,7 +3552,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
         # Build a new device tensor for each upload. An in-place copy is unsafe, because
         # the NEFF of the previous step can still reference the old device tensor.
-        device_table = torch.from_numpy(stage).to(self.device)
+        device_table = stable_to(torch.from_numpy(stage), self.device)
         # Copy the raw table. The scheduler changes the host buffer in place between
         # steps, so a view would compare the next table against itself and report a
         # false cache hit.
@@ -3590,7 +3596,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             # Clamp a negative count. A negative value would slice a suffix. A count above
             # the length needs no clamp, because a slice stops at the end.
             source = slot_mapping.cpu[: max(num_tokens, 0)]
-            slot_mapping.gpu = source.to(self.device)
+            slot_mapping.gpu = stable_to(source, self.device)
 
     def get_encoder_timing_stats(self) -> dict[str, dict[str, float | int]]:
         """Return the per-request encoder timing, then clear the registry.
@@ -4189,7 +4195,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 cp_kv_cache_interleave_size=block_size,
             )
             slot_mapping_np[~real_mask_np] = PAD_SLOT_ID
-            real_slot_mapping = torch.from_numpy(slot_mapping_np).to(self.device)
+            real_slot_mapping = stable_to(torch.from_numpy(slot_mapping_np), self.device)
             for layer_name in kv_cache_group_spec.layer_names:
                 attn_metadata[layer_name]["slot_mapping"] = real_slot_mapping
 
@@ -5046,8 +5052,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         from vllm_neuron.vllm.core import packed_prefill as _packed_prefill
 
         lo, hi = _packed_prefill.segment_bounds(actual_num_tokens, total)
-        lo_t = torch.from_numpy(lo).to(self.device)
-        hi_t = torch.from_numpy(hi).to(self.device)
+        lo_t = stable_to(torch.from_numpy(lo), self.device)
+        hi_t = stable_to(torch.from_numpy(hi), self.device)
         real_t = torch.tensor(
             [int(np.sum(actual_num_tokens))], dtype=torch.int64, device=self.device
         )
@@ -5963,7 +5969,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         if state.hits(gather_index, rows):
             return state.trimmed_table, state.position_offset
 
-        trimmed_bt = self._gather_swa_columns(state, rows, gather_index).to(self.device)
+        trimmed_bt = stable_to(self._gather_swa_columns(state, rows, gather_index), self.device)
         swa_kv_pos_offset = torch.from_numpy(start_blocks * block_size).to(
             dtype=torch.int32, device=self.device
         )
@@ -6151,8 +6157,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             # Do not cache this tensor. ``cached_seq_len`` is the largest computed-token
             # count in the batch, and it increases on each decode step. A cache therefore
             # misses every time, and it holds one tensor for each value that the run sees.
-            cached_seq_len_tensor = torch.tensor(
-                [[cached_seq_len]], dtype=torch.int32, device=self.device
+            cached_seq_len_tensor = stable_tensor(
+                [[cached_seq_len]], torch.int32, self.device
             )
 
             # Note there are more data available in self.input_batch you can
@@ -9020,8 +9026,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         return (
             {
                 "async_reorder_future": future,
-                "async_reorder_perm": torch.from_numpy(permutation).to(self.device),
-                "async_reorder_mask": torch.from_numpy(mask).to(self.device),
+                "async_reorder_perm": stable_to(torch.from_numpy(permutation), self.device),
+                "async_reorder_mask": stable_to(torch.from_numpy(mask), self.device),
             },
             True,
         )
@@ -10043,30 +10049,30 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             )
 
         # Move inputs to Neuron device
-        input_ids = input_ids.to(self.device)
-        positions = positions.to(self.device)
-        logits_indices = logits_indices.to(self.device)
+        input_ids = stable_to(input_ids, self.device)
+        positions = stable_to(positions, self.device)
+        logits_indices = stable_to(logits_indices, self.device)
         if spec_decode_metadata is not None:
             spec_decode_metadata.cu_num_draft_tokens = (
-                spec_decode_metadata.cu_num_draft_tokens.to(self.device)
+                stable_to(spec_decode_metadata.cu_num_draft_tokens, self.device)
             )
             # logits_indices / target_logits_indices / bonus_logits_indices
             # are consumed on-device by the target NEFF (rejection sampler,
             # bonus extraction, draft_token_ids gather).
             spec_decode_metadata.logits_indices = (
-                spec_decode_metadata.logits_indices.to(self.device)
+                stable_to(spec_decode_metadata.logits_indices, self.device)
             )
             spec_decode_metadata.target_logits_indices = (
-                spec_decode_metadata.target_logits_indices.to(self.device)
+                stable_to(spec_decode_metadata.target_logits_indices, self.device)
             )
             spec_decode_metadata.bonus_logits_indices = (
-                spec_decode_metadata.bonus_logits_indices.to(self.device)
+                stable_to(spec_decode_metadata.bonus_logits_indices, self.device)
             )
             # draft_token_ids may be a CPU placeholder (async mode) that was
             # overwritten earlier by a device future from the draft NEFF, or
             # the sync-mode CPU gather result; move to device either way.
             spec_decode_metadata.draft_token_ids = (
-                spec_decode_metadata.draft_token_ids.to(self.device)
+                stable_to(spec_decode_metadata.draft_token_ids, self.device)
             )
         # Prepare sampling params tensor for on-device sampling
         sampling_params_tensor = None
@@ -10074,8 +10080,11 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             sampling_metadata = self.input_batch.sampling_metadata
             num_reqs = self.input_batch.num_reqs
 
+            # With VLLM_NEURON_STABLE_H2D the params are built on the host and
+            # uploaded once into a stable buffer (pad and replicate stay on CPU).
+            _sp_dev = "cpu" if get_stable_h2d() is not None else self.device
             sampling_params_tensor = build_sampling_params_tensor(
-                sampling_metadata, num_reqs, self.device
+                sampling_metadata, num_reqs, _sp_dev
             )
 
             # Pad sampling_params to match the decode batch bucket size.
@@ -10096,7 +10105,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 sampling_params_tensor, spec_decode_metadata
             )
 
-            sampling_params_tensor = sampling_params_tensor.to(self.device)
+            sampling_params_tensor = stable_to(sampling_params_tensor, self.device)
 
         # Execute model on Neuron device (compiled with vllm_neuron backend)
         model_kwargs = {
@@ -10113,7 +10122,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             model_kwargs.update(self._async_reorder_kwargs)
         model_kwargs["logit_mask"] = logit_mask
         if rotary_position_ids is not None:
-            model_kwargs["rotary_position_ids"] = rotary_position_ids.to(self.device)
+            model_kwargs["rotary_position_ids"] = stable_to(rotary_position_ids, self.device)
 
         # On-device num_computed_tokens correction (async spec decode only).
         # Provide the previous step's rejection sampler output and the per-

@@ -9,6 +9,8 @@ import time
 from typing import Any
 
 import torch
+
+from vllm_neuron.utils.stable_h2d import stable_to
 import torch.nn as nn
 from libtorch_neuronx_lite import envs as libtorch_envs
 from libtorch_neuronx_lite.compile.capture_backend import CaptureComplete
@@ -730,9 +732,9 @@ class DFlashProposer:
 
         batch_size = last_token_indices.shape[0]
         device = target_hidden_states.device
-        target_positions = target_positions.to(device)
-        last_token_indices = last_token_indices.to(device)
-        raw_sampled_token_ids = raw_sampled_token_ids.to(device)
+        target_positions = stable_to(target_positions, device)
+        last_token_indices = stable_to(last_token_indices, device)
+        raw_sampled_token_ids = stable_to(raw_sampled_token_ids, device)
 
         if num_verify_tokens is not None and not (
             1 <= num_verify_tokens <= self.num_speculative_tokens
@@ -764,14 +766,14 @@ class DFlashProposer:
             req_indices_per_token = (
                 correction_kwargs["req_indices_per_token"]
                 if packed_rows is None
-                else packed_rows.to(device)
+                else stable_to(packed_rows, device)
             )
         else:
             assert prev_num_draft_tokens is not None
             assert req_indices_per_token is not None
-            prev_sampled_token_ids = prev_sampled_token_ids.to(device)
-            prev_num_draft_tokens = prev_num_draft_tokens.to(device)
-            req_indices_per_token = req_indices_per_token.to(device)
+            prev_sampled_token_ids = stable_to(prev_sampled_token_ids, device)
+            prev_num_draft_tokens = stable_to(prev_num_draft_tokens, device)
+            req_indices_per_token = stable_to(req_indices_per_token, device)
 
         if cur_num_draft_tokens is None:
             cur_num_draft_tokens = torch.full(
@@ -781,7 +783,7 @@ class DFlashProposer:
                 device=device,
             )
         else:
-            cur_num_draft_tokens = cur_num_draft_tokens.to(device)
+            cur_num_draft_tokens = stable_to(cur_num_draft_tokens, device)
 
         base_model = getattr(self.model, "_orig_mod", self.model)
         backbone = base_model.model
