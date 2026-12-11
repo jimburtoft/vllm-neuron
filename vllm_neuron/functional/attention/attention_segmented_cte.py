@@ -1193,12 +1193,12 @@ def segmented_attention(
             "ships the segmented packed FP8 read path."
         )
 
-    # The packed FP8 K read scales each block id by num_kv_heads * block_size // 2
-    # in uint32. A -1 pad entry then wraps to an in-range row offset, so the
-    # kernel's out-of-bounds skip does not drop it, and the prior segment reads
-    # bytes outside the cache (NaN on device). Point pad entries at the null
-    # block 0 instead: its positions are past the prior count and masked, and
-    # it only holds finite values. The unpacked read keeps -1 out of bounds.
+    # Point -1 pad entries at the null block 0 for the packed FP8 read: its
+    # positions are past the prior count and masked, and it holds only finite
+    # values. Some NKI Library builds (between "perf: Batch small-block KV
+    # cache loads in segmented CTE attention" and its revert) gather pad entries
+    # into the V tiles and return NaN; the DLAMI's NKI Library 2.34 does not.
+    # The unpacked read keeps -1 out of bounds.
     if fp8_packed:
         block_tables = torch.where(
             block_tables < 0, torch.zeros_like(block_tables), block_tables
