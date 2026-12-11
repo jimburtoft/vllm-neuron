@@ -43,7 +43,7 @@ Both use DFlash and greedy decoding. All switches are environment variables read
 
 ### Single-request latency (`serve.sh latency`)
 
-`max_model_len 16384`, `max_num_seqs 1`, BF16 KV cache, verify width 15 drafts (7 from 2279 prompt tokens), prefill buckets
+`max_model_len 16384`, `max_num_seqs 1`, BF16 KV cache, verify width 15 drafts (7 from 2279 prompt tokens, 5 from 3029), prefill buckets
 512 / 1024 / 2048 / 2304 / 4096 / 8192 (2304 fits a 3-minute prompt).
 
 | Area | Switches |
@@ -54,6 +54,7 @@ Both use DFlash and greedy decoding. All switches are environment variables read
 | Prefill | `VLLM_NEURON_GEMMA4_PREFILL_ROUTER=nkif`, `VLLM_NEURON_GEMMA4_PREFILL_NORM_KERNEL=1`, `VLLM_NEURON_GEMMA4_MOE_ITEMLOOP_TABLES_KERNEL=1`, `VLLM_NEURON_GEMMA4_FUSED_QKV_KV2=1`, `VLLM_NEURON_FIRST_CHUNK_FULL_PREFILL=1` (+ `_MAX_TOKENS=2048`), `VLLM_NEURON_SOV_TRANSCRIBE_ENCODER_DMAJOR=1` |
 | MoE layout | `VLLM_NEURON_GEMMA4_MOE_HIDDEN_TILE=128` (expert kernels work on the unpadded hidden size 2816) |
 | Decode | `VLLM_NEURON_GEMMA4_PREGEN_MASK=1`, `VLLM_NEURON_GEMMA4_SHARDED_GREEDY=1` (needs `"max_logprobs": 0`), DFlash draft options `VLLM_NEURON_DFLASH_FAST_MASK=1 _MASK_U8=1 _SHARDED_ARGMAX=1 _SKIP_BLOCK_KV_WRITE=1` |
+| Host overhead | `VLLM_NEURON_STABLE_H2D=1` with `VLLM_NEURON_AUX_HIDDEN_BUF=1`: the per-step inputs (token ids, positions, slot mapping, block tables, speculative-decoding indices) and the small graph outputs keep fixed device addresses, so the Neuron runtime reuses its IO DMA rings instead of rebuilding them on every step. `serve.sh latency` turns it on (set `STABLE_H2D=0` to compare); it makes 4-10 minute audio 2-8 % faster and leaves shorter clips unchanged |
 
 ### Throughput (`serve.sh throughput`)
 
