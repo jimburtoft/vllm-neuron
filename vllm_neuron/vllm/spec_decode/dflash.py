@@ -65,6 +65,24 @@ def dflash_checkpoint_block_size(draft_hf_config: Any) -> int:
     )
 
 
+def resolve_dflash_block_size(draft_hf_config: Any, num_speculative_tokens: int) -> int:
+    """Return the draft block size, recording ``K + 1`` when the checkpoint has none.
+
+    Some DFlash 2 drafts leave ``block_size`` unset and run any width; upstream vLLM then uses
+    ``num_speculative_tokens + 1``. The value is written to the config so the draft model reads it.
+    """
+    try:
+        return dflash_checkpoint_block_size(draft_hf_config)
+    except ValueError:
+        block = int(num_speculative_tokens) + 1
+        nested = getattr(draft_hf_config, "dflash_config", None)
+        if isinstance(nested, dict):
+            nested["block_size"] = block
+        else:
+            draft_hf_config.block_size = block
+        return block
+
+
 def validate_dflash_config(
     num_speculative_tokens: int,
     max_num_seqs: int,
@@ -94,7 +112,7 @@ def validate_dflash_config(
         ValueError: If ``K`` does not fit the checkpoint's ``block_size - 1``.
     """
     del max_num_seqs
-    checkpoint_block_size = dflash_checkpoint_block_size(draft_hf_config)
+    checkpoint_block_size = resolve_dflash_block_size(draft_hf_config, num_speculative_tokens)
     checkpoint_draft_width = checkpoint_block_size - 1
     if allow_partial_verify:
         if not 1 <= num_speculative_tokens <= checkpoint_draft_width:

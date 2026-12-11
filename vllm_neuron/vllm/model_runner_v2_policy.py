@@ -177,7 +177,7 @@ def _is_component_dp_expert_marker(model_config: object) -> bool:
 
 # The DFlash draft architecture that the V2 runner serves. Candidate-head
 # drafts and other DFlash variants stay on V1.
-_V2_DFLASH_DRAFT_ARCHITECTURES = frozenset({"DFlashDraftModel"})
+_V2_DFLASH_DRAFT_ARCHITECTURES = frozenset({"DFlashDraftModel", "DFlash2DraftModel"})
 
 
 def has_moe_target(model_config: object, parallel_config: object) -> bool:

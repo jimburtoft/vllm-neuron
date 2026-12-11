@@ -1060,6 +1060,9 @@ class DFlashQwen3ForCausalLM(nn.Module):
         if not self.has_own_lm_head:
             expected_absent.add("lm_head.weight")
 
+        # Subclasses (DFlash 2) add their own weights.
+        mappings.update(getattr(self, "_extra_mappings", {}))
+
         checkpoint = SafetensorsCheckpoint(checkpoint_path, cache_dir=cache_dir)
         rank_sharded = checkpoint.load_sharded_pipelined(
             tp_rank,
