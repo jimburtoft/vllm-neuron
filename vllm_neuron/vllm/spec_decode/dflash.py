@@ -122,25 +122,21 @@ def prepare_draft_hidden_layout(
     ``unpadded_hidden_size`` keeps the checkpoint size for the weight loaders
     and the padding-aware norms.
 
-    Raises:
-        NotImplementedError: For a deinterleaved padding layout
-            (``target_hidden_pad_groups > 1``, MXFP4 GPT-OSS on trn3).
+    ``target_hidden_pad_groups > 1`` (MXFP4 GPT-OSS) is a deinterleaved
+    padded layout; the draft loaders follow it.
     """
     if getattr(draft_hf_config, "unpadded_hidden_size", None) is None:
         draft_hf_config.unpadded_hidden_size = draft_hf_config.hidden_size
     if target_hidden_size is None or target_hidden_size == draft_hf_config.hidden_size:
         draft_hf_config.target_hidden_pad_groups = 1
         return
-    if target_hidden_pad_groups != 1:
-        # Only the tail-padded layout is wired into the draft loaders. A
-        # deinterleaved target would give the draft scrambled hidden states.
-        raise NotImplementedError(
-            f"The target deinterleaves its padded hidden dim into "
-            f"{target_hidden_pad_groups} groups, which the DFlash draft does "
-            f"not follow yet. Serve this target without DFlash speculation."
+    if target_hidden_pad_groups < 1 or target_hidden_size % target_hidden_pad_groups:
+        raise ValueError(
+            f"target_hidden_pad_groups={target_hidden_pad_groups} must divide the "
+            f"target hidden size {target_hidden_size}"
         )
     draft_hf_config.hidden_size = target_hidden_size
-    draft_hf_config.target_hidden_pad_groups = 1
+    draft_hf_config.target_hidden_pad_groups = target_hidden_pad_groups
 
 
 def dflash_target_layer_ids(draft_hf_config: Any) -> list[int]:

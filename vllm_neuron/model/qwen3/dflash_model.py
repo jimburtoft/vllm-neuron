@@ -28,8 +28,10 @@ import vllm_neuron.nn as neuron_nn
 from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
 from vllm_neuron.nn.sampler import Sampler
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
+from vllm_neuron.model.llama3.eagle3_model import to_target_hidden_layout
 from vllm_neuron.utils.weight_loader import (
     SafetensorsWeightLoader,
+    get_weight_loader,
     last_dim_padding_weight_loader,
     set_weight_loader,
 )
@@ -112,25 +114,60 @@ def _paged_slots(
     return slot.clamp(min=0)
 
 
-class _PaddedTailRMSNorm(nn.Module):
-    """RMSNorm over a hidden axis zero-padded at the tail.
+def in_target_hidden_layout(
+    loader: SafetensorsWeightLoader, dim: int, padded: int, pad_groups: int
+) -> SafetensorsWeightLoader:
+    """Wrap a loader whose output has a TAIL-padded hidden axis at ``dim``.
 
-    The variance is taken over the first ``unpadded_size`` elements only, so
-    the result equals an RMSNorm over the real hidden size. The padded weight
+    With ``pad_groups == 1`` (tail pad) the loader is returned unchanged. With
+    ``pad_groups > 1`` the padded axis is deinterleaved like the target's
+    (``to_target_hidden_layout``): natural slot ``n`` moves to
+    ``(n % g) * (padded // g) + n // g``.
+    """
+    if pad_groups == 1:
+        return loader
+
+    def transform(slices: list, rank: int) -> torch.Tensor:
+        t = loader.load(slices, rank)
+        d = dim % t.dim()
+        assert t.shape[d] == padded, (t.shape, d, padded)
+        t = t.movedim(d, -1)
+        lead = t.shape[:-1]
+        t = t.reshape(*lead, padded // pad_groups, pad_groups).transpose(-2, -1)
+        return t.reshape(*lead, padded).movedim(-1, d).contiguous()
+
+    return SafetensorsWeightLoader(transform=transform)
+
+
+class _PaddedTailRMSNorm(nn.Module):
+    """RMSNorm over a zero-padded hidden axis (target hidden layout).
+
+    The variance is taken over the ``unpadded_size`` real elements only, so the
+    result equals an RMSNorm over the real hidden size. The padded weight
     entries are zero, so the padded outputs stay zero.
     """
 
-    def __init__(self, hidden_size: int, unpadded_size: int, eps: float, dtype):
+    def __init__(
+        self, hidden_size: int, unpadded_size: int, eps: float, dtype, pad_groups: int = 1
+    ):
         super().__init__()
         self.weight = nn.Parameter(torch.ones(hidden_size, dtype=dtype))
         self.unpadded_size = unpadded_size
         self.variance_epsilon = eps
-        set_weight_loader(self.weight, last_dim_padding_weight_loader(hidden_size))
+        set_weight_loader(
+            self.weight,
+            in_target_hidden_layout(
+                last_dim_padding_weight_loader(hidden_size), -1, hidden_size, pad_groups
+            ),
+        )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         input_dtype = hidden_states.dtype
         x = hidden_states.to(torch.float32)
-        variance = x[..., : self.unpadded_size].pow(2).mean(-1, keepdim=True)
+        # The padded entries are zero in every target layout (tail pad or the
+        # deinterleaved pad of pad_groups > 1), so the sum over the whole axis
+        # divided by the real size is the variance of the real entries.
+        variance = x.pow(2).sum(-1, keepdim=True) / self.unpadded_size
         x = x * torch.rsqrt(variance + self.variance_epsilon)
         return (self.weight * x).to(input_dtype)
 
@@ -143,6 +180,7 @@ def _make_norm(config: DFlashConfig) -> nn.Module:
             config.unpadded_hidden_size,
             config.rms_norm_eps,
             config.torch_dtype,
+            config.target_hidden_pad_groups,
         )
     return Qwen3RMSNorm(config.hidden_size, config.rms_norm_eps, config.torch_dtype)
 
@@ -160,13 +198,14 @@ def _make_rotary(config: DFlashConfig) -> nn.Module:
 
 
 def _fc_padded_loader(
-    n_features: int, unpadded: int, padded: int, num_shards: int
+    n_features: int, unpadded: int, padded: int, num_shards: int, pad_groups: int = 1
 ) -> SafetensorsWeightLoader:
     """Load ``fc.weight [unpadded, n * unpadded]`` into ``[padded / tp, n * padded]``.
 
-    Each of the ``n`` target features is zero-padded at the tail (the target's
-    tail-padded hidden layout), the output rows are zero-padded, and the
-    output rows are sharded over ``num_shards`` ranks.
+    Each of the ``n`` target features and the output rows are moved into the
+    target's padded hidden layout (``to_target_hidden_layout``: tail pad, then
+    deinterleave by ``pad_groups``), and the output rows are sharded over
+    ``num_shards`` ranks.
     """
 
     def transform(slices: list, rank: int) -> torch.Tensor:
@@ -176,11 +215,12 @@ def _fc_padded_loader(
                 f"DFlash fc weight has shape {tuple(w.shape)}, expected "
                 f"({unpadded}, {n_features * unpadded})"
             )
-        pad = padded - unpadded
         parts = [
-            torch.nn.functional.pad(c, (0, pad)) for c in torch.split(w, unpadded, 1)
+            to_target_hidden_layout(c, unpadded, padded, pad_groups)
+            for c in torch.split(w, unpadded, 1)
         ]
-        w = torch.nn.functional.pad(torch.cat(parts, dim=1), (0, 0, 0, pad))
+        w = torch.cat(parts, dim=1)  # [unpadded, n * padded]
+        w = to_target_hidden_layout(w.t(), unpadded, padded, pad_groups).t()
         shard = padded // num_shards
         start = (rank % num_shards) * shard
         return w[start : start + shard]
@@ -264,11 +304,14 @@ class DFlashQwen3Model(nn.Module):
                     config.unpadded_hidden_size,
                     config.hidden_size,
                     tp,
+                    config.target_hidden_pad_groups,
                 ),
             )
         self.hidden_norm = _make_norm(config)
         self.norm = _make_norm(config)
         self.rotary_emb = _make_rotary(config)
+        if config.hidden_is_padded and config.target_hidden_pad_groups > 1:
+            self._apply_target_hidden_layout(config)
 
         # (sliding_window, causal) of each draft layer. A draft without
         # layer_types gives (None, False) for every layer: one non-causal
@@ -292,6 +335,34 @@ class DFlashQwen3Model(nn.Module):
             dtype=dtype,
             tp_group=get_tp_group().device_group,
         )
+
+    def _apply_target_hidden_layout(self, config: DFlashConfig) -> None:
+        """Put the hidden axis of every layer weight in a deinterleaved target layout.
+
+        The shared Qwen3 loaders pad the hidden axis at the tail. A target with
+        ``target_hidden_pad_groups > 1`` (MXFP4 GPT-OSS) deinterleaves it, so the
+        draft's residual stream, which it shares with the target's embedding,
+        LM head and hidden states, must use the same layout. Wrap the loaders
+        of the weights with a hidden axis (norms and fc have their own).
+        """
+        g, Hp = config.target_hidden_pad_groups, config.hidden_size
+        for layer in self.layers:
+            a, m = layer.self_attn, layer.mlp
+            for param, dim in (
+                (a.qkv_proj_weight, 0),  # [H, q + 2kv]
+                (a.o_proj_weight, 1),  # [q, H]
+                (m.gate_proj_weight, 0),  # [H, I]
+                (m.up_proj_weight, 0),
+                (m.down_proj_weight, 1),  # [I, H]
+            ):
+                set_weight_loader(
+                    param, in_target_hidden_layout(get_weight_loader(param), dim, Hp, g)
+                )
+            if a.o_proj_bias is not None:
+                set_weight_loader(
+                    a.o_proj_bias,
+                    in_target_hidden_layout(get_weight_loader(a.o_proj_bias), 0, Hp, g),
+                )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         """Embed the flattened draft block with the target's embedding table."""

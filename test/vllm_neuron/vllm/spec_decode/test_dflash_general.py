@@ -199,18 +199,19 @@ def _pad_features(x, n, H, Hp):
 
 
 @pytest.mark.parametrize(
-    "bias,rope,padded,k",
+    "bias,rope,padded,k,groups",
     [
-        (False, None, False, 3),  # the earlier DFlash drafts
-        (True, None, False, 3),  # attention bias
-        (False, YARN, False, 3),  # YaRN RoPE
-        (True, YARN, True, 3),  # the gpt-oss DFlash layout: bias + YaRN + padded target
-        (True, YARN, True, 2),  # ... verifying 2 of the 3 drafts
+        (False, None, False, 3, 1),  # the earlier DFlash drafts
+        (True, None, False, 3, 1),  # attention bias
+        (False, YARN, False, 3, 1),  # YaRN RoPE
+        (True, YARN, True, 3, 1),  # the gpt-oss DFlash layout: bias + YaRN + padded target
+        (True, YARN, True, 2, 1),  # ... verifying 2 of the 3 drafts
+        (True, YARN, True, 3, 4),  # ... deinterleaved padded target (MXFP4 GPT-OSS layout)
     ],
 )
 @pytest.mark.parametrize("ctx_len", [37, 90])
 def test_draft_loaded_from_checkpoint_matches_reference(
-    single_rank_tp, tmp_path, bias, rope, padded, k, ctx_len
+    single_rank_tp, tmp_path, bias, rope, padded, k, groups, ctx_len
 ):
     """Load a z-lab-format checkpoint with the Neuron loader and compare drafts."""
     from vllm_neuron.model.neuron_config import NeuronConfig
@@ -247,8 +248,13 @@ def test_draft_loaded_from_checkpoint_matches_reference(
 
     hf = SimpleNamespace(**cfg_json)
     hf.to_dict = lambda: dict(cfg_json)
-    prepare_draft_hidden_layout(hf, Hp if padded else None, 1)
-    d = dict(cfg_json, hidden_size=hf.hidden_size, unpadded_hidden_size=hf.unpadded_hidden_size)
+    prepare_draft_hidden_layout(hf, Hp if padded else None, groups)
+    d = dict(
+        cfg_json,
+        hidden_size=hf.hidden_size,
+        unpadded_hidden_size=hf.unpadded_hidden_size,
+        target_hidden_pad_groups=hf.target_hidden_pad_groups,
+    )
     ncfg = NeuronConfig(on_device_sampling_config=None)
     with torch.device("meta"):
         model = DFlashQwen3ForCausalLM.from_configs(d, start_layer_idx=30, neuron_config=ncfg)
@@ -258,12 +264,17 @@ def test_draft_loaded_from_checkpoint_matches_reference(
     hid = model.config.hidden_size
     embed = torch.randn(cfg.vocab_size, H, generator=gen) * 0.5
     head = torch.randn(cfg.vocab_size, H, generator=gen) * 0.1
+    from vllm_neuron.model.llama3.eagle3_model import to_target_hidden_layout
+
+    def lay(x):  # target hidden layout of the last axis
+        return to_target_hidden_layout(x, H, hid, groups) if padded else x
+
     with torch.no_grad():
-        model.model.embed_tokens.weight = torch.nn.Parameter(F.pad(embed, (0, hid - H)), requires_grad=False)
-        model.lm_head.weight = torch.nn.Parameter(F.pad(head, (0, hid - H)), requires_grad=False)
+        model.model.embed_tokens.weight = torch.nn.Parameter(lay(embed), requires_grad=False)
+        model.lm_head.weight = torch.nn.Parameter(lay(head), requires_grad=False)
 
     ctx = torch.randn(ctx_len, 2 * H, generator=gen)
-    ctx_in = _pad_features(ctx, 2, H, hid) if padded else ctx
+    ctx_in = torch.cat([lay(c) for c in torch.split(ctx, H, 1)], 1) if padded else ctx
     bonus = 17
     draft_and_bonus, drafts, logits = _run(model, cfg, ctx_in, bonus, ctx_len)
 
