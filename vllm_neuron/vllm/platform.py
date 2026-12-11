@@ -1667,6 +1667,36 @@ class NeuronPlatform(Platform):
         os.environ.setdefault(_GPSIMD_KERNEL_LIBS_ENV, "0")
 
     @classmethod
+    def _default_dflash_single_kv_group(cls, vllm_config) -> None:
+        """Keep a DFlash draft in one KV-cache group on a sliding-window target.
+
+        With the hybrid KV cache manager, a sliding-window target splits its
+        full-attention layers and the draft layers over several KV-cache
+        groups. The target verify graph then goes out of bounds on device
+        (``scatter/gather ... out-of-bound access``), and for GPT-OSS the split
+        also gives less KV cache (93x vs 106x full-length requests). One group
+        (the hybrid manager off) serves. Turn the hybrid manager off unless the
+        caller set it explicitly; the V2 runner refuses a split draft.
+        """
+        spec = getattr(vllm_config, "speculative_config", None)
+        sched = getattr(vllm_config, "scheduler_config", None)
+        model_config = getattr(vllm_config, "model_config", None)
+        if spec is None or getattr(spec, "method", None) != "dflash" or sched is None:
+            return
+        get_sw = getattr(model_config, "get_sliding_window", None)
+        if not (callable(get_sw) and get_sw() is not None):
+            return
+        if os.environ.get("VLLM_NEURON_DFLASH_HYBRID_KV", "0") == "1":
+            return
+        if getattr(sched, "disable_hybrid_kv_cache_manager", None) is not True:
+            logger.info(
+                "DFlash with a sliding-window target: the hybrid KV cache manager "
+                "is turned off, so the draft layers share one KV-cache group "
+                "(VLLM_NEURON_DFLASH_HYBRID_KV=1 keeps it on)."
+            )
+            sched.disable_hybrid_kv_cache_manager = True
+
+    @classmethod
     def check_and_update_config(cls, vllm_config: "VllmConfig") -> None:
         """Configure vLLM for vLLM Neuron platform."""
         from vllm.config import WatermarkConfig
@@ -1719,6 +1749,8 @@ class NeuronPlatform(Platform):
         # EngineCore uses spawn and does not inherit class patches; its wrapper
         # reinstalls the getter before upstream can normalize DP state.
         patch_engine_core_for_neuron()
+
+        cls._default_dflash_single_kv_group(vllm_config)
 
         # EPD patch for VE SHM receive, no-op for non-EPD setups
         from vllm_neuron.vllm.patches.epd_shm_patch import apply_epd_shm_patch

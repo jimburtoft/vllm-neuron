@@ -177,7 +177,7 @@ def _is_component_dp_expert_marker(model_config: object) -> bool:
 
 # The DFlash draft architecture that the V2 runner serves. Candidate-head
 # drafts and other DFlash variants stay on V1.
-_V2_DFLASH_DRAFT_ARCHITECTURES = frozenset({"DFlashDraftModel"})
+_V2_DFLASH_DRAFT_ARCHITECTURES = frozenset({"DFlashDraftModel", "DFlash2DraftModel"})
 
 
 def has_moe_target(model_config: object, parallel_config: object) -> bool:
@@ -242,8 +242,9 @@ def _has_sliding_window(model_config: object) -> bool:
 def _v2_dflash_unsupported_features(vllm_config: object) -> list[str]:
     """Return the features of a DFlash configuration that V2 cannot serve yet.
 
-    The V2 DFlash path is validated with a dense full-attention target, one
-    engine per tensor-parallel group and an unpacked KV cache. Prefix caching
+    The V2 DFlash path serves dense, Mixture-of-Experts and sliding-window
+    targets with one engine per tensor-parallel group and an unpacked KV
+    cache. Prefix caching
     is served: the draft layers keep their KV in the KV-cache group of the
     target, so a cached block holds the draft KV of its positions as well.
 
@@ -268,10 +269,10 @@ def _v2_dflash_unsupported_features(vllm_config: object) -> list[str]:
         unsupported.append("DFlash with data parallelism")
     if _parallel_degree(parallel_config, "decode_context_parallel_size") > 1:
         unsupported.append("DFlash with decode context parallelism")
-    if has_moe_target(model_config, parallel_config):
-        unsupported.append("DFlash with a Mixture-of-Experts target")
-    if _has_sliding_window(model_config):
-        unsupported.append("DFlash with a sliding-window target")
+    # A Mixture-of-Experts or sliding-window target is served: the draft reads
+    # only the target's auxiliary hidden states and keeps its own layers in a
+    # full-attention KV-cache group (see get_kv_cache_spec of the V2 runner),
+    # and the target verify graph is the one EAGLE3 already uses.
     if getattr(vllm_config, "kv_transfer_config", None) is not None:
         unsupported.append("DFlash with KV transfer")
     if _neuron_config_dict(vllm_config).get("fp8_packed_kv"):

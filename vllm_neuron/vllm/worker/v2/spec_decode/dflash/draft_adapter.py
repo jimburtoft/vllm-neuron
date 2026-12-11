@@ -90,6 +90,12 @@ class NeuronDFlashDraftAdapter(torch.nn.Module):
         self.model = model
         self.block_len = model.config.block_size
         self.mask_token_id = model.config.mask_token_id
+        # Drafts the target verifies (K), at most block_len - 1. The query
+        # block keeps all block_len tokens, so its first K drafts are the same
+        # tokens as at full width.
+        self.num_drafts = int(
+            getattr(model, "num_speculative_tokens", None) or self.block_len - 1
+        )
 
     def _kv_caches(self) -> list[torch.Tensor]:
         """Return the K and V cache of every draft layer."""
@@ -132,20 +138,18 @@ class NeuronDFlashDraftAdapter(torch.nn.Module):
             KV-cache writes, to finish.
         """
         del rank, spec_num_draft
-        meta = next(iter(attn_metadata.values()))
+        # The draft layers can span several full-attention KV-cache groups.
+        # Each group has its own block table and slots, so every per-group
+        # quantity is built once per group and given to its layers.
+        group_metas: dict[int, dict] = {}
+        for m in attn_metadata.values():
+            group_metas.setdefault(m["kv_group"], m)
+        meta = next(iter(group_metas.values()))
         if linear_idx is None:
-            # The verify graph returns one slot tensor per cache group. The
-            # draft layers share one attention group.
-            slot_mapping = group_slot_mapping(slot_mappings_by_group, meta["kv_group"])
-            context_slots = verify_context_slots(slot_mapping, sampled_tokens)
             seq_lens = verify_seq_lens(positions, sampled_tokens)
             bonus = verify_bonus_tokens(sampled_tokens)
             row_valid = input_valid_mask
         else:
-            host_slots = meta["slot_mapping"].to(torch.int64)
-            context_slots = torch.where(
-                input_valid_mask, host_slots, torch.full_like(host_slots, NULL_BLOCK_ID)
-            )
             seq_lens = prefill_seq_lens(positions, sampling_positions)
             bonus = prefill_bonus_tokens(
                 token_store, linear_idx, positions, sampling_positions
@@ -154,33 +158,87 @@ class NeuronDFlashDraftAdapter(torch.nn.Module):
                 input_valid_mask, 0, sampling_positions.to(torch.int64)
             )
 
+        context_by_group: dict[int, torch.Tensor] = {}
+        for g, gm in group_metas.items():
+            if linear_idx is None:
+                # The verify graph returns one slot tensor per cache group.
+                slot_mapping = group_slot_mapping(slot_mappings_by_group, g)
+                context_by_group[g] = verify_context_slots(slot_mapping, sampled_tokens)
+            else:
+                host_slots = gm["slot_mapping"].to(torch.int64)
+                context_by_group[g] = torch.where(
+                    input_valid_mask,
+                    host_slots,
+                    torch.full_like(host_slots, NULL_BLOCK_ID),
+                )
+        layer_groups = [
+            attn_metadata[f"layers.{layer.self_attn.layer_idx}.self_attn"]["kv_group"]
+            for layer in self.model.model.layers
+        ]
+        context_slots = (
+            context_by_group[layer_groups[0]]
+            if len(group_metas) == 1
+            else [context_by_group[g] for g in layer_groups]
+        )
         self.model.write_context_kv(
             aux_hidden_states, positions.to(torch.int64), context_slots
         )
 
         num_rows = seq_lens.shape[0]
-        query_positions, query_slots = query_block_positions_and_slots(
-            seq_lens,
-            row_valid,
-            meta["block_table_tensor"],
-            meta["block_size"],
-            self.block_len,
-        )
+        query_slots_by_group: dict[int, torch.Tensor] = {}
+        query_positions = None
+        for g, gm in group_metas.items():
+            q_pos, q_slots = query_block_positions_and_slots(
+                seq_lens,
+                row_valid,
+                gm["block_table_tensor"],
+                gm["block_size"],
+                self.block_len,
+            )
+            if self.num_drafts < self.block_len - 1:
+                # The scheduler reserves slots only for K + 1 positions past the
+                # verify rows. The KV of the query offsets above K is never read
+                # again, so send those writes to the null slot.
+                offsets = torch.arange(
+                    self.block_len, dtype=torch.int64, device=q_slots.device
+                ).repeat(num_rows)
+                q_slots = torch.where(
+                    offsets <= self.num_drafts,
+                    q_slots,
+                    torch.full_like(q_slots, NULL_BLOCK_ID),
+                )
+            query_slots_by_group[g] = q_slots
+            query_positions = q_pos
         query_positions = query_positions + context_kv_fence(
             self._kv_caches(), seq_lens
         )
+        if len(group_metas) == 1:
+            draft_metadata = with_draft_slot_mapping(
+                attn_metadata, next(iter(query_slots_by_group.values()))
+            )
+        else:
+            replaced = {}
+            for g, gm in group_metas.items():
+                d = dict(gm)
+                d["slot_mapping"] = query_slots_by_group[g]
+                replaced[g] = d
+            draft_metadata = {
+                name: replaced[m["kv_group"]] for name, m in attn_metadata.items()
+            }
         input_ids = query_block_input_ids(
             bonus.to(token_store.dtype), self.mask_token_id, self.block_len
         )
         drafts, _ = self.model.propose_query_block(
             input_ids=input_ids,
             positions=query_positions,
-            attn_metadata=with_draft_slot_mapping(attn_metadata, query_slots),
+            attn_metadata=draft_metadata,
             draft_indices=query_block_draft_indices(
                 num_rows, self.block_len, seq_lens.device
             ),
         )
         drafts = drafts.reshape(num_rows, self.block_len - 1)
+        if self.num_drafts < self.block_len - 1:
+            drafts = drafts[:, : self.num_drafts].contiguous()
         new_draft_by_slot = write_drafts_by_slot(
             draft_by_slot, row_to_slot, slot_active_row, drafts
         )

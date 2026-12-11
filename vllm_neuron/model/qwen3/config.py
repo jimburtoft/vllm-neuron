@@ -98,6 +98,84 @@ class DFlashConfig(Qwen3Config):
     mask_token_id: int | None = 128002
     target_layer_ids: list[int] = field(default_factory=lambda: [1, 8, 15, 22, 29])
 
+    # Target hidden layout (set by the proposer from the target model).
+    # ``hidden_size`` is the target's padded hidden size; the draft checkpoint
+    # holds ``unpadded_hidden_size`` columns. ``target_hidden_pad_groups`` is
+    # the padding layout (1: tail pad; >1: deinterleaved, see
+    # ``llama3.eagle3_model.to_target_hidden_layout``).
+    unpadded_hidden_size: int | None = None
+    target_hidden_pad_groups: int = 1
+
+    # Per-layer attention of the draft block (see layer_attention).
+    layer_types: list[str] | None = None
+    sliding_window: int | None = None
+    dflash_config: dict | None = None
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.unpadded_hidden_size is None:
+            self.unpadded_hidden_size = self.hidden_size
+
+    @property
+    def hidden_is_padded(self) -> bool:
+        """Whether the draft runs at a padded hidden size (target padding)."""
+        return self.hidden_size != self.unpadded_hidden_size
+
+    def layer_attention(self, layer_idx: int) -> tuple[int | None, bool]:
+        """Return ``(sliding_window, causal)`` of draft layer ``layer_idx``.
+
+        Same rules as upstream vLLM ``_resolve_layer_attention``
+        (``qwen3_dflash.py``) and the Hugging Face DFlash reference:
+
+        * A ``sliding_attention`` layer attends to the context keys in
+          ``(p - sliding_window, p]`` of query position ``p`` and is causal
+          inside the draft block.
+        * A ``full_attention`` layer attends to all context keys and to the
+          full draft block (bidirectional).
+        * ``dflash_config.use_swa`` makes every layer sliding when
+          ``layer_types`` has no sliding layer. ``dflash_config.swa_window_size``
+          overrides ``sliding_window``. ``dflash_config.causal`` overrides the
+          causality of all layers.
+
+        Without ``layer_types`` and ``use_swa`` every layer is full and
+        non-causal (the earlier DFlash drafts).
+
+        Example:
+            >>> cfg = DFlashConfig(
+            ...     layer_types=["sliding_attention", "full_attention"],
+            ...     sliding_window=2048,
+            ... )
+            >>> cfg.layer_attention(0), cfg.layer_attention(1)
+            ((2048, True), (None, False))
+        """
+        dflash = self.dflash_config or {}
+        layer_types = self.layer_types
+        use_swa = bool(dflash.get("use_swa", False))
+        any_sliding = layer_types is not None and any(
+            t == "sliding_attention" for t in layer_types
+        )
+        if layer_types is None or (use_swa and not any_sliding):
+            is_sliding = use_swa
+        else:
+            is_sliding = layer_types[layer_idx] == "sliding_attention"
+
+        window = None
+        if is_sliding:
+            window = dflash.get("swa_window_size", self.sliding_window)
+            if window is None:
+                raise ValueError(
+                    "DFlash sliding attention needs a window size. Set "
+                    "dflash_config.swa_window_size or sliding_window."
+                )
+
+        causal = dflash.get("causal")
+        if causal is None:
+            causal = (
+                layer_types is not None
+                and layer_types[layer_idx] == "sliding_attention"
+            )
+        return window, bool(causal)
+
     @classmethod
     def from_configs(
         cls, hf_config: PretrainedConfig, neuron_config: NeuronConfig = None
@@ -124,4 +202,10 @@ class DFlashConfig(Qwen3Config):
             if key in nested:
                 config_dict[key] = nested[key]
 
+        # Keep the RoPE scaling of the draft (e.g. YaRN for the GPT-OSS
+        # drafts). Unsupported types raise in the draft's rotary embedding.
+        from vllm_neuron.model.rope_utils import SUPPORTED_ROPE_TYPES
+
+        config_dict = hoist_rope_parameters(config_dict, SUPPORTED_ROPE_TYPES)
+        config_dict.pop("rope_parameters", None)
         return super().from_configs(config_dict, neuron_config)

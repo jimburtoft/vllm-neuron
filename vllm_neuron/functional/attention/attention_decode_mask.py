@@ -236,6 +236,9 @@ def gen_attention_decode_mask(
     dcp_active_mask: Optional[Tensor] = None,
     is_causal: bool = True,
     kv_heads: int = 1,
+    use_kernel: bool = True,
+    single_overlay: bool = False,
+    out_dtype: torch.dtype = torch.float32,
 ) -> Tensor:
     """
     Generate an attention mask for token-generation (TKG).
@@ -269,6 +272,17 @@ def gen_attention_decode_mask(
                       ``False`` for bidirectional block attention.
         kv_heads:     KV heads of the decode KV cache on this rank. Must match
                       the cache the mask is used with.
+        use_kernel:   Set ``False`` to always build the mask with the PyTorch
+                      implementation (same values).
+        single_overlay: In the PyTorch implementation, write the ``s_active``
+                      active rows with one ``index_copy`` instead of one
+                      in-place row write per active token. The values are the
+                      same. In a traced graph, each row write becomes a
+                      ``select_scatter`` that copies the full mask.
+        out_dtype:    dtype of the mask of the PyTorch implementation. The
+                      values are 0 and 1 in any dtype. ``torch.uint8`` is the
+                      dtype that ``gen_mask_tkg_hbm`` gives and the decode
+                      kernel loads, at a quarter of the fp32 bytes.
 
     Returns:
         Tensor of shape [s_prior, bs, q_head, s_active] with values in {0, 1}.
@@ -290,7 +304,8 @@ def gen_attention_decode_mask(
         # when the kernel cannot run (can_run_kernel False: CPU without the NKI
         # simulator, or kernels disabled). The NKI-simulator lane runs the kernel.
         if (
-            s_active == 1
+            use_kernel
+            and s_active == 1
             and block_len > 0
             and _can_use_kernel(pos_ids, bs, s_active, s_prior)
         ):
@@ -372,7 +387,7 @@ def gen_attention_decode_mask(
     )
 
     # SWA + s_active > 1: NKI mask kernel now supports per-token start bounds.
-    if _can_use_kernel(pos_ids, bs, s_active, s_prior):
+    if use_kernel and _can_use_kernel(pos_ids, bs, s_active, s_prior):
         return _gen_mask_via_kernel(
             pos_ids,
             bs,
@@ -395,6 +410,8 @@ def gen_attention_decode_mask(
         block_len=block_len,
         active_mask=active_mask,
         kv_heads=kv_heads,
+        single_overlay=single_overlay,
+        out_dtype=out_dtype,
     )
 
 
@@ -631,6 +648,8 @@ def _torch_gen_attention_decode_mask_impl(
     block_len: int = 0,
     active_mask: Optional[Tensor] = None,
     kv_heads: int = 1,
+    single_overlay: bool = False,
+    out_dtype: torch.dtype = torch.float32,
 ) -> Tensor:
     """
     PyTorch reference implementation of attention mask generation for TKG.
@@ -660,6 +679,9 @@ def _torch_gen_attention_decode_mask_impl(
                      ``s_active`` sequence slots.  **Always required**.
         kv_heads:    KV heads of the decode KV cache. The s_prior layout follows
                      the decode kernel's folded geometry (``_resize_block_len``).
+        single_overlay: Write the active rows with one ``index_copy`` (same
+                     values as the per-row loop).
+        out_dtype:   dtype of the returned mask (values 0 and 1).
 
     Returns:
         Tensor of shape [s_prior, bs, q_head, s_active] with values in {0, 1}.
@@ -715,13 +737,25 @@ def _torch_gen_attention_decode_mask_impl(
         mask = torch.where(is_wrap, wrap, normal).to(dtype)
 
     # Broadcast across q_head: [s_prior, bs, 1, s_active] → full shape
-    mask = mask.expand(s_prior, bs, q_head, s_active).contiguous()
+    mask = mask.to(out_dtype).expand(s_prior, bs, q_head, s_active).contiguous()
 
     # Overlay active mask at the shuffled positions corresponding to the
     # last s_active sequential slots.
+    if single_overlay:
+        # _seq_pos_to_linear_idx of the last s_active positions, as tensor
+        # ops. The rows are all different, so one index_copy writes them all.
+        seq = torch.arange(s_active, device=device, dtype=torch.int64) + (
+            s_prior - s_active
+        )
+        fold_idx = seq // (P_MAX * block_len)
+        within = seq % (P_MAX * block_len)
+        rows = (fold_idx * block_len + within % block_len) * P_MAX + (
+            within // block_len
+        )
+        return mask.index_copy(0, rows, active_mask.to(mask.dtype))
     for k in range(s_active):
         seq_pos = s_prior - s_active + k
         lin_idx = _seq_pos_to_linear_idx(seq_pos, block_len)
-        mask[lin_idx, :, :, :] = active_mask[k, :, :, :]
+        mask[lin_idx, :, :, :] = active_mask[k, :, :, :].to(out_dtype)
 
     return mask

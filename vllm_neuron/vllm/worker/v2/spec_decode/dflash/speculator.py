@@ -22,6 +22,7 @@ from vllm_neuron.model.neuron_config import NeuronConfig, OnDeviceSamplingConfig
 from vllm_neuron.vllm.spec_decode.dflash import (
     dflash_aux_hidden_state_layers,
     dflash_checkpoint_block_size,
+    prepare_draft_hidden_layout,
     validate_dflash_config,
 )
 
@@ -40,8 +41,8 @@ class NeuronDFlashSpeculator(NeuronSpeculator):
     Args:
         vllm_config: Engine configuration with a DFlash ``speculative_config``.
         device: Device of the draft weights and graph.
-        num_spec_tokens: Draft positions ``K`` per row. Must equal the
-            checkpoint's ``block_size - 1``.
+        num_spec_tokens: Draft positions ``K`` per row, at most the
+            checkpoint's ``block_size - 1`` (the target verifies the first K).
 
     Attributes:
         kv_fill_only: Always ``False``: the DFlash draft graph has no
@@ -50,8 +51,7 @@ class NeuronDFlashSpeculator(NeuronSpeculator):
         layer_names: Attention layer names of the draft model.
 
     Raises:
-        AssertionError: If one step verifies more than 256 tokens.
-        ValueError: If ``num_spec_tokens`` does not match the checkpoint.
+        ValueError: If ``num_spec_tokens`` does not fit the checkpoint.
     """
 
     def __init__(
@@ -122,12 +122,6 @@ class NeuronDFlashSpeculator(NeuronSpeculator):
         from vllm_neuron.model.registry import get_models
 
         del target_model
-        if target_hidden_pad_groups != 1:
-            raise NotImplementedError(
-                f"The target deinterleaves its padded hidden dim into "
-                f"{target_hidden_pad_groups} groups, which the DFlash draft does "
-                f"not follow. Serve this target without DFlash speculation."
-            )
         arch = self.draft_model_config.architecture
         models = dict(get_models())
         if arch not in models:
@@ -136,10 +130,9 @@ class NeuronDFlashSpeculator(NeuronSpeculator):
                 f"model registry. Supported architectures: {sorted(models)}"
             )
         hf_config = self.draft_model_config.hf_config
-        if getattr(hf_config, "unpadded_hidden_size", None) is None:
-            hf_config.unpadded_hidden_size = hf_config.hidden_size
-        if target_hidden_size != hf_config.hidden_size:
-            hf_config.hidden_size = target_hidden_size
+        prepare_draft_hidden_layout(
+            hf_config, target_hidden_size, target_hidden_pad_groups
+        )
         # Drafts are greedy, independent of the request sampling parameters.
         neuron_config = NeuronConfig(
             on_device_sampling_config=OnDeviceSamplingConfig(all_greedy=True)

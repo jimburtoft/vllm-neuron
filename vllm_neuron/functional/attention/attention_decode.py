@@ -1437,6 +1437,15 @@ def _to_kernel_kv_mapping(
     return per_head_table, per_head_slots
 
 
+def _kernel_qk_norm_small_d_head() -> bool:
+    """Whether the installed attention_block_tkg supports Q/K RMSNorm at d_head < 128."""
+    try:
+        from nkilib.experimental.transformer import attention_block_tkg as _abt
+    except Exception:  # noqa: BLE001
+        return False
+    return bool(getattr(_abt, "SUPPORTS_QK_NORM_SMALL_D_HEAD", False))
+
+
 def _can_use_attention_block_kernel(
     X: Tensor,
     V_cache: Optional[Tensor],
@@ -1444,6 +1453,7 @@ def _can_use_attention_block_kernel(
     *,
     attention_dp: int = 1,
     dcp_size: int = 1,
+    qk_norm: bool = False,
 ) -> bool:
     """
     Check whether the NKI attention_block_tkg kernel can be used.
@@ -1486,6 +1496,13 @@ def _can_use_attention_block_kernel(
     d_head = V_cache.shape[-1]
 
     if d_head % 2 != 0:
+        return False
+
+    # The released kernel's Q/K RMSNorm (pre- or post-RoPE) asserts a full
+    # 128-partition tile ("partition dim must be 128"). A QK-normed head below
+    # 128 (e.g. the head_dim 64 DFlash drafts of GPT-OSS) needs an nkilib that
+    # sets SUPPORTS_QK_NORM_SMALL_D_HEAD; otherwise it takes the torch fallback.
+    if qk_norm and d_head % _PMAX != 0 and not _kernel_qk_norm_small_d_head():
         return False
 
     return True
@@ -1849,6 +1866,7 @@ def attention_decode(
         active_blocks_table=active_blocks_table,
         attention_dp=attention_dp,
         dcp_size=dcp_size,
+        qk_norm=bool(rmsnorm_QK_pre_rope_enabled or rmsnorm_QK_post_rope_enabled),
     )
 
     if can_use_kernel:

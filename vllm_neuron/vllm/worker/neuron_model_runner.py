@@ -5586,6 +5586,14 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         speculative_headroom = 2 * max_num_draft_tokens
         if self.is_dflash_spec and max_num_draft_tokens > 0:
             speculative_headroom += 2
+            # The DFlash query block keeps the checkpoint block_size B when k is
+            # less than B - 1: k + 1 target rows, then B query positions. At
+            # k = B - 1 this is the same value as above.
+            draft_block = getattr(self.drafter, "block_size", None)
+            if isinstance(draft_block, int):
+                speculative_headroom = max(
+                    speculative_headroom, max_num_draft_tokens + 1 + draft_block
+                )
         needed_seq = max_decode_ctx_len + max(1, speculative_headroom)
         return get_bucket_for_count(
             needed_seq,

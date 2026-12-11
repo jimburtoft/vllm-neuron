@@ -29,6 +29,25 @@ Net trade-off: DFlash swaps EAGLE3's recurrent decoder iterations for one wider,
 heavier block evaluation plus a KV-injection precompute. The balance is
 workload-dependent.
 
+## Supported drafts and targets
+
+The draft model is the Qwen3-architecture `DFlashDraftModel` (z-lab layout). Its configuration may use:
+
+| Draft feature | Config keys | Example drafts |
+|---|---|---|
+| Q/K/V/O attention bias | `attention_bias: true` | `z-lab/gpt-oss-20b-DFlash`, `z-lab/gpt-oss-120b-DFlash` |
+| Scaled RoPE: `yarn`, `llama3`, `linear` | `rope_scaling` or `rope_parameters` | gpt-oss drafts (YaRN). Other types raise at load. |
+| Sliding-window and causal draft layers | `layer_types`, `sliding_window`, `dflash_config.use_swa / swa_window_size / causal` | gemma-4, Qwen3.5/3.6, MiniMax drafts |
+| Any `head_dim` | `head_dim` | 64 for the gpt-oss drafts. A QK-normed head below 128 uses the decode-attention kernel when nkilib sets `SUPPORTS_QK_NORM_SMALL_D_HEAD`, else torch. |
+| DFlash 2 (`DFlash2DraftModel`) | `conv_*`, `selector_*` in `dflash_config` | grouped convolutions + candidate selector (greedy walk); `block_size` defaults to `K + 1` |
+
+The target may be dense, Mixture-of-Experts or sliding-window, and may pad its hidden size at the tail (GPT-OSS 2880 ->
+3072); the draft weights are zero-padded to the target's hidden size at load and its norms ignore the padding. A
+deinterleaved padded layout (MXFP4 GPT-OSS on trn3, `pad_groups > 1`) is followed by every draft weight. With a sliding-window target the plugin turns the
+hybrid KV cache manager off (one KV-cache group for the draft layers). `VLLM_NEURON_DFLASH_HYBRID_KV=1` keeps it on;
+the V2 runner then refuses the configuration, because a target whose full-attention layers the draft splits over
+several groups goes out of bounds in its verify graph on device. For GPT-OSS the split also gives less KV cache. 
+
 ## API Usage and Configuration
 
 ### Enabling DFlash Speculative Decoding
@@ -56,7 +75,7 @@ acceptance metrics, see the
 |----|----|----|
 | `method` | Yes | Must be `"dflash"`. |
 | `model` | Yes | Path or HuggingFace ID for the DFlash draft checkpoint. The checkpoint must be paired with the target model — it defines the target-layer mapping and relies on the target's vocabulary, token embedding, and LM head. |
-| `num_speculative_tokens` | Yes | Number of draft tokens to propose per step. Must equal the checkpoint's draft width, `block_size - 1`, because one block slot is reserved for the bonus token. For the reference checkpoint, `block_size = 10`, so this must be `9`. |
+| `num_speculative_tokens` | Yes | Number of draft tokens the target verifies per step, `K`. At most the checkpoint's draft width, `block_size - 1` (one block slot is the bonus token). A smaller `K` keeps the full trained query block and verifies only its first `K` drafts, which are the same tokens as at full width; it makes the verify step cheaper at high concurrency. For the reference checkpoint, `block_size = 10`, so `K` is 1 to 9. |
 
 ## Architecture
 
