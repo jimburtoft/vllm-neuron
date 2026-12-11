@@ -25,7 +25,7 @@ import torch.nn.functional as F
 
 from vllm_neuron.model.qwen3.config import DFlashConfig
 
-from .test_dflash_layer_attention import (  # noqa: F401  (fixture)
+from test.vllm_neuron.vllm.spec_decode.test_dflash_layer_attention import (  # noqa: F401  (fixture)
     _rms,
     _rot,
     single_rank_tp,
@@ -86,7 +86,7 @@ def _hf_rope(cfg, pos):
     return emb.cos() * af, emb.sin() * af
 
 
-def _ref_block(w, cfg, noise, ctx):
+def _ref_block(w, cfg, noise, ctx, masked=False):
     eps = cfg.rms_norm_eps
     nh, nkv, hd = cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim
     C, S = ctx.shape[0], noise.shape[0]
@@ -110,6 +110,16 @@ def _ref_block(w, cfg, noise, ctx):
         k = k.repeat_interleave(nh // nkv, dim=1)
         v = v.repeat_interleave(nh // nkv, dim=1)
         scores = torch.einsum("shd,thd->hst", q, k).float() * hd**-0.5
+        if masked:
+            window, causal = cfg.layer_attention(i)
+            pos = torch.arange(C + S, dtype=torch.float32)
+            qpos, kpos = pos[C:][:, None], pos[None, :]
+            allowed = torch.ones(S, C + S, dtype=torch.bool)
+            if causal:
+                allowed &= kpos <= qpos
+            if window is not None:
+                allowed &= kpos > qpos - window
+            scores = scores.masked_fill(~allowed, float("-inf"))
         probs = scores.softmax(-1)
         o = torch.einsum("hst,thd->shd", probs, v).reshape(S, nh * hd)
         h = res + F.linear(o, w[p + "self_attn.o_proj.weight"], b(p + "self_attn.o_proj.bias"))
@@ -119,6 +129,11 @@ def _ref_block(w, cfg, noise, ctx):
         u = F.linear(x, w[p + "mlp.up_proj.weight"])
         h = res + F.linear(F.silu(g) * u, w[p + "mlp.down_proj.weight"])
     return _rms(h, w["norm.weight"], eps)
+
+
+def _ref_block_attn(w, cfg, noise, ctx):
+    """The reference block with each layer's sliding window / causal mask."""
+    return _ref_block(w, cfg, noise, ctx, masked=True)
 
 
 def _weights(cfg, gen, H):
