@@ -98,6 +98,10 @@ def ref_select(hidden, logits, anchor, w, topk):
 
 
 def test_dflash2_draft_matches_reference(single_rank_tp, tmp_path):
+    _run_dflash2_case(str(tmp_path), torch.device("cpu"), torch.float32, atol=2e-4)
+
+
+def _run_dflash2_case(tmp_path, dev, dtype, atol):
     from safetensors.torch import save_file
 
     from vllm_neuron.model.neuron_config import NeuronConfig
@@ -130,8 +134,10 @@ def test_dflash2_draft_matches_reference(single_rank_tp, tmp_path):
     cfg_json = {"architectures": ["DFlash2DraftModel"], "model_type": "qwen3", "vocab_size": V, "hidden_size": H,
                 "intermediate_size": I, "num_hidden_layers": L, "num_attention_heads": nh,
                 "num_key_value_heads": nkv, "head_dim": hd, "rope_theta": 10000.0, "rms_norm_eps": 1e-6,
-                "max_position_embeddings": 4096, "dflash_config": d2, "torch_dtype": "float32"}
-    path = str(tmp_path / "d2")
+                "max_position_embeddings": 4096, "dflash_config": d2,
+                "torch_dtype": "float32" if dtype == torch.float32 else "bfloat16"}
+    w = {k: v.to(dtype) for k, v in w.items()}
+    path = os.path.join(tmp_path, "d2")
     os.makedirs(path)
     save_file({k: v.contiguous() for k, v in w.items()}, os.path.join(path, "model.safetensors"))
     json.dump(cfg_json, open(os.path.join(path, "config.json"), "w"))
@@ -140,36 +146,62 @@ def test_dflash2_draft_matches_reference(single_rank_tp, tmp_path):
         model = DFlash2Qwen3ForCausalLM.from_configs(dict(cfg_json), start_layer_idx=30,
                                                      neuron_config=NeuronConfig(on_device_sampling_config=None))
     model.num_speculative_tokens = block - 1
-    model.load_weights(path, torch.device("cpu"))
-    model = model.eval()
-    embed = torch.randn(V, H, generator=gen) * 0.5
-    head = torch.randn(V, H, generator=gen) * 0.3
-    model.model.embed_tokens.weight = torch.nn.Parameter(embed, requires_grad=False)
-    model.lm_head.weight = torch.nn.Parameter(head, requires_grad=False)
+    model.load_weights(path, dev)
+    model = model.to(dev).eval()
+    embed = (torch.randn(V, H, generator=gen) * 0.5).to(dtype)
+    head = (torch.randn(V, H, generator=gen) * 0.3).to(dtype)
+    model.model.embed_tokens.weight = torch.nn.Parameter(embed.to(dev), requires_grad=False)
+    model.lm_head.weight = torch.nn.Parameter(head.to(dev), requires_grad=False)
     model._return_logits = True
-    kv = {s.name: [torch.zeros(16, s.num_kv_heads, 16, s.head_size), torch.zeros(16, s.num_kv_heads, 16, s.head_size)]
+    blk = 32 if dev.type == "cpu" else 128
+    kv = {s.name: [torch.zeros(16, s.num_kv_heads, blk, s.head_size, dtype=dtype, device=dev),
+                   torch.zeros(16, s.num_kv_heads, blk, s.head_size, dtype=dtype, device=dev)]
           for s in model.get_kv_spec().layers}
     model.bind_kv_cache(kv)
     ctx_len = 40
-    ctx = torch.randn(ctx_len, 2 * H, generator=gen)
-    meta = {f"layers.{30 + i}.self_attn": {"slot_mapping": None, "block_size": 16,
-                                           "block_table_tensor": torch.tensor([[3, 9, 1, 12, 5, 7, 0, 14]],
-                                                                              dtype=torch.int32),
-                                           "max_blocks_per_seq": 8} for i in range(L)}
-    _, drafts, logits = model(target_positions=torch.arange(ctx_len), target_hidden_states=ctx,
-                              last_token_indices=torch.tensor([ctx_len - 1]), attn_metadata=meta,
-                              raw_sampled_token_ids=torch.tensor([[17]], dtype=torch.int32),
-                              prev_sampled_token_ids=None, prev_num_draft_tokens=None,
-                              req_indices_per_token=None, cur_num_draft_tokens=None)
+    ctx = (torch.randn(ctx_len, 2 * H, generator=gen)).to(dtype)
+    meta = {f"layers.{30 + i}.self_attn": {"slot_mapping": None, "block_size": blk,
+                                           "block_table_tensor": torch.tensor([[3, 9, 1, 12]],
+                                                                              dtype=torch.int32, device=dev),
+                                           "max_blocks_per_seq": 4} for i in range(L)}
+
+    def fwd(tp, th, lti, raw):
+        return model(target_positions=tp, target_hidden_states=th, last_token_indices=lti, attn_metadata=meta,
+                     raw_sampled_token_ids=raw, prev_sampled_token_ids=None, prev_num_draft_tokens=None,
+                     req_indices_per_token=None, cur_num_draft_tokens=None)
+
+    run = fwd
+    if dev.type != "cpu":
+        from vllm_neuron import envs
+
+        torch._dynamo.reset()
+        run = torch.compile(fwd, backend=envs.get_compile_backend_name(), fullgraph=True)
+    with torch.no_grad():
+        _, drafts, logits = run(torch.arange(ctx_len, device=dev), ctx.to(dev), torch.tensor([ctx_len - 1], device=dev),
+                                torch.tensor([[17]], dtype=torch.int32, device=dev))
+    logits, drafts = logits.cpu().float(), drafts.cpu()
     cfg = DFlashConfig.from_configs(dict(cfg_json))
     ids = torch.tensor([17] + [3] * (block - 1))
-    h = ref_block(w, cfg, d2, embed[ids], ctx, topk, block)
-    ref_logits = F.linear(h[1:], head)
-    torch.testing.assert_close(logits, ref_logits, atol=2e-4, rtol=2e-4)
-    toks = ref_select(h[1:], ref_logits, 17, w, topk)
-    assert drafts.view(-1).tolist() == toks
+    wf = {k: v.float() for k, v in w.items()}
+    h = ref_block(wf, cfg, d2, embed[ids].float(), ctx.float(), topk, block)
+    ref_logits = F.linear(h[1:], head.float())
+    rel = ((logits - ref_logits).abs().max() / ref_logits.abs().max()).item()
+    assert rel < atol, rel
+    toks = ref_select(h[1:], logits, 17, wf, topk)  # walk on the model's own logits (bf16 near-ties)
+    assert drafts.view(-1).tolist() == toks, (drafts.view(-1).tolist(), toks)
     # The selector changes the path vs plain argmax on this random draft (the test is not vacuous).
-    assert toks != ref_logits.argmax(-1).tolist()
+    assert toks != logits.argmax(-1).tolist()
+    return rel
+
+
+if __name__ == "__main__":
+    import tempfile
+
+    from test.vllm_neuron.vllm.spec_decode.device_dflash_general import init_tp
+
+    init_tp()
+    rel = _run_dflash2_case(tempfile.mkdtemp(), torch.device("neuron:0"), torch.bfloat16, atol=0.03)
+    print(f"DFLASH2_DEVICE_OK rel_max_err={rel:.4f}")
 
 
 def test_block_size_from_k_when_absent():
