@@ -429,9 +429,12 @@ def test_attention_kernel_gate_qk_norm_head_dim():
     v128 = torch.zeros(4, 2, 16, 128)
     table = torch.zeros(1, 4, dtype=torch.int32)
     with mock.patch.object(ad, "can_run_kernel", return_value=True):
-        assert ad._can_use_attention_block_kernel(X, v64, table) is True
-        assert ad._can_use_attention_block_kernel(X, v64, table, qk_norm=True) is False
-        assert ad._can_use_attention_block_kernel(X, v128, table, qk_norm=True) is True
+        with mock.patch.object(ad, "_kernel_qk_norm_small_d_head", return_value=False):
+            assert ad._can_use_attention_block_kernel(X, v64, table) is True
+            assert ad._can_use_attention_block_kernel(X, v64, table, qk_norm=True) is False
+            assert ad._can_use_attention_block_kernel(X, v128, table, qk_norm=True) is True
+        with mock.patch.object(ad, "_kernel_qk_norm_small_d_head", return_value=True):
+            assert ad._can_use_attention_block_kernel(X, v64, table, qk_norm=True) is True
 
 
 def test_dflash_sliding_target_defaults_to_one_kv_group(monkeypatch):
