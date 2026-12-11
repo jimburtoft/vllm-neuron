@@ -22,8 +22,13 @@ export VLLM_NEURON_SOV_TRANSCRIBE_ENCODER_DMAJOR=1 VLLM_NEURON_GEMMA4_PREFILL_RO
 ENC='{"encoder_graph_shapes": [[375, 1], [375, 2], [375, 4], [375, 8], [375, 20]], "tp_size": 4, "dp_size": 1}'
 NC='"quantization": "bf16", "num_batched_tokens_buckets": [512, 1024, 2048, 4096, 8192], "on_device_sampling_config": {"all_greedy": true}, "max_logprobs": 0'
 if [ "$MODE" = latency ]; then
-  # Verify width: 15 drafts, 7 from 2279 prompt tokens (3 min of audio)
+  # Verify width: 15 drafts, 7 from 2279 prompt tokens (3 min of audio), 5 from 3029 (4 min) when STABLE_H2D is on
   export VLLM_NEURON_DFLASH_LONG_PROMPT_TOKENS=2279 VLLM_NEURON_DFLASH_LONG_VERIFY_TOKENS=7
+  if [ "${STABLE_H2D:-1}" = 1 ]; then
+    # Fixed device addresses for the per-step inputs and small outputs, so the runtime keeps its DMA rings
+    # cached instead of rebuilding them each step; needs the persistent draft-feature buffer
+    export VLLM_NEURON_STABLE_H2D=1 VLLM_NEURON_AUX_HIDDEN_BUF=1 VLLM_NEURON_DFLASH_VERIFY_TIERS=3029:5
+  fi
   export VLLM_NEURON_GEMMA4_MOE_DEDUP_KMAJOR=1
   # 16-draft verify steps unroll 40 expert slots instead of 88 (the 7-draft steps keep 88)
   export VLLM_NEURON_GEMMA4_MOE_DEDUP_SLOTS_WIDE=40 VLLM_NEURON_GEMMA4_MOE_DEDUP_SLOTS_WIDE_MIN_ROWS=16
@@ -53,6 +58,7 @@ elif [ "$MODE" = throughput ]; then
   export VLLM_NEURON_GEMMA4_MOE_EPILOGUE_KERNEL=1 VLLM_NEURON_GEMMA4_ATTN_EPILOGUE_KERNEL=1
   # DFlash: persistent draft-feature buffer, window-trimmed sliding draft layers, LM head on verified rows only
   export VLLM_NEURON_AUX_HIDDEN_BUF=1 VLLM_NEURON_DFLASH_SWA_TRIM=1 VLLM_NEURON_DFLASH_TRIM_HEAD=1
+  [ "${STABLE_H2D:-0}" = 1 ] && export VLLM_NEURON_STABLE_H2D=1
   # FP8 expert weights (precision change): FP8 x FP8 double_row decode, FP8 item-loop prefill. The freed HBM holds 64 sequences.
   export VLLM_NEURON_GEMMA4_MOE_FP8=1 VLLM_NEURON_GEMMA4_MOE_X_FP8=1 VLLM_NEURON_GEMMA4_MOE_PREFILL=itemloop
   export VLLM_NEURON_GEMMA4_MOE_ITEMLOOP_MAX_TOKENS=8192 VLLM_NEURON_GEMMA4_MOE_ITEMLOOP_SLOTS=64 VLLM_NEURON_GEMMA4_MOE_ITEMLOOP_SLOTS_MAX_TOKENS=512
