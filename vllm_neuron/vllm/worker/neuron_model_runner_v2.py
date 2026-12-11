@@ -2661,15 +2661,19 @@ class NeuronModelRunnerV2:
         # group.
         if self._speculator is not None:
             draft_groups = {group_of_layer[n] for n in self._speculator.layer_names}
-            multi_group_ok = getattr(self._speculator, "supports_multi_group", False)
-            if any(group_sliding_windows[g] is not None for g in draft_groups) or (
-                len(draft_groups) != 1 and not multi_group_ok
-            ):
+            if len(draft_groups) != 1 or group_sliding_windows[next(iter(draft_groups))] is not None:
+                # The draft model reads each layer's own table (CPU- and device-tested
+                # at the draft level), but a target whose full-attention layers are
+                # split over several groups by the draft goes out of bounds in its
+                # verify graph on device. A DFlash draft with a sliding-window target
+                # therefore runs with the hybrid KV cache manager off (the platform
+                # default; one KV-cache group).
                 raise NotImplementedError(
-                    "V2 speculative decoding needs every draft layer in "
-                    "full-attention KV cache groups (one group for EAGLE); got "
-                    f"groups {draft_groups} with sliding windows "
-                    f"{group_sliding_windows}"
+                    "V2 speculative decoding needs every draft layer in one "
+                    f"full-attention KV cache group; got groups {draft_groups} with "
+                    f"sliding windows {group_sliding_windows}. Remove "
+                    "VLLM_NEURON_DFLASH_HYBRID_KV=1 or pass "
+                    "--disable-hybrid-kv-cache-manager."
                 )
 
         # per-layer page footprint must equal the tensor's block stride; config.num_blocks

@@ -38,6 +38,7 @@ CASES = [
     ("llama3_hd128", 128, [FULL, FULL], None, False, LLAMA3, None, 3),
     ("linear_hd64", 64, [FULL, FULL], None, False, LINEAR, None, 3),
     ("swa_hd64_bias", 64, [SWA, FULL], 96, True, YARN, None, 3),
+    ("gptoss_two_kv_groups", 64, [FULL, FULL, FULL, FULL], None, True, YARN, (192, 256, 1), 3),
 ]
 
 
@@ -147,10 +148,13 @@ def run_case(name, hd, layer_types, window, bias, rope, padded, K):
     ctx_len = 300
     ctx = (torch.randn(ctx_len, 2 * H, generator=gen)).to(torch.bfloat16)
     ctx_in = torch.cat([lay(c) for c in torch.split(ctx, H, 1)], 1) if padded else ctx
-    per_layer = {"slot_mapping": None, "block_size": kv_block,
-                 "block_table_tensor": torch.tensor([[5, 2, 7, 1]], dtype=torch.int32, device=dev),
-                 "max_blocks_per_seq": max_blocks}
-    meta = {f"layers.{30 + i}.self_attn": per_layer for i in range(L)}
+    tables = [[5, 2, 7, 1]]
+    if "two_kv_groups" in name:
+        tables.append([3, 6, 4, 0])  # a second group: its own blocks, layers alternate
+    metas = [{"slot_mapping": None, "block_size": kv_block, "kv_group": g,
+              "block_table_tensor": torch.tensor([t], dtype=torch.int32, device=dev),
+              "max_blocks_per_seq": max_blocks} for g, t in enumerate(tables)]
+    meta = {f"layers.{30 + i}.self_attn": metas[i % len(metas)] for i in range(L)}
 
     def fwd(target_positions, target_hidden_states, last_token_indices, raw):
         return model(target_positions=target_positions, target_hidden_states=target_hidden_states,

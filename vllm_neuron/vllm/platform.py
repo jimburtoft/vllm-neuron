@@ -1672,10 +1672,11 @@ class NeuronPlatform(Platform):
 
         With the hybrid KV cache manager, a sliding-window target splits its
         full-attention layers and the draft layers over several KV-cache
-        groups. The draft graph over several groups is correct on CPU but goes
-        out of bounds on device (decode warmup, ``scatter/gather ...
-        out-of-bound access``). One group (the hybrid manager off) serves.
-        Turn the hybrid manager off unless the caller set it explicitly.
+        groups. The target verify graph then goes out of bounds on device
+        (``scatter/gather ... out-of-bound access``), and for GPT-OSS the split
+        also gives less KV cache (93x vs 106x full-length requests). One group
+        (the hybrid manager off) serves. Turn the hybrid manager off unless the
+        caller set it explicitly; the V2 runner refuses a split draft.
         """
         spec = getattr(vllm_config, "speculative_config", None)
         sched = getattr(vllm_config, "scheduler_config", None)

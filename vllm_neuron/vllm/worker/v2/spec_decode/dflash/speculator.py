@@ -67,9 +67,6 @@ class NeuronDFlashSpeculator(NeuronSpeculator):
         self.draft_model_config = spec.draft_model_config
         self.draft_model_path = spec.model
         self.kv_fill_only = False
-        # The draft layers may span several full-attention KV-cache groups;
-        # the draft graph reads each layer's own block table and slots.
-        self.supports_multi_group = True
         hf_config = self.draft_model_config.hf_config
         validate_dflash_config(
             num_spec_tokens, vllm_config.scheduler_config.max_num_seqs, hf_config
