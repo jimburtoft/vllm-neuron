@@ -1233,8 +1233,8 @@ class LlamaAttention(nn.Module):
                 )
 
             if tokens <= _NATIVE_PREFILL_ATTN_MAX_T:
-                # Short prefill buckets: plain torch attention (process-improvement
-                # 023 option 5: the attention_cte fixed cost dominates at T <= 512).
+                # Short prefill buckets: plain torch attention (the attention_cte
+                # fixed cost dominates at T <= 512; measured slower end to end).
                 attn_output = _native_prefill_attention(
                     q_flash, k_flash, v_flash, self.scaling,
                     bounds.get("bound_min"), bounds.get("bound_max"),
