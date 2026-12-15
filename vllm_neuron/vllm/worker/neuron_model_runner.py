@@ -7677,9 +7677,19 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                             self._deferred_async_outputs.append(pending)
                         self._batch_composition_changed = True
                         self._transition_bonus_tensor = None
-                    elif self._deferred_decode_sync:
+                    elif (
+                        self._deferred_decode_sync
+                        and not (
+                            self._use_async_reorder()
+                            and not has_resumed_request
+                            and not self._drained_outputs_this_step
+                        )
+                    ):
                         # Build the decode inputs first; sync after prep and set
-                        # the decode rows' tokens with the fixup.
+                        # the decode rows' tokens with the fixup. With the in-graph
+                        # reorder on, a plain decode->decode change with no drained
+                        # deferred output takes the reorder branch below instead
+                        # (no sync at all).
                         self._batch_composition_changed = True
                         self._transition_bonus_tensor = None
                     elif self._use_async_reorder() and not has_resumed_request:

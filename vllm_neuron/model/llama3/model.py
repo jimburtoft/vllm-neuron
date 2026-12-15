@@ -403,6 +403,71 @@ class Fp8RowColumnParallelLinear(nn.Module):
         return out * self.weight_scale
 
 
+def _k_bias_drop_spec(config, head_dim: int):
+    """Channels of one K head whose bias may be dropped (``VLLM_NEURON_K_BIAS_DROP``).
+
+    Off by default. ``VLLM_NEURON_K_BIAS_DROP=<thr>`` drops every K-bias entry with
+    ``|b| > thr``, optionally only in RoPE channels whose rotation over
+    ``max_position_embeddings`` stays below ``VLLM_NEURON_K_BIAS_DROP_MAX_ANGLE`` rad
+    [no limit]. In a slowly rotating channel the rotated bias is nearly the same vector
+    for every key, so its score term ``q . R(p) b`` is close to a per-query constant,
+    which the softmax removes. The large Qwen2 / Qwen2.5 K biases (|b| up to 414) sit in these channels.
+    With them dropped, K fits the FP8 KV range. BF16 numerics change slightly too, so
+    gate on accuracy.
+
+    Returns ``(per-channel bool list [head_dim], thr)``, or None when off.
+    """
+    thr = os.environ.get("VLLM_NEURON_K_BIAS_DROP", "")
+    if not thr:
+        return None
+    max_angle = float(os.environ.get("VLLM_NEURON_K_BIAS_DROP_MAX_ANGLE", "inf"))
+    theta = float(getattr(config, "rope_theta", 10000.0))
+    max_pos = float(getattr(config, "max_position_embeddings", 4096))
+    half = head_dim // 2
+    # Plain Python (not a tensor): __init__ can run under a meta-device context.
+    chan = [max_pos * theta ** (-2.0 * (c % half) / head_dim) < max_angle for c in range(head_dim)]
+    return chan, float(thr)
+
+
+def _drop_k_bias(k_bias: torch.Tensor, drop, layer_idx: int) -> torch.Tensor:
+    """Zero the droppable K-bias entries of one rank's K-bias slice (all its heads)."""
+    chan, thr = drop
+    hd = len(chan)
+    kb = k_bias.clone().reshape(-1, hd)
+    m = (kb.abs().float() > thr) & torch.tensor(chan, dtype=torch.bool, device=kb.device).view(1, -1)
+    if bool(m.any()):
+        logger.info(
+            "K bias drop: layer %d zeroes %d entries (max |b| %.1f -> %.1f)",
+            layer_idx, int(m.sum()), float(kb.abs().max()),
+            float(kb.masked_fill(m, 0).abs().max()),
+        )
+    return kb.masked_fill(m, 0).reshape(-1)
+
+
+# Prefill buckets with T <= this use plain torch attention instead of attention_cte
+# (``VLLM_NEURON_NATIVE_PREFILL_ATTN_MAX_T``, default 0 = off). Graph-changing.
+_NATIVE_PREFILL_ATTN_MAX_T = int(os.environ.get("VLLM_NEURON_NATIVE_PREFILL_ATTN_MAX_T", "0"))
+
+
+def _native_prefill_attention(q, k, v, scale, bound_min=None, bound_max=None):
+    """Causal (or packed block-diagonal) attention in torch ops, attention_cte layouts.
+
+    q, k: [Nh, D, T] (tp_q=False / tp_k=False), v: [Nh, T, D]. bound_min / bound_max:
+    [Nh, T, 1] per-query [start, end) KV range for packed prefill, else None (causal).
+    Returns [Nh, D, T] like ``NF.flash_attention(..., tp_out=True)``.
+    """
+    T = q.shape[2]
+    s = torch.matmul(q.transpose(1, 2), k).float() * scale  # [Nh, T, T]
+    col = torch.arange(T, device=q.device).view(1, 1, T)
+    row = torch.arange(T, device=q.device).view(1, T, 1)
+    allowed = col <= row
+    if bound_min is not None:
+        allowed = allowed & (col >= bound_min.to(col.dtype)) & (col < bound_max.to(col.dtype))
+    s = s.masked_fill(~allowed, -30000.0)
+    p = torch.softmax(s, dim=-1).to(v.dtype)
+    return torch.matmul(p, v).transpose(1, 2)  # [Nh, D, T]
+
+
 def _fp8_row_mlp() -> bool:
     """Return whether the BF16 llama3 MLP self-quantizes to FP8 ROW at load.
 
@@ -724,6 +789,7 @@ class LlamaAttention(nn.Module):
         # <-- MODEL-SPECIFIC: optional Q/K/V bias (Qwen2), fused like the weight
         # and stored 2-D [1, qkv_size] as the decode megakernel requires.
         self.qkv_proj_bias = None
+        self._k_bias_drop = _k_bias_drop_spec(config, self.head_dim)
         if getattr(config, "attention_bias", False):
             if self.fp8_row or self.attention_dp_size > 1 or self.dcp_size > 1:
                 raise NotImplementedError(
@@ -794,14 +860,18 @@ class LlamaAttention(nn.Module):
         """Shard the 1-D Q/K/V biases like the fused weight and concat to [1, qkv]."""
         q_size, kv_size = self.q_size, self.kv_size
         replicas = self.num_kv_replicas
+        drop = self._k_bias_drop
 
         def transform(slices, rank):
             assert len(slices) == 3, "qkv bias loader expects [q, k, v] slices"
             r = rank % self.world_size
             kv_r = r // replicas
+            k_bias = slices[1][kv_r * kv_size : (kv_r + 1) * kv_size]
+            if drop is not None:
+                k_bias = _drop_k_bias(k_bias, drop, self.layer_idx)
             parts = [
                 slices[0][r * q_size : (r + 1) * q_size],
-                slices[1][kv_r * kv_size : (kv_r + 1) * kv_size],
+                k_bias,
                 slices[2][kv_r * kv_size : (kv_r + 1) * kv_size],
             ]
             return torch.cat(parts, dim=0).unsqueeze(0)
@@ -1150,16 +1220,24 @@ class LlamaAttention(nn.Module):
                     bound_max=bmax.view(1, tokens, 1).expand(nh, tokens, 1).contiguous(),
                 )
 
-            attn_output = NF.flash_attention(
-                q_flash,
-                k_flash,
-                v_flash,
-                scale=self.scaling,
-                tp_q=False,
-                tp_out=True,
-                allow_vector_exp=False,
-                **bounds,
-            )  # [Nh, Dh, T]
+            if tokens <= _NATIVE_PREFILL_ATTN_MAX_T:
+                # Short prefill buckets: plain torch attention (process-improvement
+                # 023 option 5: the attention_cte fixed cost dominates at T <= 512).
+                attn_output = _native_prefill_attention(
+                    q_flash, k_flash, v_flash, self.scaling,
+                    bounds.get("bound_min"), bounds.get("bound_max"),
+                )
+            else:
+                attn_output = NF.flash_attention(
+                    q_flash,
+                    k_flash,
+                    v_flash,
+                    scale=self.scaling,
+                    tp_q=False,
+                    tp_out=True,
+                    allow_vector_exp=False,
+                    **bounds,
+                )  # [Nh, Dh, T]
 
         # ── Step 5: Output Projection ────────────────────────────────────
         attn_output = attn_output.unsqueeze(0)  # [1, Nh, Dh, T]
@@ -2214,6 +2292,18 @@ class LlamaModel(nn.Module):
 # =============================================================================
 
 
+def _llama3_async_reorder() -> bool:
+    """In-graph async reorder for the llama3 decode graph (default off).
+
+    ``VLLM_NEURON_LLAMA3_ASYNC_REORDER=1`` makes the model consume the runner's
+    reorder arguments (the GPT-OSS block), so a decode step after a batch
+    composition change assembles its input_ids on the device instead of reading
+    the previous step's samples back to the host. It changes the decode graphs
+    (three extra inputs), so it needs a new compile.
+    """
+    return os.environ.get("VLLM_NEURON_LLAMA3_ASYNC_REORDER", "0") == "1"
+
+
 @async_speculative_decoding
 class LlamaForCausalLM(nn.Module, SupportsEagle3):
     """Llama model with language modeling head.
@@ -2223,6 +2313,10 @@ class LlamaForCausalLM(nn.Module, SupportsEagle3):
     <-- MODEL-SPECIFIC: Llama-3.2-1B uses tied embeddings (lm_head shares
     weights with the embedding layer).
     """
+
+    # Opt in to the runner's in-graph async reorder only behind the flag (read at
+    # import time, like the other llama3 graph flags).
+    supports_async_reorder = _llama3_async_reorder()
 
     def __init__(self, config: LlamaConfig):
         super().__init__()
@@ -2350,6 +2444,30 @@ class LlamaForCausalLM(nn.Module, SupportsEagle3):
         if is_prefill and ((T <= self.world_size) or (T % self.world_size != 0)):
             raise ValueError(
                 f"Prompt Length ({T}) must be > world_size ({self.world_size}) for SP."
+            )
+
+        # Assemble the decode input_ids on the device.
+        #
+        # The runner gives the device future of the previous step, plus a permutation and a
+        # mask that it builds on the host from the request ids. A request that continues takes
+        # the reordered future. A new request, a resumed request, a row that still prefills,
+        # and a padded slot take the host input_ids. The host therefore does not read the
+        # sampled tokens of the previous step back.
+        #
+        # The arguments are absent on a step that does not use the reorder, and this block is
+        # then a no-op. Remove all three arguments in every case, so a later consumer of
+        # ``**kwargs`` never sees a partial set.
+        #
+        # Keep this block identical in every model that declares supports_async_reorder.
+        # test_async_reorder.py compares them and fails on a divergence.
+        async_reorder_perm = kwargs.pop("async_reorder_perm", None)
+        async_reorder_future = kwargs.pop("async_reorder_future", None)
+        async_reorder_mask = kwargs.pop("async_reorder_mask", None)
+        if async_reorder_perm is not None:
+            input_ids = torch.where(
+                async_reorder_mask,
+                input_ids,
+                torch.index_select(async_reorder_future, 0, async_reorder_perm),
             )
 
         hidden_states, aux_hidden_states = self.model(
