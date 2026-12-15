@@ -34,7 +34,7 @@ from vllm_neuron.functional.attention.attention_decode import (
     _unswizzle_packed_k,
     packed_fp8_viable_for_bucket,
 )
-from vllm_neuron.model.kv_cache import KVSpec, LayerSpec
+from vllm_neuron.model.kv_cache import KVSpec, LayerSpec, scatter_packed_k_by_position
 from vllm_neuron.model.qwen3_vl.utils.decode_kv import build_per_head_block_table
 from vllm_neuron.parallel.neuron_parallel_state import shard_select
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
@@ -447,6 +447,13 @@ def _drop_k_bias(k_bias: torch.Tensor, drop, layer_idx: int) -> torch.Tensor:
 # Prefill buckets with T <= this use plain torch attention instead of attention_cte
 # (``VLLM_NEURON_NATIVE_PREFILL_ATTN_MAX_T``, default 0 = off). Graph-changing.
 _NATIVE_PREFILL_ATTN_MAX_T = int(os.environ.get("VLLM_NEURON_NATIVE_PREFILL_ATTN_MAX_T", "0"))
+
+# Full-prefill packed FP8 K write by cache position (``VLLM_NEURON_LLAMA3_PACKED_K_BY_POSITION=1``,
+# default off). The default path unswizzles, scatters and reswizzles the WHOLE packed K cache in
+# every layer of every prefill step, which costs ~2x the K cache in HBM traffic per layer. The
+# by-position write (kv_cache.scatter_packed_k_by_position) writes only the new token pairs and
+# needs each prompt to start at a block boundary, which holds without prefix caching. Graph-changing.
+_PACKED_K_BY_POSITION = os.environ.get("VLLM_NEURON_LLAMA3_PACKED_K_BY_POSITION", "0") == "1"
 
 
 def _native_prefill_attention(q, k, v, scale, bound_min=None, bound_max=None):
@@ -1018,7 +1025,12 @@ class LlamaAttention(nn.Module):
             index = (blk_idx.repeat(nkh), h_idx, pos_idx.repeat(nkh))
             # V is never packed → scatters directly.
             self.v_cache.index_put_(index, v_f)
-            if self.fp8_packed:
+            if self.fp8_packed and _PACKED_K_BY_POSITION:
+                # Write only the new token pairs, partner lane from k_f (no
+                # whole-cache round trip). Needs every prompt to start at a block
+                # boundary: true for the full-prefill path (no prefix caching).
+                scatter_packed_k_by_position(self.k_cache, k_f, slot_map, block_size)
+            elif self.fp8_packed:
                 # Packed K cache [blocks, Nkh, block_size // 2, Dh, 2]: the
                 # swizzle interleaves adjacent token positions into the trailing
                 # size-2 dim, so a per-token scatter isn't expressible directly.
