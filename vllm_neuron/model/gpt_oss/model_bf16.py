@@ -174,6 +174,22 @@ def _gptoss_gu_major_default() -> bool:
 _GPTOSS_GU_MAJOR = _gptoss_gu_major_default()
 
 
+def _nkilib_bf16_row_scale() -> bool:
+    """True when the installed nkilib all-expert MoE accepts bf16 ROW scales (SUPPORTS_BF16_ROW_SCALE).
+
+    The weights-moving all-expert kernel (NKILIB_MOE_WM=on/auto) replicates the per-channel scales over the
+    tokens, so bf16 scales (exact for power-of-two scales) halve those bytes. GPTOSS_MOE_BF16_SCALE=0 turns
+    it off.
+    """
+    if os.environ.get("GPTOSS_MOE_BF16_SCALE", "1") == "0":
+        return False
+    try:
+        from nkilib.core.moe.moe_tkg import all_expert_wm_impl as _wm
+    except Exception:
+        return False
+    return bool(getattr(_wm, "SUPPORTS_BF16_ROW_SCALE", False))
+
+
 def _gptoss_prefill_reads_gu_major() -> bool:
     """True if the installed bwmm_shard_on_I accepts gate/up weights as [E, 2, H, I]."""
     try:
@@ -1464,17 +1480,23 @@ class GptOssExperts(nn.Module):
     def _prefill_down_weight(self) -> torch.Tensor:
         return getattr(self, "down_proj_weight_bf16", self.down_proj_weight)
 
-    def _gate_up_scale_tkg(self) -> torch.Tensor:
-        """[E,1,2I] -> [E,2,I] for moe_tkg. Derived from the stored tensor, not a constant."""
+    def _gate_up_scale_tkg(self, bf16: bool = False) -> torch.Tensor:
+        """[E,1,2I] -> [E,2,I] for moe_tkg. Derived from the stored tensor, not a constant.
+
+        With ``bf16`` the power-of-two scales are cast to bf16, which is exact and halves the
+        scale bytes the weights-moving all-expert kernel replicates over the tokens.
+        """
         s = self.gate_up_proj_scale
         E = s.shape[0]
         two_i = s.shape[-1]
-        return s.reshape(E, 2, two_i // 2)
+        s = s.reshape(E, 2, two_i // 2)
+        return s.to(torch.bfloat16) if bf16 else s
 
-    def _down_scale_tkg(self) -> torch.Tensor:
-        """[E,1,H] -> [E,H] for moe_tkg."""
+    def _down_scale_tkg(self, bf16: bool = False) -> torch.Tensor:
+        """[E,1,H] -> [E,H] for moe_tkg (bf16: see ``_gate_up_scale_tkg``)."""
         s = self.down_proj_scale
-        return s.reshape(s.shape[0], s.shape[-1])
+        s = s.reshape(s.shape[0], s.shape[-1])
+        return s.to(torch.bfloat16) if bf16 else s
 
     def _ep_rank_id(self, rank: torch.Tensor):
         """Return the ``[[ep_rank]]`` int32 kernel input as a runtime tensor.
@@ -1513,6 +1535,9 @@ class GptOssExperts(nn.Module):
         rank_id = None
         if use_all_experts:
             rank_id = self._ep_rank_id(rank)
+        # The weights-moving all-expert kernel replicates the ROW scales over the tokens; bf16
+        # (exact for the power-of-two scales) halves those bytes. Only when nkilib supports it.
+        _bf16_scales = use_all_experts and _nkilib_bf16_row_scale()
 
         return NF.moe_block_tkg(
             inp=hidden_states.unsqueeze(0),
@@ -1538,10 +1563,10 @@ class GptOssExperts(nn.Module):
             # FP8: scales are stored as [E,1,2I] / [E,1,H]; moe_tkg takes gate_up [E,2,I]
             # and down [E,H]. Shapes are derived from the stored scale tensors.
             expert_gate_up_weights_scale=(
-                self._gate_up_scale_tkg() if self.fp8_experts else None
+                self._gate_up_scale_tkg(bf16=_bf16_scales) if self.fp8_experts else None
             ),
             expert_down_weights_scale=(
-                self._down_scale_tkg() if self.fp8_experts else None
+                self._down_scale_tkg(bf16=_bf16_scales) if self.fp8_experts else None
             ),
             rank_id=rank_id,
             top_k=self.num_experts_per_token,
