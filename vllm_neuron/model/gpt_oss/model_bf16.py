@@ -183,6 +183,9 @@ def _nkilib_bf16_row_scale() -> bool:
     """
     if os.environ.get("GPTOSS_MOE_BF16_SCALE", "1") == "0":
         return False
+    # Only the weights-moving kernel benefits; the static all-expert path is slower with bf16 scales.
+    if os.environ.get("NKILIB_MOE_WM", "off") == "off":
+        return False
     try:
         from nkilib.core.moe.moe_tkg import all_expert_wm_impl as _wm
     except Exception:
