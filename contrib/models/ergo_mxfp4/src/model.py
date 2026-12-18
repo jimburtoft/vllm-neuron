@@ -1646,7 +1646,44 @@ class ErgoForCausalLM(Gemma3ForCausalLM):
 
     @classmethod
     def from_configs(cls, hf_config: PretrainedConfig, neuron_config: NeuronConfig | None = None, **kwargs):
+        cls._validate_prefill_config()
         return cls(ErgoConfig.from_configs(hf_config, neuron_config))
+
+    @staticmethod
+    def _validate_prefill_config() -> None:
+        """Reject a chunked prefill that would run without segmented prefill.
+
+        Without segmented prefill a prefill step attends only to its own tokens, so a prompt that prefills in more
+        than one step would silently ignore its earlier steps. vllm-neuron turns segmented prefill off for an FP8
+        KV cache without the packed layout (the segmented kernel cannot read an unpacked FP8 K cache), so with
+        ``--kv-cache-dtype fp8`` every prompt must prefill in one step (``max_num_batched_tokens >=
+        max_model_len``)."""
+        try:
+            from vllm.config import get_current_vllm_config_or_none
+
+            from vllm_neuron.utils.bucket_utils import segmented_prefill_enabled
+        except ImportError:  # pragma: no cover - older plugin
+            return
+        vc = get_current_vllm_config_or_none()
+        if vc is None or vc.model_config is None:
+            return  # unit tests without a vLLM config
+        budget = vc.scheduler_config.max_num_batched_tokens
+        mml = vc.model_config.max_model_len
+        if budget >= mml:
+            return
+        nc = (vc.additional_config or {}).get("neuron_config") or {}
+        cache_dtype = vc.cache_config.cache_dtype
+        if segmented_prefill_enabled(nc, budget, mml, cache_dtype):
+            return
+        fp8 = str(cache_dtype).startswith("fp8")
+        raise ValueError(
+            f"max_num_batched_tokens ({budget}) is below max_model_len ({mml}), so a long prompt prefills in more "
+            f"than one step, but segmented prefill is off (cache dtype {cache_dtype!r}). Ergo would then attend only "
+            "to the tokens of each step. "
+            + ("With an FP8 KV cache set max_num_batched_tokens >= max_model_len (single-step prefill), or use "
+               "--kv-cache-dtype auto." if fp8 else
+               "Set max_num_batched_tokens to 512, 1024, 2048, 4096 or 8192, or at least max_model_len.")
+        )
 
     def _build_weight_mappings(self) -> dict:
         m: dict = {

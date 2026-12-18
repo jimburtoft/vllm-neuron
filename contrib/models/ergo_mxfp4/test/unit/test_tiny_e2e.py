@@ -24,9 +24,11 @@ SCRIPT = r'''
 import json, os, sys
 from vllm import LLM, SamplingParams
 tp, ckpt, dld = int(sys.argv[1]), sys.argv[2], sys.argv[4]
+kvd = sys.argv[5] if len(sys.argv) > 5 else "auto"
 nc = {"debug_logits_dir": dld}
 kw = dict(model=ckpt, tensor_parallel_size=tp, max_model_len=512, max_num_seqs=1, block_size=32,
-          enforce_eager=True, enable_prefix_caching=False, num_gpu_blocks_override=64, skip_tokenizer_init=True)
+          enforce_eager=True, enable_prefix_caching=False, num_gpu_blocks_override=64, skip_tokenizer_init=True,
+          kv_cache_dtype=kvd, max_num_batched_tokens=512)
 if tp > 1:
     nc["ep_degree"] = 2
     kw["enable_expert_parallel"] = True
@@ -51,9 +53,9 @@ def _read_steps(d):
     return out
 
 
-def _run(tp, ckpt, env, dld):
+def _run(tp, ckpt, env, dld, kv_dtype="auto"):
     os.makedirs(dld, exist_ok=True)
-    r = subprocess.run([sys.executable, "-c", SCRIPT, str(tp), ckpt, json.dumps(PROMPTS), dld], env=env,
+    r = subprocess.run([sys.executable, "-c", SCRIPT, str(tp), ckpt, json.dumps(PROMPTS), dld, kv_dtype], env=env,
                        capture_output=True, text=True, timeout=3000)
     line = [ln for ln in r.stdout.splitlines() if ln.startswith("IDS ")]
     assert line, r.stdout[-3000:] + r.stderr[-3000:]
@@ -78,3 +80,27 @@ def test_tp1_vs_tp4_ep(tiny_checkpoint, tmp_path):
         row = lg1[r * steps_per_req + first]
         top2 = np.sort(row)[-2:]
         assert top2[1] - top2[0] <= NEAR_TIE, (r, first, x, y, float(top2[1] - top2[0]))
+
+
+@pytest.mark.slow
+def test_fp8_kv_vs_bf16_kv(tiny_checkpoint, tmp_path):
+    """FP8 (e4m3, unit scale, trn2 clamp 240) KV cache vs BF16 KV at TP4 x EP2: prefill logits are identical (the
+    prefill attends over the un-quantized K/V of the step), decode logits stay within FP8 rounding, tokens equal up
+    to the first near-tie."""
+    env = dict(os.environ, VLLM_NEURON_CPU_MODE="1", HF_HUB_OFFLINE="1", VLLM_CACHE_ROOT=str(tmp_path / "vc"),
+               ERGO_MOE_EPG="2", NEURON_PLATFORM_TARGET_OVERRIDE="trn2")
+    ids_b, lg_b = _run(4, tiny_checkpoint, env, str(tmp_path / "lb"), "auto")
+    ids_f, lg_f = _run(4, tiny_checkpoint, env, str(tmp_path / "lf"), "fp8")
+    print("BF16", ids_b, "\nFP8 ", ids_f)
+    steps = len(lg_b) // len(PROMPTS)
+    worst = 0.0
+    for r in range(len(PROMPTS)):
+        assert float(np.abs(lg_b[r * steps] - lg_f[r * steps]).max()) == 0.0, r  # prefill: same bf16 K/V
+        first = next((i for i, (p, q) in enumerate(zip(ids_b[r], ids_f[r])) if p != q), len(ids_b[r]))
+        for i in range(1, min(first + 1, steps)):  # decode steps fed the same tokens
+            worst = max(worst, float(np.abs(lg_b[r * steps + i] - lg_f[r * steps + i]).max()))
+        if first < len(ids_b[r]):
+            row = lg_b[r * steps + first]
+            top2 = np.sort(row)[-2:]
+            assert top2[1] - top2[0] <= NEAR_TIE, (r, first, ids_b[r], ids_f[r], float(top2[1] - top2[0]))
+    assert worst < 0.25, worst

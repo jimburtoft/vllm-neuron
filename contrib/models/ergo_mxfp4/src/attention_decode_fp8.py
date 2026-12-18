@@ -355,8 +355,10 @@ def _torch_attention_decode_impl(
     # [num_blocks, (kv_heads,) block_len, d_head] layout first so the gather
     # logic below is identical to the unpacked path.
     K_cache_read = _unswizzle_packed_k(K_cache) if fp8_packed else K_cache
-    K_blocks = K_cache_read.to(X.dtype)[flat_idx]
-    V_blocks = V_cache.to(X.dtype)[flat_idx]
+    # Gather the touched blocks, then cast (an FP8 cache would otherwise be converted whole in every layer;
+    # torch >= 2.13 indexes float8 tensors on CPU).
+    K_blocks = K_cache_read[flat_idx].to(X.dtype)
+    V_blocks = V_cache[flat_idx].to(X.dtype)
 
     if V_cache.dim() == 4:
         # 4D: [num_blocks, kv_heads_cache, block_len, d_head]

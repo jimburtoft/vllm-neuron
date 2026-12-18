@@ -981,6 +981,13 @@ class Gemma3Attention(nn.Module):
             update_cache=False,  # head_dim=256 -> external scatter below
             W_out=None,  # head_dim=256 -> external NF.o_proj below
             bias_out=None,
+            # FP8 cache: the torch fallback broadcasts ``k * k_scale``, so it takes a [1, 1] scale (the kernel path
+            # below takes the [128, 1] layout).
+            **(
+                {"k_scale": self.kv_scale_t[0:1], "v_scale": self.kv_scale_t[0:1]}
+                if getattr(self, "kv_scale_t", None) is not None
+                else {}
+            ),
             attention_dp=1,
             attention_dp_group=None,
             attention_dp_rank=0,
@@ -1750,9 +1757,13 @@ def _precompute_decode_attn_masks(
 
 
 def _to_cache_dtype(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
-    """Cast K/V rows to the cache dtype. FP8 caches use unit scales; clamp to e4m3's finite range first."""
+    """Cast K/V rows to the cache dtype. FP8 caches use unit scales; clamp to the platform's finite FP8 range first
+    (``vllm_neuron.utils.dtype_utils.FP8_CLAMP_MAX``: 240 on trn2, which reads e4m3fn bytes as IEEE e4m3)."""
     if dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
-        return x.to(torch.float32).clamp(-240.0, 240.0).to(dtype)
+        from vllm_neuron.utils.dtype_utils import FP8_CLAMP_MAX
+
+        m = float(FP8_CLAMP_MAX)
+        return x.to(torch.float32).clamp(-m, m).to(dtype)
     return x.to(dtype)
 
 
@@ -2399,19 +2410,19 @@ class Gemma3ForCausalLM(nn.Module):
                 raise KeyError(f"KV cache for layer {layer_name} not initialized")
             k_cache = kv_caches[layer_name][0]
             v_cache = kv_caches[layer_name][1]
-            # This port implements a bf16 KV cache only. Fail loudly instead of
-            # silently writing unscaled values into an FP8 cache (which would
-            # run and produce garbage).
+            # FP8 KV: e4m3 (``--kv-cache-dtype fp8``) with per-tensor unit scales. e5m2 is rejected (the plugin
+            # does not map it either). ``GEMMA3_FP8_KV=0`` refuses an FP8 cache (kill switch).
             fp8_dtypes = (torch.float8_e4m3fn, torch.float8_e5m2)
-            if (k_cache.dtype in fp8_dtypes or v_cache.dtype in fp8_dtypes) and os.environ.get("GEMMA3_FP8_KV", "0") != "1":
+            if torch.float8_e5m2 in (k_cache.dtype, v_cache.dtype) or (
+                    (k_cache.dtype in fp8_dtypes or v_cache.dtype in fp8_dtypes)
+                    and os.environ.get("GEMMA3_FP8_KV", "1") != "1"):
                 raise ValueError(
-                    "Gemma3 on Neuron does not implement an FP8 KV cache "
-                    f"(got K={k_cache.dtype}, V={v_cache.dtype}). Run with "
-                    "kv_cache_dtype='auto'."
+                    f"FP8 KV cache not supported here (got K={k_cache.dtype}, V={v_cache.dtype}); use "
+                    "--kv-cache-dtype fp8 (e4m3) or auto."
                 )
             layer.self_attn.k_cache = k_cache
             layer.self_attn.v_cache = v_cache
-            # FP8 KV (GEMMA3_FP8_KV=1): per-tensor scale 1.0 (no calibrated scales for this checkpoint).
+            # FP8 KV: per-tensor scale 1.0 (no calibrated scales for this checkpoint).
             # Post-norm K and V stay well inside e4m3's +-240 range. Scales are (128,1) fp32 buffers, the
             # layout the kernel's _quantize_to_fp8 accepts.
             if k_cache.dtype in fp8_dtypes:

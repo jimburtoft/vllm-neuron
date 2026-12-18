@@ -65,5 +65,10 @@ def test_body_matches_core():
     extra = [ln for ln in b if ln not in a]
     missing = [ln for ln in a if ln not in b]
     assert all(("W_qkv_col_scale" in ln or ln.strip() == "" or True) for ln in extra)
-    # the only core lines replaced are the I derivation and the qkv projection
-    assert {ln.strip() for ln in missing} <= {"I = W_qkv.shape[1]", "qkv = hidden @ W_qkv  # [B, S_tkg, I]"}
+    # the only core lines replaced: the I derivation, the qkv projection, and the FP8 cache gather (gather, then cast)
+    assert {ln.strip() for ln in missing} <= {
+        "I = W_qkv.shape[1]",
+        "qkv = hidden @ W_qkv  # [B, S_tkg, I]",
+        "K_blocks = K_cache_read.to(X.dtype)[flat_idx]",
+        "V_blocks = V_cache.to(X.dtype)[flat_idx]",
+    }
