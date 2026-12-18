@@ -1,0 +1,21 @@
+# Installs this folder's src/ as the ``ergo_mxfp4_neuron`` package and registers Amazon Ergo (MXFP4 release) with
+# vLLM Neuron in every process (front end, engine core, Neuron workers) through a general-plugin entry point:
+#     pip install -e contrib/models/ergo_mxfp4
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-neuron-contrib-ergo-mxfp4"
+version = "0.1.0"
+description = "Amazon Ergo (MXFP4 routed experts, NKI MX expert kernels) contrib model for vllm-neuron on trn2"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []  # runs inside an environment that already has vllm-neuron
+
+[project.entry-points."vllm.general_plugins"]
+ergo_mxfp4_neuron = "ergo_mxfp4_neuron.plugin:register"
+
+[tool.setuptools]
+package-dir = {"ergo_mxfp4_neuron" = "src", "ergo_mxfp4_neuron.kernels" = "src/kernels", "ergo_mxfp4_neuron.gemma3_base" = "src/gemma3_base"}
+packages = ["ergo_mxfp4_neuron", "ergo_mxfp4_neuron.kernels", "ergo_mxfp4_neuron.gemma3_base"]
