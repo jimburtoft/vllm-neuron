@@ -62,8 +62,9 @@ Trn2 has no MX matmul, so the weights are dequantized in SBUF and multiplied as 
 - `mx_moe_blocks_hs_bf16`: token-grouped expert blocks (prefill).
 
 The instruction is emitted the way `nki.experimental.dequantize` (nki 0.7 / 0.8) emits it: an inline-asm
-TensorDequantize on GpSimd. **`nki.experimental` is not a stable API**; this was verified with nki 0.7.0 / neuronx-cc
-2.28 (SDK 2.33) and needs re-verification on other SDKs. The torch twins (`ref_x8_*`) give the same values and run in
+TensorDequantize on GpSimd. **`nki.experimental` is not a stable API**; this was verified on hardware with nki
+0.7.0 / neuronx-cc 2.28 (SDK 2.33) and nki 0.8.0 / neuronx-cc 2.29 (SDK 2.34), and needs re-verification on other
+SDKs. The torch twins (`ref_x8_*`) give the same values and run in
 CPU mode.
 
 ## Usage
@@ -93,42 +94,74 @@ vllm serve /nvme/ergo-mx --served-model-name ergo \
   the decode graph shapes: changing it recompiles decode.
 - Cold compile: ~3.5 h for these buckets (512 NEFFs; set `NEURON_LIBTORCH_PARALLEL_COMPILE_WORKERS`, without it the
   per-rank compiles serialize). Later starts load from `VLLM_CACHE_ROOT` in ~30 min.
+- For more concurrent requests use the FP8 KV cache ([below](#fp8-kv-cache)).
 - Prefill buckets: 512 measured best. 2048 compiles but is 2.35x slower per token on this design.
 - Weight load: the checkpoint directory must hold only the release's `*.safetensors` (vllm-neuron 0.32 opens every
   file in the directory).
 
 ## Results (one trn2.48xlarge, TP 64, LNC 2)
 
-Greedy, no speculative decoding, random-token prompts of exact length, fixed-length outputs, >= 60 s per level, zero
-failed requests. These numbers were measured on vllm-neuron 0.29 with the same model code (the port to 0.32 changed
-imports and the decode-mask call only); a 0.32 hardware re-run is pending.
+vllm-neuron 0.32.0.1.3.0 on the SDK 2.34 DLAMI, this folder as committed. Greedy, no speculative decoding,
+random-token prompts of exact length, fixed-length outputs, >= 60 s per level, zero failed requests
+(`serve_bench`).
 
-Peak output throughput (KV-bound at 59 running requests):
+**FP8 KV cache** (`--kv-cache-dtype fp8`, 32768 blocks = 126 concurrent at 2K context, single-step prefill):
 
-| input / output tokens | peak output tok/s | TPOT p50 at peak | c=1 TTFT / TPOT |
-|---|---|---|---|
-| 128 / 512 | 329 | 163 ms | 0.19 s / 29.4 ms |
-| 128 / 128 | 246 | 191 ms | 0.20 s / 29.4 ms |
-| 2048 / 512 | 182 | 230 ms | 1.50 s / 29.4 ms |
-| 2048 / 128 | 66.5 (29 running) | 261 ms | 1.50 s / 29.6 ms |
+| input / output tokens | c=1 | 8 | 32 | 64 | 128 | 256 | TPOT p50 at peak | c=1 TTFT / TPOT |
+|---|---|---|---|---|---|---|---|---|
+| 128 / 512 | 33 | 126 | 249 | 328 | 373 | **378** (126 running) | 306 ms | 0.19 s / 29.8 ms |
+| 1024 / 512 | 30 | 90 | 137 | 156 | 165 | **166** (126 running) | 512 ms | 1.93 s / 29.8 ms |
 
-Decode inter-token latency at ~1K context: 29.4 / 43.3 / 57.8 ms at batch 1 / 4 / 8.
-Time to first token: 0.45 / 2.25 / 6.1 / 11.8 s at 300 / 3K / 8K / 16K prompt tokens.
+**BF16 KV cache** (16384 blocks = 59 concurrent at 4K context): 128 / 512 gives 33 / 126 / 249 / 285 / **295** tok/s at
+c = 1 / 8 / 32 / 64 / 128 (59 running). FP8 KV is identical at equal concurrency and doubles the running requests,
+so the peak rises 295 -> 378 tok/s (+28 %).
 
-Accuracy: teacher-forced against a layer-streamed HF BF16 reference on 8 prompts x 60 tokens (`tools/hf_teacher_forced.py`):
-463-469 / 480 argmax matches, max logit gap 1.5-4.1 (gaps above 1 only in free-text reasoning preambles). Chat
-answers checked ("17 x 23" -> 391, "capital of France" -> Paris).
+Decode inter-token latency at ~1K context, batch 1 / 4 / 8: 29.8 / 45.7 / 59.9 ms (FP8 KV), 30.0 / 47.0 / 61.0 ms
+(BF16 KV). Time to first token: 0.41 s (300 tokens), 1.94 s (1.8K tokens) with FP8 KV; 0.43 / 2.18 s at 300 / 3K
+with BF16 KV.
+
+Accuracy: teacher-forced against a layer-streamed HF BF16 reference on 8 prompts x 60 tokens
+(`tools/hf_teacher_forced.py`, the engine's greedy continuation scored token by token):
+
+| KV cache | argmax matches | max logit gap |
+|---|---|---|
+| BF16 | 458 / 480 | 3.02 |
+| FP8 (e4m3) | 453 / 480 | 5.53 |
+
+Every mismatch is in a free-text reasoning preamble (where near-ties are common); the deterministic prompts
+(counting, code, a pangram) match exactly with both caches. Chat answers checked with both caches ("17 x 23" -> 391,
+"capital of France" -> Paris).
+
+### FP8 KV cache
+
+```bash
+vllm serve /nvme/ergo-mx ... --kv-cache-dtype fp8 --max-model-len 2048 --max-num-batched-tokens 2048 \
+    --max-num-seqs 128 --num-gpu-blocks-override 32768 \
+    --additional-config '{"neuron_config": {"ep_degree": 16, "num_batched_tokens_buckets": [128, 512, 2048], "num_seqs_buckets": [1, 4, 8, 16, 32, 64, 128]}}'
+```
+
+- e4m3 with unit per-tensor K/V scales (the checkpoint has no KV scales). Measured K / V magnitudes of the release
+  stay far inside the +-240 range Trn2 uses for e4m3 (layer 0: |K| <= 8.7 after the QK RMSNorm, |V| <= 18).
+- vllm-neuron turns segmented (chunked) prefill off for an unpacked FP8 cache, so every prompt must prefill in one
+  step: `--max-num-batched-tokens` >= `--max-model-len`, and the prefill buckets must reach it. The model refuses a
+  chunked configuration with an error instead of attending to each chunk alone.
+- Cold compile ~3.5 h for these buckets (640 NEFFs).
 
 ## Compatibility
 
 | | |
 |---|---|
-| vLLM / vllm-neuron | 0.32.0 / 0.32.0.1.4.0 (CPU-mode tests); hardware numbers above on 0.29.0.1.2.0 |
-| Neuron SDK | 2.33 (hardware); 2.34 not yet verified |
+| vLLM / vllm-neuron | 0.32.0 / 0.32.0.1.3.0 (hardware, SDK 2.34 DLAMI) and 0.32.0.1.4.0 (CPU-mode tests) |
+| Neuron SDK | 2.34 (neuronx-cc 2.29.16866, nki 0.8.0); earlier runs on 2.33 |
 | Instance | `trn2.48xlarge` (TP 64, LNC 2) |
 | Python | 3.12 |
 
-Not tested: Trn3, multi-node, speculative decoding, sampling (all runs greedy), contexts above 16K, prefix caching.
+Not tested: Trn3, multi-node, speculative decoding, sampling (all runs greedy), contexts above 16K, prefix caching,
+packed FP8 KV (`fp8_packed_kv`), FP8 KV with chunked prefill.
+
+vllm-neuron 0.32 rounds the trimmed sliding-window decode block table to 128 tokens; at LNC 2 Ergo's 512-token window
+then fails to compile (`NCC_INKI016`, vllm-neuron issue #307). The plugin rounds it to `lnc * 128`
+(`src/swa_lnc_rounding.py`, opt-out `ERGO_MXFP4_SWA_LNC_ROUNDING=0` once the plugin has the fix).
 
 ## Tests
 
