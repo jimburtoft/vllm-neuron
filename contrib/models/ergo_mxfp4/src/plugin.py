@@ -15,6 +15,9 @@ Installed as a ``vllm.general_plugins`` entry point (``pyproject.toml`` in the f
      If two Ergo contribs are installed, the one whose plugin loads last owns this name; set the variable to 0 and
      use the override above.
 
+3. Rounds the trimmed sliding-window decode block table to ``lnc * P_MAX`` (:mod:`.swa_lnc_rounding`,
+   vllm-neuron issue #307); without it every decode graph fails to compile at LNC 2.
+
 Kept import-light: vLLM imports this module in every process at startup.
 """
 
@@ -37,3 +40,7 @@ def register() -> None:
         names.append(DEFAULT_ARCH)
     for name in names:
         ModelRegistry.register_model(name, _TARGET)
+
+    from .swa_lnc_rounding import apply as _swa_lnc_rounding
+
+    _swa_lnc_rounding()

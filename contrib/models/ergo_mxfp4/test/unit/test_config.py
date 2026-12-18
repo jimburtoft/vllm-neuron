@@ -72,3 +72,24 @@ def test_release_config_with_mxfp4_quantization_config(tiny_checkpoint, tmp_path
     assert mc.quantization is None
     assert getattr(mc.hf_config, "ergo_experts_mxfp4", False)
     assert mc.architectures == ["ErgoForCausalLM"]
+
+
+def test_swa_lnc_rounding(monkeypatch):
+    """Ergo's 512-token window at block 32 and LNC 2 rounds to 768 tokens (24 blocks), not 640."""
+    from vllm_neuron.vllm.worker import neuron_model_runner as nmr
+
+    from ergo_mxfp4_neuron import swa_lnc_rounding
+
+    monkeypatch.setattr("vllm_neuron.utils.hardware_config.get_logical_nc_config", lambda: 2)
+    monkeypatch.setattr(nmr, "get_logical_nc_config", lambda: 2, raising=False)
+    swa_lnc_rounding.apply()
+
+    class R:
+        max_model_len = 4096
+        _dcp_size = 1
+
+    f = nmr.NeuronModelRunner._compute_swa_num_blocks
+    assert getattr(f, "_ergo_lnc_rounding", False)
+    for bs in (1, 4, 8, 64):
+        n = f(R(), 512, 32, bs)
+        assert n * 32 % 256 == 0 and n * 32 >= 512 + 32, (bs, n)
