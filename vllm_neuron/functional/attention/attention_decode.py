@@ -32,6 +32,12 @@ from vllm_neuron import envs
 from vllm_neuron.utils.hardware_config import get_logical_nc_config
 from vllm_neuron.utils.neuron_utils import can_run_kernel
 
+import inspect as _inspect_abt
+
+# Whether the installed nkilib attention_block_tkg takes ``k_shift`` (per-channel post-RoPE K
+# offset for FP8 KV; VLLM_NEURON_K_BIAS_SHIFT). Stock nkilib does not; passing it is gated.
+_ABT_HAS_K_SHIFT = "k_shift" in _inspect_abt.signature(_nki_attention_block_tkg).parameters
+
 
 def _pv_swapped_layout_admit_d128(atp, cfg, sbm, fa_ctx, TC):
     # Mirror of nkilib _use_pv_swapped_layout, but admit d_head 128. The nkilib
@@ -237,6 +243,8 @@ def _torch_compatible_attention_block_tkg_kernel(
     sbm_upper_bound: int = None,
     sbm_use_auto_alloc: bool = True,
     sbm_default_stack_alloc: bool = True,
+    # -- per-channel post-RoPE K offset (FP8 KV; nkilib with k_shift only)
+    k_shift: Tensor = None,
 ):
     """
     Torch-friendly @nki.jit wrapper that reconstructs NKI-specific objects
@@ -247,6 +255,59 @@ def _torch_compatible_attention_block_tkg_kernel(
     sbm = _maybe_build_sbm(
         sbm_lower_bound, sbm_upper_bound, sbm_use_auto_alloc, sbm_default_stack_alloc
     )
+
+    if k_shift is not None:
+        return _nki_attention_block_tkg(
+            X=X,
+            X_hidden_dim_actual=X_hidden_dim_actual,
+            rmsnorm_X_enabled=rmsnorm_X_enabled,
+            rmsnorm_X_eps=rmsnorm_X_eps,
+            rmsnorm_X_gamma=rmsnorm_X_gamma,
+            W_qkv=W_qkv,
+            bias_qkv=bias_qkv,
+            quantization_type_qkv=quantization_type_qkv,
+            weight_dequant_scale_qkv=weight_dequant_scale_qkv,
+            input_dequant_scale_qkv=input_dequant_scale_qkv,
+            rmsnorm_QK_pre_rope_enabled=rmsnorm_QK_pre_rope_enabled,
+            rmsnorm_QK_pre_rope_eps=rmsnorm_QK_pre_rope_eps,
+            rmsnorm_QK_pre_rope_W_Q=rmsnorm_QK_pre_rope_W_Q,
+            rmsnorm_QK_pre_rope_W_K=rmsnorm_QK_pre_rope_W_K,
+            cos=cos,
+            sin=sin,
+            rope_contiguous_layout=rope_contiguous_layout,
+            rmsnorm_QK_post_rope_enabled=rmsnorm_QK_post_rope_enabled,
+            rmsnorm_QK_post_rope_eps=rmsnorm_QK_post_rope_eps,
+            rmsnorm_QK_post_rope_W_Q=rmsnorm_QK_post_rope_W_Q,
+            rmsnorm_QK_post_rope_W_K=rmsnorm_QK_post_rope_W_K,
+            K_cache_transposed=K_cache_transposed,
+            active_blocks_table=active_blocks_table,
+            K_cache=K_cache,
+            V_cache=V_cache,
+            attention_mask=attention_mask,
+            sink=sink,
+            softmax_scale=softmax_scale,
+            update_cache=update_cache,
+            kv_cache_update_idx=kv_cache_update_idx,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            k_shift=k_shift,
+            fp8_packed=fp8_packed,
+            W_out=W_out,
+            bias_out=bias_out,
+            quantization_type_out=quantization_type_out,
+            weight_dequant_scale_out=weight_dequant_scale_out,
+            input_dequant_scale_out=input_dequant_scale_out,
+            transposed_out=transposed_out,
+            out_in_sb=out_in_sb,
+            sbm=sbm,
+            skip_attention=skip_attention,
+            is_h_transposed_by_4=is_h_transposed_by_4,
+            KVDP=1,
+            KVDP_replica_group=None,
+            pos_ids=pos_ids,
+            swa_start_pos_ids=swa_start_pos_ids,
+            S_ctx=None,
+        )
 
     # Forward to the library kernel (no kv_heads argument — see the module header).
     return _nki_attention_block_tkg(
@@ -777,6 +838,8 @@ def _torch_attention_decode_impl(
     v_scale: Optional[Tensor] = None,
     # -- packed FP8 K cache layout
     fp8_packed: bool = False,
+    # -- per-channel post-RoPE K offset [d_head, kv_heads] (FP8 KV)
+    k_shift: Optional[Tensor] = None,
     # -- output projection
     W_out: Optional[Tensor] = None,
     bias_out: Optional[Tensor] = None,
@@ -1074,8 +1137,9 @@ def _torch_attention_decode_impl(
     if k_scale is not None:
         from vllm_neuron.utils.dtype_utils import FP8_CLAMP_MAX
 
+        k_q = k if k_shift is None else k - k_shift.t().reshape(1, -1, 1, k.shape[-1]).to(k.dtype)
         k_fp8 = (
-            (k * k_scale).clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX).to(torch.float8_e4m3fn)
+            (k_q * k_scale).clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX).to(torch.float8_e4m3fn)
         )
         v_fp8 = (
             (v * v_scale).clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX).to(torch.float8_e4m3fn)
@@ -1468,6 +1532,9 @@ def attention_decode(
     v_scale: Optional[Tensor] = None,
     # -- packed FP8 K cache layout
     fp8_packed: bool = False,
+    # -- per-channel post-RoPE K offset [d_head, kv_heads] float32 (FP8 KV only;
+    #    VLLM_NEURON_K_BIAS_SHIFT). Needs an nkilib attention_block_tkg with k_shift.
+    k_shift: Optional[Tensor] = None,
     # -- output projection
     W_out: Optional[Tensor] = None,
     bias_out: Optional[Tensor] = None,
@@ -1752,6 +1819,14 @@ def attention_decode(
     # 2D-table GQA is already routed to the torch fallback by
     # _can_use_attention_block_kernel.
 
+    if k_shift is not None:
+        if k_scale is None:
+            raise ValueError("k_shift needs an FP8 KV cache (k_scale)")
+        if can_use_kernel and (dcp_size > 1 or attention_dp > 1 or not _ABT_HAS_K_SHIFT):
+            raise NotImplementedError(
+                "k_shift needs dcp_size == 1, attention_dp == 1 and an nkilib "
+                "attention_block_tkg with the k_shift input"
+            )
     if can_use_kernel:
         # VLLM_NEURON_GQA_MASK_FOLD=0: the caller already builds the mask in the
         # folded layout (gemma3 dee952e GEMMA3_MASK_FOLD_KV=1). Folding twice is
@@ -1891,6 +1966,7 @@ def attention_decode(
                 KVDP=attention_dp,
                 pos_ids=pos_ids,
                 swa_start_pos_ids=swa_start_pos_ids,
+                **({"k_shift": k_shift} if k_shift is not None else {}),
             )
         # The NKI kernel always returns (output, K, V). When update_cache=True
         # the K/V outputs are the in-place-written caches (kept live so the FX
@@ -1972,6 +2048,7 @@ def attention_decode(
             k_scale=k_scale,
             v_scale=v_scale,
             fp8_packed=fp8_packed,
+            k_shift=k_shift,
             W_out=W_out,
             bias_out=bias_out,
             attention_dp=attention_dp,

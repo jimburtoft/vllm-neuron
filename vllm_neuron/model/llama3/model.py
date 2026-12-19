@@ -444,6 +444,26 @@ def _drop_k_bias(k_bias: torch.Tensor, drop, layer_idx: int) -> torch.Tensor:
     return kb.masked_fill(m, 0).reshape(-1)
 
 
+def _k_bias_shift_thr():
+    """``VLLM_NEURON_K_BIAS_SHIFT=<thr>`` (default off): FP8 KV with the large K biases kept.
+
+    The K-bias entries with ``|b| > thr`` become a per-channel post-RoPE offset ``c``: every K
+    write stores ``FP8((R(p)(Wx + b) - c) * k_scale)`` and attention reads that. ``q . c`` is the
+    same for every key of a query, so softmax is unchanged (exact, unlike the drop of
+    ``VLLM_NEURON_K_BIAS_DROP``), and the stored K is ``R(p)(Wx + b_small) + (R(p) - I) b_big``,
+    which fits e4m3. Needs packed or plain FP8 KV, single-shot full prefill (no segmented prefill:
+    its in-kernel K write has no offset input) and an nkilib attention_block_tkg with ``k_shift``.
+    """
+    thr = os.environ.get("VLLM_NEURON_K_BIAS_SHIFT", "")
+    return float(thr) if thr else None
+
+
+def _k_shift_from_bias(k_bias: torch.Tensor, thr: float, head_dim: int) -> torch.Tensor:
+    """This rank's K-bias slice ``[nkh * head_dim]`` -> ``k_shift`` ``[head_dim, nkh]`` float32."""
+    kb = k_bias.float().reshape(-1, head_dim)
+    return torch.where(kb.abs() > thr, kb, torch.zeros_like(kb)).t().contiguous()
+
+
 # Prefill buckets with T <= this use plain torch attention instead of attention_cte
 # (``VLLM_NEURON_NATIVE_PREFILL_ATTN_MAX_T``, default 0 = off). Graph-changing.
 _NATIVE_PREFILL_ATTN_MAX_T = int(os.environ.get("VLLM_NEURON_NATIVE_PREFILL_ATTN_MAX_T", "0"))
@@ -797,6 +817,17 @@ class LlamaAttention(nn.Module):
         # and stored 2-D [1, qkv_size] as the decode megakernel requires.
         self.qkv_proj_bias = None
         self._k_bias_drop = _k_bias_drop_spec(config, self.head_dim)
+        # VLLM_NEURON_K_BIAS_SHIFT: per-channel post-RoPE K offset [head_dim, nkh] (fp32),
+        # filled by the bias loader. Plain Python threshold here (meta-device __init__).
+        self._k_bias_shift = _k_bias_shift_thr()
+        self.k_shift = None
+        if self._k_bias_shift is not None and getattr(config, "attention_bias", False):
+            if self._k_bias_drop is not None:
+                raise ValueError("VLLM_NEURON_K_BIAS_SHIFT and VLLM_NEURON_K_BIAS_DROP are exclusive")
+            self.k_shift = nn.Parameter(
+                torch.zeros(self.head_dim, self.num_kv_heads_for_weight, dtype=torch.float32),
+                requires_grad=False,
+            )
         if getattr(config, "attention_bias", False):
             if self.fp8_row or self.attention_dp_size > 1 or self.dcp_size > 1:
                 raise NotImplementedError(
@@ -862,6 +893,8 @@ class LlamaAttention(nn.Module):
         set_weight_loader(self.o_proj_weight, o_loader)
         if self.qkv_proj_bias is not None:
             set_weight_loader(self.qkv_proj_bias, self._qkv_bias_loader())
+        if self.k_shift is not None:
+            set_weight_loader(self.k_shift, self._k_shift_loader())
 
     def _qkv_bias_loader(self) -> SafetensorsWeightLoader:
         """Shard the 1-D Q/K/V biases like the fused weight and concat to [1, qkv]."""
@@ -882,6 +915,22 @@ class LlamaAttention(nn.Module):
                 slices[2][kv_r * kv_size : (kv_r + 1) * kv_size],
             ]
             return torch.cat(parts, dim=0).unsqueeze(0)
+
+        return SafetensorsWeightLoader(transform=transform)
+
+    def _k_shift_loader(self) -> SafetensorsWeightLoader:
+        """k_proj.bias -> this rank's ``k_shift`` [head_dim, nkh] (VLLM_NEURON_K_BIAS_SHIFT)."""
+        kv_size, replicas, thr, hd = self.kv_size, self.num_kv_replicas, self._k_bias_shift, self.head_dim
+
+        def transform(slices, rank):
+            kv_r = (rank % self.world_size) // replicas
+            k_bias = slices[0][kv_r * kv_size : (kv_r + 1) * kv_size]
+            ks = _k_shift_from_bias(k_bias, thr, hd)
+            logger.info(
+                "K bias shift: layer %d shifts %d entries (max |c| %.1f)",
+                self.layer_idx, int((ks != 0).sum()), float(ks.abs().max()),
+            )
+            return ks
 
         return SafetensorsWeightLoader(transform=transform)
 
@@ -1005,6 +1054,11 @@ class LlamaAttention(nn.Module):
             nkh = self.num_key_value_heads_per_rank
 
             if self.k_cache.dtype in [torch.float8_e4m3fn, torch.float8_e5m2]:
+                if self.k_shift is not None:
+                    # [nkh, T, d] - c[h] (VLLM_NEURON_K_BIAS_SHIFT), the decode kernel's offset too.
+                    k_to_cache = k_to_cache.reshape(nkh, -1, self.head_dim) - self.k_shift.t().unsqueeze(1).to(
+                        k_to_cache.dtype
+                    )
                 k_f = (
                     (k_to_cache.reshape(-1, self.head_dim) * self.k_scale)
                     .clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX)
@@ -1061,9 +1115,14 @@ class LlamaAttention(nn.Module):
         # full-cache transposes per layer on every segmented prefill step
         # (measured: a 128-token prompt at max_model_len 4096 took 187 ms vs
         # 23 ms single-shot). Scatter only the new tokens instead.
+        # VLLM_NEURON_K_BIAS_SHIFT: the in-kernel qkv_cte K write has no offset input, so a
+        # shifted FP8 cache is written by _write_kv_cache (torch scatter; set
+        # VLLM_NEURON_LLAMA3_PACKED_K_BY_POSITION=1 for the packed cache).
+        shift_kv_write = self.k_shift is not None and kv_is_fp8
         inkernel_kv_write = (
             kv_segment_size
             and self.dcp_size <= 1
+            and not shift_kv_write
             and (
                 self.fp8_packed
                 or self.k_cache.dim() != 4
@@ -1499,6 +1558,12 @@ class LlamaAttention(nn.Module):
             v_scale=self.v_scale
             if self.v_cache.dtype in [torch.float8_e4m3fn, torch.float8_e5m2]
             else None,
+            **(
+                {"k_shift": self.k_shift}
+                if self.k_shift is not None
+                and self.k_cache.dtype in [torch.float8_e4m3fn, torch.float8_e5m2]
+                else {}
+            ),
             attention_dp=self.attention_dp_size,
             attention_dp_group=self.attention_dp_group.device_group
             if self.attention_dp_group
@@ -2723,6 +2788,8 @@ class LlamaForCausalLM(nn.Module, SupportsEagle3):
             mappings[f"{prefix}.self_attn.o_proj_weight"] = (
                 f"{prefix}.self_attn.o_proj.weight"
             )
+            if getattr(self.model.layers[layer_id].self_attn, "k_shift", None) is not None:
+                mappings[f"{prefix}.self_attn.k_shift"] = [f"{prefix}.self_attn.k_proj.bias"]
             if getattr(self.model.layers[layer_id].self_attn, "qkv_proj_bias", None) is not None:
                 mappings[f"{prefix}.self_attn.qkv_proj_bias"] = [
                     f"{prefix}.self_attn.q_proj.bias",
