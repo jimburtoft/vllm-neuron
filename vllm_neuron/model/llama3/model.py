@@ -34,7 +34,12 @@ from vllm_neuron.functional.attention.attention_decode import (
     _unswizzle_packed_k,
     packed_fp8_viable_for_bucket,
 )
-from vllm_neuron.model.kv_cache import KVSpec, LayerSpec, scatter_packed_k_by_position
+from vllm_neuron.model.kv_cache import (
+    KVSpec,
+    LayerSpec,
+    scatter_packed_k_by_position,
+    write_prefill_kv,
+)
 from vllm_neuron.model.qwen3_vl.utils.decode_kv import build_per_head_block_table
 from vllm_neuron.parallel.neuron_parallel_state import shard_select
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
@@ -474,6 +479,17 @@ _NATIVE_PREFILL_ATTN_MAX_T = int(os.environ.get("VLLM_NEURON_NATIVE_PREFILL_ATTN
 # by-position write (kv_cache.scatter_packed_k_by_position) writes only the new token pairs and
 # needs each prompt to start at a block boundary, which holds without prefix caching. Graph-changing.
 _PACKED_K_BY_POSITION = os.environ.get("VLLM_NEURON_LLAMA3_PACKED_K_BY_POSITION", "0") == "1"
+
+# Packed FP8 K writes with no partner gather (``VLLM_NEURON_LLAMA3_PACKED_K_NOGATHER=1``, default off).
+# The by-position write takes the partner lane with ``k3[:, nxt, :]``, which lowers to a per-token
+# indirect gather on GpSimd (~2 ms per layer for a 4096-token step on trn2). With this flag:
+#   * a one-prompt full-prefill graph (no packed-prefill bounds) writes whole cache blocks
+#     (kv_cache.write_prefill_kv block path): each block_size chunk of the step is one block;
+#   * a segmented-prefill chunk that takes the torch write (VLLM_NEURON_K_BIAS_SHIFT) writes whole
+#     token pairs (kv_cache.scatter_packed_k_pairs_nogather): a chunk starts at a block boundary;
+#   * a packed-prefill graph (prompts back to back, not block-aligned) keeps the by-position write.
+# Graph-changing.
+_PACKED_K_NOGATHER = os.environ.get("VLLM_NEURON_LLAMA3_PACKED_K_NOGATHER", "0") == "1"
 
 
 def _native_prefill_attention(q, k, v, scale, bound_min=None, bound_max=None):
@@ -1046,8 +1062,14 @@ class LlamaAttention(nn.Module):
 
         kv_is_fp8 = self.k_cache.dtype in [torch.float8_e4m3fn, torch.float8_e5m2]
 
-        def _write_kv_cache(k_to_cache, v_to_cache, slot_map):
-            """Write K/V to paged cache using slot mapping."""
+        def _write_kv_cache(k_to_cache, v_to_cache, slot_map, block_aligned=False):
+            """Write K/V to paged cache using slot mapping.
+
+            ``block_aligned``: every ``block_size`` chunk of the step starts at in-block position 0
+            of one block or is all padding (a one-prompt full prefill from position 0, or a
+            segmented chunk). With VLLM_NEURON_LLAMA3_PACKED_K_NOGATHER=1 a packed FP8 cache then
+            takes the whole-block write (no per-token partner gather).
+            """
             blk_idx = slot_map // block_size
             pos_idx = slot_map % block_size
             num_slots = slot_map.shape[0]
@@ -1072,6 +1094,26 @@ class LlamaAttention(nn.Module):
             else:
                 k_f = k_to_cache.reshape(-1, self.head_dim).to(self.k_cache.dtype)
                 v_f = v_to_cache.reshape(-1, self.head_dim).to(self.v_cache.dtype)
+
+            if (
+                self.fp8_packed
+                and _PACKED_K_NOGATHER
+                and block_aligned
+                and num_slots % block_size == 0
+            ):
+                # One index_put_ row per (block, head) for K and V; both packed lanes come from
+                # the new tokens, so nothing is gathered (kv_cache.write_prefill_kv block path).
+                write_prefill_kv(
+                    self.k_cache,
+                    self.v_cache,
+                    k_f,
+                    v_f,
+                    slot_map,
+                    block_size,
+                    full_prefill=True,
+                    fp8_packed=True,
+                )
+                return
 
             h_idx = torch.arange(
                 nkh, dtype=torch.long, device=k_to_cache.device
@@ -1250,7 +1292,9 @@ class LlamaAttention(nn.Module):
                     torch.zeros_like(slot_mapping),
                     slot_mapping,
                 )
-                _write_kv_cache(k, v, safe_slots)
+                # A segmented chunk starts at a block boundary (chunks are kv_segment_size
+                # multiples, no prefix caching) and pads only after its real tokens.
+                _write_kv_cache(k, v, safe_slots, block_aligned=True)
             attn_output = NF.segmented_attention(
                 q,
                 k_cache=self.k_cache,
@@ -1268,7 +1312,15 @@ class LlamaAttention(nn.Module):
                 allow_vector_exp=False,
             )  # [Nh, Dh, T]
         else:
-            _write_kv_cache(k, v, slot_mapping)
+            # A one-prompt full prefill (no packed-prefill bounds) starts at position 0 and pads
+            # only after its prompt, so every block_size chunk fills one block or is padding. A
+            # packed-prefill graph lays prompts back to back (not block-aligned).
+            _write_kv_cache(
+                k,
+                v,
+                slot_mapping,
+                block_aligned=attn_metadata[layer_name].get("packed_bound_min") is None,
+            )
 
             # Full prefill: standard flash attention
             k = k.repeat_interleave(self.num_key_value_groups, dim=0)
