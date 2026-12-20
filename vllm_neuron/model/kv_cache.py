@@ -565,11 +565,9 @@ def scatter_packed_k_by_position(
     k3_next = torch.cat([k3[:, 1:, :], k3[:, -1:, :]], dim=1)
     lane1 = torch.where(has_partner.view(1, num_tokens, 1), k3_next, torch.zeros_like(k3))
     rows = torch.stack([k3, lane1], dim=-1).reshape(nkh * num_tokens, d_head, 2)
-    # ONE flattened row index on a [nb * nkh * P, d, 2] view, not a (block, head, pair) tuple: the
-    # 3-index index_put_ on the 5-D packed view faults with "Out of bounds access" in a multi-layer
-    # graph on trn2 (vllm-neuron.md#nrta-status-1006, ministral3-8b Task 047; reproduced here with
-    # the static-shift partner, process-improvement Task 026).
-    nb, nkh_c, n_pairs = k_cache.shape[0], k_cache.shape[1], k_cache.shape[2]
-    heads = torch.arange(nkh, dtype=blocks.dtype, device=dev).repeat_interleave(num_tokens)
-    flat = (pair_block.repeat(nkh) * nkh_c + heads) * n_pairs + pair_outer.repeat(nkh)
-    k_cache.view(nb * nkh_c * n_pairs, d_head, 2).index_put_((flat,), rows.to(k_cache.dtype))
+    index = (
+        pair_block.repeat(nkh),
+        torch.arange(nkh, dtype=blocks.dtype, device=dev).repeat_interleave(num_tokens),
+        pair_outer.repeat(nkh),
+    )
+    k_cache.index_put_(index, rows.to(k_cache.dtype))
