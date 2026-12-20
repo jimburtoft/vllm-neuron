@@ -627,7 +627,7 @@ _HWDGE = _os.environ.get("ERGO_MX_HWDGE", "0") == "1"  # weight-record DMAs on h
 
 
 def _proj_x8_static(out_hbm, out_off, xT, rec, rec_off, fac, fac_off, K, N, T, act_relu2, xT8=None, xsc=None,
-                    out_hs=None, row_scale=None, acc_hbm=None, acc_base=0):
+                    out_hs=None, row_scale=None, acc_hbm=None, acc_base=0, acc_sb=None):
     """out_hbm [1, *] flat; *_off: SBUF [1, 1] int32 tensors with the expert's element base offsets.
 
     xT8 (optional, float8_e4m3 [P, K/1024, 8, T]) + xsc (f32 [T, 1] per-token dequant scale): fp8 activations and
@@ -665,6 +665,11 @@ def _proj_x8_static(out_hbm, out_off, xT, rec, rec_off, fac, fac_off, K, N, T, a
         nisa.tensor_tensor(dst=o32, data1=ps, data2=f, op=nl.multiply)
         if xsc is not None:
             nisa.tensor_scalar(dst=o32, data=o32, op0=nl.multiply, operand0=xsc)
+        if acc_sb is not None:
+            # accumulate in an SBUF fp32 [T, N] tile (down projection only; no HBM read inside the runtime loop)
+            sl = acc_sb[0:T, c * NCHUNK:(c + 1) * NCHUNK]
+            nisa.tensor_tensor(dst=sl, data1=sl, data2=o32, op=nl.add)
+            continue
         o = nl.ndarray((T, NCHUNK), dtype=(acc_hbm if acc_hbm is not None else out_hbm).dtype, buffer=nl.sbuf)
         if act_relu2:
             nisa.tensor_scalar(dst=o32, data=o32, op0=nl.maximum, operand0=0.0)
@@ -816,17 +821,12 @@ def _moe_pairs_impl(x, rowe, up_rec, up_fac, dn_rec, dn_fac, offs, cnt, n_hsplit
     dn_f = dn_rec.reshape((1, E_L * dn_rec.shape[1] * dn_rec.shape[2]))
     upfac_f = up_fac.reshape((1, E_L * I))
     dnfac_f = dn_fac.reshape((1, E_L * H))
-    # this program's accumulator: an INTERNAL HBM scratch [NPROG, NS, T, Hs] (a static DMA inside the runtime loop
-    # may only read an internal tensor, NCC_IBIR251), zeroed first and copied to the output after the loop
-    acc_t = nl.ndarray((nprog, n_hsplit, T, Hs), dtype=nl.float32, buffer=nl.hbm)
+    # this program's accumulator: an SBUF fp32 [T, H] tile (T <= 128 partitions x 32 KB), zeroed first; written to
+    # the program's [NS, T, Hs] output block after the loop. (Accumulating in HBM with DMA read-modify-write inside
+    # the runtime loop fails to compile in the full graph: NCC_IBIR251.)
     y_flat = y.reshape((1, nprog * n_hsplit * T * Hs))
-    acc_f = acc_t.reshape((1, nprog * n_hsplit * T * Hs))
-    z = nl.ndarray((T, NCHUNK), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.memset(z, 0.0)
-    for sh in range(n_hsplit):
-        for c in range(Hs // NCHUNK):
-            nisa.dma_copy(dst=acc_f.ap(pattern=[[Hs, T], [1, NCHUNK]],
-                                       offset=pid * n_hsplit * T * Hs + sh * T * Hs + c * NCHUNK), src=z)
+    acc_sb = nl.ndarray((T, H), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.memset(acc_sb, 0.0)
 
     x_sb = nl.ndarray((T, H), dtype=nl.bfloat16, buffer=nl.sbuf)
     nisa.dma_copy(dst=x_sb, src=x)
@@ -869,15 +869,13 @@ def _moe_pairs_impl(x, rowe, up_rec, up_fac, dn_rec, dn_fac, offs, cnt, n_hsplit
         hT = nl.ndarray((P, I // 1024, 8, T), dtype=nl.bfloat16, buffer=nl.sbuf)
         _x_to_passT(hT, h_sb, T, I)
         _proj_x8_static(None, None, hT, dn_f, o6[0:1, _OFF_DN:_OFF_DN + 1], dnfac_f, o6[0:1, _OFF_DNF:_OFF_DNF + 1],
-                        I, H, T, act_relu2=False, out_hs=hs_arg, acc_hbm=acc_f, acc_base=pid * n_hsplit * T * Hs)
+                        I, H, T, act_relu2=False, out_hs=hs_arg, acc_sb=acc_sb)
 
     nl.fori_loop(0, n_reg, body_e)
-    cp = nl.ndarray((T, NCHUNK), dtype=nl.float32, buffer=nl.sbuf)
-    for sh in range(n_hsplit):
-        for c in range(Hs // NCHUNK):
-            o_ = pid * n_hsplit * T * Hs + sh * T * Hs + c * NCHUNK
-            nisa.dma_copy(dst=cp, src=acc_f.ap(pattern=[[Hs, T], [1, NCHUNK]], offset=o_))
-            nisa.dma_copy(dst=y_flat.ap(pattern=[[Hs, T], [1, NCHUNK]], offset=o_), src=cp)
+    for c in range(H // NCHUNK):
+        col = c * NCHUNK
+        o_ = pid * n_hsplit * T * Hs + (col // Hs) * T * Hs + col % Hs
+        nisa.dma_copy(dst=y_flat.ap(pattern=[[Hs, T], [1, NCHUNK]], offset=o_), src=acc_sb[0:T, col:col + NCHUNK])
     return y
 
 
