@@ -559,7 +559,11 @@ def scatter_packed_k_by_position(
     k3 = k_new.reshape(nkh, num_tokens, d_head)
     if k3.dtype in _FP8_DTYPES:
         k3 = k3.to(torch.bfloat16)
-    lane1 = torch.where(has_partner.view(1, num_tokens, 1), k3[:, nxt, :], torch.zeros_like(k3))
+    # Partner = the next token of the step: a static shift by one (nxt = min(t + 1, T - 1)), not
+    # ``k3[:, nxt, :]``, which lowers to a per-token indirect gather on GpSimd (~2 ms per layer for a
+    # 4096-token step on trn2; process-improvement Task 026 profile).
+    k3_next = torch.cat([k3[:, 1:, :], k3[:, -1:, :]], dim=1)
+    lane1 = torch.where(has_partner.view(1, num_tokens, 1), k3_next, torch.zeros_like(k3))
     rows = torch.stack([k3, lane1], dim=-1).reshape(nkh * num_tokens, d_head, 2)
     index = (
         pair_block.repeat(nkh),
