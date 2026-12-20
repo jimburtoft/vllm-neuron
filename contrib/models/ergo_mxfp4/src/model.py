@@ -1141,6 +1141,103 @@ class ErgoMoE(nn.Module):
         shared = (_rms(both[1].to(self.dtype), self.eps) * self.shared_norm.float()).to(self.dtype)
         return both[0].to(self.dtype) + shared
 
+    def _forward_epg_decode_pairs(self, x, xb, aff, topi):
+        """Decode EPG MoE in pair space (large batch).
+
+        The (token, route) pairs whose expert is local to this group are listed expert-major (``block_lists`` with
+        one 128-row block per expert tile; NP = 128 * NB rows, padding rows point at a zero token). The MX kernel
+        runs each routed local expert over all NP gathered rows (its cost is set by streaming the expert's weights,
+        nearly flat in the row count up to 128), and every pair row keeps only its own expert's output. So the
+        kernel output, the in-device reduce-scatter and the norm / combine glue are ``[NP, H]`` instead of
+        ``[El, B, H]`` (B = 126: NP 128 rows vs 2016). The combine back to tokens is a one-hot ``[B, NP]`` matmul.
+        Exact: each pair row belongs to one expert."""
+        from .kernels import mx_expert as _mxk
+        from vllm_neuron.parallel.neuron_parallel_state import get_neuron_ep_tp_group
+
+        if envs_cpu_mode() and os.environ.get("ERGO_DEBUG_HSPLIT_MARK"):
+            open(os.environ["ERGO_DEBUG_HSPLIT_MARK"], "a").write(f"pairs {self.tp_rank} {x.shape[0]}\n")
+        T, H = x.shape
+        k = topi.shape[1]
+        El = self.num_group
+        dev = x.device
+        G = get_neuron_ep_tp_group()
+        itp = G.world_size
+        j = G.rank_in_group
+        Hs = H // itp
+        if envs_cpu_mode():
+            nprog = 2
+        else:
+            from vllm_neuron.utils.hardware_config import get_logical_nc_config
+
+            nprog = get_logical_nc_config()
+        # pair rows: one 128-row tile holds every local pair while T * k * El / E <= 128 (expected NP ~ 63 at
+        # B = 126); NT tiles for the worst case seen in practice (ERGO_EPG_DEC_PAIR_TILES, default ceil(T*k/E*El*2/128))
+        nt = int(os.environ.get("ERGO_EPG_DEC_PAIR_TILES", "0")) or max(
+            1, -(-(2 * T * k * El // self.num_experts) // 128))
+        NR = 128 * nt
+        # expert-major pair rows with no per-expert block padding: rank of the pair among all local pairs
+        le = topi.to(torch.int32) - self.e_lo
+        inm = (le >= 0) & (le < El)  # [T, k]
+        lec = torch.where(inm, le, torch.full_like(le, El)).reshape(-1)  # [M]
+        oh = torch.nn.functional.one_hot(lec.to(torch.long), El + 1).to(torch.float32)  # [M, El + 1]
+        n_e = oh.sum(0)  # pairs per local expert (+ non-local bucket)
+        start = torch.cumsum(n_e, 0) - n_e  # expert-major start row
+        rank_in_e = (torch.cumsum(oh, 0) * oh).sum(1) - 1.0
+        row = (oh * start.unsqueeze(0)).sum(1) + rank_in_e  # [M] row in the expert-major list
+        keep = inm.reshape(-1) & (row < float(NR))
+        row = torch.where(keep, row, torch.full_like(row, float(NR))).to(torch.long)
+        tok_f = torch.arange(T, device=dev, dtype=torch.long).unsqueeze(1).expand(T, k).reshape(-1)
+        tok_rows = torch.full((NR + 1,), T, dtype=torch.long, device=dev).scatter(0, row, tok_f)[:NR]  # [NR]
+        e_f = lec.to(torch.long)
+        e_rows = torch.full((NR + 1,), El, dtype=torch.long, device=dev).scatter(0, row, e_f)[:NR]  # [NR]
+        w_pair = aff.gather(1, topi.to(torch.long)).reshape(-1)
+        w_rows = torch.zeros(NR + 1, dtype=torch.float32, device=dev).scatter(0, row, w_pair)[:NR]  # [NR]
+        valid = e_rows < El
+        xz = torch.cat([xb, torch.zeros(1, H, dtype=xb.dtype, device=dev)], 0)
+        lmask = n_e[:El] > 0
+        ids, cnt = _mxk.split_routed(lmask, nprog)
+        ys = []
+        for t0 in range(0, NR, 128):
+            xg = xz.index_select(0, tok_rows[t0 : t0 + 128]).contiguous()  # [128, H]
+            if envs_cpu_mode():
+                yt = _mxk.ref_x8_moe_slots_hs(xg, self.up, self.up_sc, self.down, self.down_sc, ids, ids, cnt, El, itp)
+            else:
+                from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+                kern = wrap_nki(_mxk.mx_moe_slots_hs_bf16)
+                kern = kern[nprog] if nprog > 1 else kern
+                yspec = torch.zeros(El, 1, dtype=torch.int32, device=dev)
+                hspec = torch.zeros(itp, 1, dtype=torch.int32, device=dev)
+                offs = _mxk.routed_offsets_slots_hs(ids, ids, self.up, self.up_sc, self.down, self.down_sc, 128, H,
+                                                    itp)
+                yt = kern(xg, self.up, self.up_sc, self.down, self.down_sc, offs, cnt, yspec, hspec)
+                yt = yt if isinstance(yt, torch.Tensor) else yt[0]  # [itp, El, 128, Hs] bf16 (unrouted: garbage)
+            # each pair row keeps its own expert's output: one-hot over experts [128, El]
+            sel = (e_rows[t0 : t0 + 128].unsqueeze(1) == torch.arange(El, device=dev).unsqueeze(0))  # [128, El]
+            sel = sel & lmask.unsqueeze(0)
+            yt = torch.where(sel.t().view(1, El, 128, 1), yt.float(), torch.zeros(1, 1, 1, 1, device=dev)).sum(1)
+            ys.append(yt.to(self.dtype))  # [itp, 128, Hs]
+        yp = ys[0] if len(ys) == 1 else torch.cat(ys, 1)  # [itp, NR, Hs] I-partials of each pair row
+        yp = G.reduce_scatter(yp, dim=0)[0] if itp > 1 else yp[0]  # [NR, Hs] full outputs, this rank's columns
+        yb = torch.where(valid.unsqueeze(-1), yp.float(), torch.zeros(1, 1, device=dev))
+        ss = yb.pow(2).sum(-1)  # [NR]
+        if itp > 1:
+            ss = G.all_reduce(ss)
+        rstd = torch.rsqrt(ss / H + self.eps).unsqueeze(-1)
+        g_loc = self._expert_norm_full()[self.e_lo : self.e_lo + El, j * Hs : (j + 1) * Hs]  # [El, Hs]
+        g_row = torch.cat([g_loc, torch.zeros(1, Hs, dtype=g_loc.dtype, device=dev)], 0).index_select(0, e_rows)
+        yn = ((yb * rstd) * g_row).to(self.dtype).float()  # [NR, Hs]
+        selt = (tok_rows.unsqueeze(0) == torch.arange(T, device=dev, dtype=tok_rows.dtype).unsqueeze(1))  # [T, NR]
+        wmat = torch.where(selt & valid.unsqueeze(0), w_rows.unsqueeze(0), torch.zeros(1, 1, device=dev))
+        contrib = torch.matmul(wmat, yn)  # [T, Hs]
+        if itp > 1:
+            s_ = (torch.arange(itp, device=dev) == G.rank_in_group).to(contrib.dtype)
+            contrib = (s_.view(1, itp, 1) * contrib.unsqueeze(1)).reshape(T, H)
+        shared_part = self.shared.partial(x).float()
+        both = self.tp_group.all_reduce(torch.stack([contrib, shared_part], 0))  # [2, T, H]
+        shared = (_rms(both[1].to(self.dtype), self.eps) * self.shared_norm.float()).to(self.dtype)
+        return both[0].to(self.dtype) + shared
+
     def _expert_norm_full(self):
         return self.expert_norm
 
@@ -1159,6 +1256,10 @@ class ErgoMoE(nn.Module):
                 from vllm_neuron.parallel.neuron_parallel_state import get_neuron_ep_degree
 
                 if get_neuron_ep_degree() == self.epg:
+                    # pair space from ERGO_EPG_DEC_PAIRS_MIN_T rows (default 16): the [El, B, H] glue of the grouped
+                    # path grows with B, the pair-space glue with B * k * El / E
+                    if x.shape[0] >= int(os.environ.get("ERGO_EPG_DEC_PAIRS_MIN_T", "16")):
+                        return self._forward_epg_decode_pairs(x, xb, aff, topi)
                     return self._forward_epg_decode_grouped(x, xb, aff, mask)
             grouped = (not is_decode) and os.environ.get("ERGO_EPG_GROUPED", "1") == "1"
             if grouped:
