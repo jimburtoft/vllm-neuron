@@ -433,6 +433,34 @@ def repack_x8(q, s):
     return rec, fac
 
 
+def ref_x8_expert_masked(x, up_rec, up_fac, dn_rec, dn_fac, m):
+    """ref_x8_expert with a [T, 1] 0/1 row mask applied to relu(x W_up) before squaring (as the pair kernel)."""
+    import torch
+
+    h = torch.relu(x.float() @ _ref_deq_x8(up_rec, up_fac)) * m
+    h = (h * h).to(torch.bfloat16).float()
+    return (h @ _ref_deq_x8(dn_rec, dn_fac)).float()
+
+
+def _ref_deq_x8(rec, fac):
+    """x8 records -> W [K, N] fp32 (as ref_x8_expert)."""
+    import torch
+
+    e2m1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+                        device=rec.device)
+    rows, nb = rec.shape
+    KT, NC = rows // P, nb // X8_ROW
+    r = rec.reshape(KT, P, NC, X8_PER_CHUNK, 5, 4).to(torch.int64)
+    sh = r[..., 0, :]
+    sh = torch.where(sh >= 128, sh - 256, sh) // 4
+    d = r[..., 1:, :]
+    lo, hi = e2m1[d & 15], e2m1[d >> 4]
+    v = torch.stack([lo, hi], dim=-2).reshape(KT, P, NC, X8_PER_CHUNK, 8, 4)
+    v = v * torch.exp2(sh.float()).unsqueeze(-2)
+    W = v.permute(0, 1, 4, 2, 3, 5).reshape(KT * P * 8, NC * X8_PER_CHUNK * 4)
+    return W * fac.reshape(1, -1)
+
+
 def ref_x8_expert(x, up_rec, up_fac, dn_rec, dn_fac):
     """Torch twin of mx_expert_mlp_v3 (CPU mode): decode records, matmul in fp32, bf16 h."""
     import torch
@@ -599,7 +627,7 @@ _HWDGE = _os.environ.get("ERGO_MX_HWDGE", "0") == "1"  # weight-record DMAs on h
 
 
 def _proj_x8_static(out_hbm, out_off, xT, rec, rec_off, fac, fac_off, K, N, T, act_relu2, xT8=None, xsc=None,
-                    out_hs=None):
+                    out_hs=None, row_scale=None, acc_hbm=None, acc_base=0):
     """out_hbm [1, *] flat; *_off: SBUF [1, 1] int32 tensors with the expert's element base offsets.
 
     xT8 (optional, float8_e4m3 [P, K/1024, 8, T]) + xsc (f32 [T, 1] per-token dequant scale): fp8 activations and
@@ -637,13 +665,21 @@ def _proj_x8_static(out_hbm, out_off, xT, rec, rec_off, fac, fac_off, K, N, T, a
         nisa.tensor_tensor(dst=o32, data1=ps, data2=f, op=nl.multiply)
         if xsc is not None:
             nisa.tensor_scalar(dst=o32, data=o32, op0=nl.multiply, operand0=xsc)
-        o = nl.ndarray((T, NCHUNK), dtype=out_hbm.dtype, buffer=nl.sbuf)
+        o = nl.ndarray((T, NCHUNK), dtype=(acc_hbm if acc_hbm is not None else out_hbm).dtype, buffer=nl.sbuf)
         if act_relu2:
             nisa.tensor_scalar(dst=o32, data=o32, op0=nl.maximum, operand0=0.0)
+            if row_scale is not None:  # [T, 1] 0/1 row mask: rows of other experts' pairs -> h = 0
+                nisa.tensor_scalar(dst=o32, data=o32, op0=nl.multiply, operand0=row_scale)
             nisa.tensor_tensor(dst=o, data1=o32, data2=o32, op=nl.multiply)
         else:
             nisa.tensor_copy(dst=o, src=o32)
-        if out_off is None:
+        if acc_hbm is not None:
+            # accumulate into the shared H-split output [NS, T, Hs] (fp32): DMA-engine add (read-modify-write)
+            hs, _ = out_hs
+            col = c * NCHUNK
+            dst = acc_hbm.ap(pattern=[[hs, T], [1, NCHUNK]], offset=acc_base + (col // hs) * T * hs + col % hs)
+            nisa.dma_compute(dst=dst, srcs=[dst, o], reduce_op=nl.add)
+        elif out_off is None:
             nisa.dma_copy(dst=out_hbm.ap(pattern=[[N, T], [1, NCHUNK]], offset=c * NCHUNK), src=o)
         elif out_hs is not None:
             # H-split output [NS, rows, T, Hs]: column chunk c goes to shard (c * 512) // Hs at column (c * 512) % Hs;
@@ -757,6 +793,134 @@ def _moe_v5_impl(x, up_rec, up_fac, dn_rec, dn_fac, offs, cnt, y_dtype, y_rows=N
                             o5[0:1, _OFF_DNF:_OFF_DNF + 1], I, H, T, act_relu2=False, out_hs=hs_arg)
 
     nl.fori_loop(0, n_reg, body_e)
+    return y
+
+
+def _moe_pairs_impl(x, rowe, up_rec, up_fac, dn_rec, dn_fac, offs, cnt, n_hsplit):
+    """Pair-tile decode MoE. x [T, H] bf16: T <= 128 gathered pair rows; rowe [T, 1] f32: local expert of each row
+    (E_L for padding). offs [NPROG, EH, 6] (``pair_offsets``: expert element offsets, word 5 = expert id).
+    For each routed local expert (runtime loop per program): h = relu2(x @ up_e) * [rowe == e], y += h @ down_e.
+    Output y f32 [NPROG, NS, T, H/NS]: one contiguous partial per program (the caller sums the NPROG partials)."""
+    T, H = x.shape
+    E_L = up_rec.shape[0]
+    I = up_fac.shape[2]
+    EH = offs.shape[1]
+    NW = offs.shape[2]
+    assert T <= P and H % (n_hsplit * NCHUNK) == 0 and I % 1024 == 0
+    pid = nl.program_id(0) if nl.program_ndim() > 0 else 0
+    nprog = nl.num_programs(0) if nl.program_ndim() > 0 else 1
+    Hs = H // n_hsplit
+    y = nl.ndarray((nprog, n_hsplit, T, Hs), dtype=nl.float32, buffer=nl.shared_hbm)
+    h_all = nl.ndarray((nprog, T * I), dtype=nl.bfloat16, buffer=nl.shared_hbm)
+    up_f = up_rec.reshape((1, E_L * up_rec.shape[1] * up_rec.shape[2]))
+    dn_f = dn_rec.reshape((1, E_L * dn_rec.shape[1] * dn_rec.shape[2]))
+    upfac_f = up_fac.reshape((1, E_L * I))
+    dnfac_f = dn_fac.reshape((1, E_L * H))
+    # this program's accumulator: the contiguous [NS, T, Hs] block pid of y, zeroed first
+    y_flat = y.reshape((1, nprog * n_hsplit * T * Hs))
+    z = nl.ndarray((T, NCHUNK), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.memset(z, 0.0)
+    for sh in range(n_hsplit):
+        for c in range(Hs // NCHUNK):
+            nisa.dma_copy(dst=y_flat.ap(pattern=[[Hs, T], [1, NCHUNK]],
+                                        offset=pid * n_hsplit * T * Hs + sh * T * Hs + c * NCHUNK), src=z)
+    acc_f = y_flat
+
+    x_sb = nl.ndarray((T, H), dtype=nl.bfloat16, buffer=nl.sbuf)
+    nisa.dma_copy(dst=x_sb, src=x)
+    xT = nl.ndarray((P, H // 1024, 8, T), dtype=nl.bfloat16, buffer=nl.sbuf)
+    _x_to_passT(xT, x_sb, T, H)
+    re_sb = nl.ndarray((T, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=re_sb, src=rowe)
+
+    offs_sb = nl.ndarray((1, EH * NW), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=offs_sb, src=offs.reshape((offs.shape[0], EH * NW))[pid:pid + 1, 0:EH * NW])
+    eidf = nl.ndarray((1, EH), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=eidf, src=offs_sb.reshape((1, EH, NW))[0:1, 0:EH, 5])
+    cnt_sb = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=cnt_sb, src=cnt[pid:pid + 1, 0:1])
+    n_reg = nisa.register_alloc()
+    nisa.register_load(n_reg, cnt_sb)
+    h_row = h_all[pid:pid + 1, 0:T * I]
+    hs_arg = (Hs, T * Hs)
+
+    offs_f = offs.reshape((1, offs.shape[0] * EH * NW))
+
+    def body_e(i):
+        o6 = nl.ndarray((1, NW), dtype=nl.int32, buffer=nl.sbuf)
+        offs3 = offs_sb.reshape((1, EH, NW))
+        nisa.tensor_copy(dst=o6, src=offs3.ap(pattern=[[EH * NW, 1], [1, NW]], offset=0, scalar_offset=i, indirect_dim=1))
+        i6 = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)  # element offset of entry i's words: i * NW
+        nisa.tensor_scalar(dst=i6, data=o6[0:1, 4:5], op0=nl.add, operand0=0)
+        # row mask [T, 1] = (rowe == row-mask id of entry i): read the id into every row (DMA broadcast)
+        efi = nl.ndarray((T, 1), dtype=nl.int32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=efi, src=offs_f.ap(pattern=[[0, T], [1, 1]], offset=pid * EH * NW + 5, scalar_offset=i6,
+                                             indirect_dim=1))
+        efb = nl.ndarray((T, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=efb, src=efi)
+        msk = nl.ndarray((T, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=msk, data1=re_sb, data2=efb, op=nl.equal)
+        _proj_x8_static(h_row, None, xT, up_f, o6[0:1, _OFF_UP:_OFF_UP + 1], upfac_f, o6[0:1, _OFF_UPF:_OFF_UPF + 1],
+                        H, I, T, act_relu2=True, row_scale=msk)
+        h_sb = nl.ndarray((T, I), dtype=nl.bfloat16, buffer=nl.sbuf)
+        nisa.dma_copy(dst=h_sb, src=h_row.reshape((T, I)))
+        hT = nl.ndarray((P, I // 1024, 8, T), dtype=nl.bfloat16, buffer=nl.sbuf)
+        _x_to_passT(hT, h_sb, T, I)
+        _proj_x8_static(None, None, hT, dn_f, o6[0:1, _OFF_DN:_OFF_DN + 1], dnfac_f, o6[0:1, _OFF_DNF:_OFF_DNF + 1],
+                        I, H, T, act_relu2=False, out_hs=hs_arg, acc_hbm=acc_f, acc_base=pid * n_hsplit * T * Hs)
+
+    nl.fori_loop(0, n_reg, body_e)
+    return y
+
+
+@nki.jit
+def mx_moe_pairs_hs_f32(x, rowe, up_rec, up_fac, dn_rec, dn_fac, offs, cnt, hspec):
+    """Pair-tile decode MoE (see _moe_pairs_impl): y f32 [NPROG, NS, T, H/NS] per-program partials."""
+    return _moe_pairs_impl(x, rowe, up_rec, up_fac, dn_rec, dn_fac, offs, cnt, hspec.shape[0])
+
+
+def pair_offsets(ids, up_rec, up_fac, dn_rec, dn_fac, H, n_routed=None):
+    """offs i32 [NPROG, EH, 6] for mx_moe_pairs_hs_f32: expert element offsets (words 0-3), 0 (word 4), row-mask id
+    (word 5); word 4 = the entry's element offset in its program row (i * 6, read back by the kernel).
+
+    ``split_routed`` pads the programs' equal trip counts by repeating a routed expert. The pair kernel ACCUMULATES,
+    so a repeat would add that expert twice: entries past the ``n_routed`` routed experts (global entry
+    i * NPROG + p) get row-mask id -1, which matches no row (their matmuls still run, their h is all zero)."""
+    import torch
+
+    up_stride = up_rec.shape[1] * up_rec.shape[2]
+    dn_stride = dn_rec.shape[1] * dn_rec.shape[2]
+    I = up_fac.shape[2]
+    e = ids.to(torch.int32)
+    mid = e
+    if n_routed is not None:
+        nprog, eh = ids.shape
+        ent = (torch.arange(eh, device=ids.device, dtype=torch.int32).unsqueeze(0) * nprog
+               + torch.arange(nprog, device=ids.device, dtype=torch.int32).unsqueeze(1))  # [NPROG, EH]
+        mid = torch.where(ent < n_routed.to(torch.int32), e, torch.full_like(e, -1))
+    nprog_, eh_ = ids.shape
+    eo = (torch.arange(eh_, device=ids.device, dtype=torch.int32) * 6).unsqueeze(0).expand(nprog_, eh_)
+    return torch.stack([e * up_stride, e * I, e * dn_stride, e * H, eo, mid], dim=-1).contiguous()
+
+
+def ref_x8_moe_pairs_hs(x, rowe, up_rec, up_fac, dn_rec, dn_fac, ids, cnt, ns, offs=None):
+    """Torch twin of mx_moe_pairs_hs_f32 (returns the per-program partials, like the kernel). ``offs`` (from
+    ``pair_offsets``) supplies the row-mask ids (word 5); without it the expert ids are used."""
+    import torch
+
+    T, H = x.shape
+    nprog = ids.shape[0]
+    y = torch.zeros(nprog, ns, T, H // ns, dtype=torch.float32, device=x.device)
+    for p in range(nprog):
+        acc = torch.zeros(T, H, dtype=torch.float32, device=x.device)
+        for i in range(int(cnt[p, 0])):
+            e = int(ids[p, i])
+            mid = int(offs[p, i, 5]) if offs is not None else e
+            m = (rowe.reshape(-1) == float(mid)).to(torch.float32).unsqueeze(1)
+            # same math as ref_x8_expert, with the row mask on h before the square (h = relu(xW)^2 * m^2 = * m)
+            out = ref_x8_expert_masked(x, up_rec[e], up_fac[e], dn_rec[e], dn_fac[e], m)
+            acc = acc + out.float()
+        y[p] = acc.view(T, ns, H // ns).permute(1, 0, 2)
     return y
 
 

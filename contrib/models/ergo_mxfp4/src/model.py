@@ -1196,28 +1196,24 @@ class ErgoMoE(nn.Module):
         xz = torch.cat([xb, torch.zeros(1, H, dtype=xb.dtype, device=dev)], 0)
         lmask = n_e[:El] > 0
         ids, cnt = _mxk.split_routed(lmask, nprog)
+        offs = _mxk.pair_offsets(ids, self.up, self.up_sc, self.down, self.down_sc, H, lmask.to(torch.int32).sum())
         ys = []
         for t0 in range(0, NR, 128):
             xg = xz.index_select(0, tok_rows[t0 : t0 + 128]).contiguous()  # [128, H]
+            rowe = e_rows[t0 : t0 + 128].to(torch.float32).unsqueeze(1).contiguous()  # [128, 1] local expert (El: pad)
             if envs_cpu_mode():
-                yt = _mxk.ref_x8_moe_slots_hs(xg, self.up, self.up_sc, self.down, self.down_sc, ids, ids, cnt, El, itp)
+                yt = _mxk.ref_x8_moe_pairs_hs(xg, rowe, self.up, self.up_sc, self.down, self.down_sc, ids, cnt, itp,
+                                              offs)
             else:
                 from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
-                kern = wrap_nki(_mxk.mx_moe_slots_hs_bf16)
+                kern = wrap_nki(_mxk.mx_moe_pairs_hs_f32)
                 kern = kern[nprog] if nprog > 1 else kern
-                yspec = torch.zeros(El, 1, dtype=torch.int32, device=dev)
                 hspec = torch.zeros(itp, 1, dtype=torch.int32, device=dev)
-                offs = _mxk.routed_offsets_slots_hs(ids, ids, self.up, self.up_sc, self.down, self.down_sc, 128, H,
-                                                    itp)
-                yt = kern(xg, self.up, self.up_sc, self.down, self.down_sc, offs, cnt, yspec, hspec)
-                yt = yt if isinstance(yt, torch.Tensor) else yt[0]  # [itp, El, 128, Hs] bf16 (unrouted: garbage)
-            # each pair row keeps its own expert's output: one-hot over experts [128, El]
-            sel = (e_rows[t0 : t0 + 128].unsqueeze(1) == torch.arange(El, device=dev).unsqueeze(0))  # [128, El]
-            sel = sel & lmask.unsqueeze(0)
-            yt = torch.where(sel.t().view(1, El, 128, 1), yt.float(), torch.zeros(1, 1, 1, 1, device=dev)).sum(1)
-            ys.append(yt.to(self.dtype))  # [itp, 128, Hs]
-        yp = ys[0] if len(ys) == 1 else torch.cat(ys, 1)  # [itp, NR, Hs] I-partials of each pair row
+                yt = kern(xg, rowe, self.up, self.up_sc, self.down, self.down_sc, offs, cnt, hspec)
+                yt = yt if isinstance(yt, torch.Tensor) else yt[0]  # [NPROG, itp, 128, Hs] f32 partials
+            ys.append(yt.sum(0).to(self.dtype))  # [itp, 128, Hs]: each pair row's own expert I-partial
+        yp = ys[0] if len(ys) == 1 else torch.cat(ys, 1)  # [itp, NR, Hs]
         yp = G.reduce_scatter(yp, dim=0)[0] if itp > 1 else yp[0]  # [NR, Hs] full outputs, this rank's columns
         yb = torch.where(valid.unsqueeze(-1), yp.float(), torch.zeros(1, 1, device=dev))
         ss = yb.pow(2).sum(-1)  # [NR]
