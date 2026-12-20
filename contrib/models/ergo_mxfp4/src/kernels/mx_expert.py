@@ -816,15 +816,17 @@ def _moe_pairs_impl(x, rowe, up_rec, up_fac, dn_rec, dn_fac, offs, cnt, n_hsplit
     dn_f = dn_rec.reshape((1, E_L * dn_rec.shape[1] * dn_rec.shape[2]))
     upfac_f = up_fac.reshape((1, E_L * I))
     dnfac_f = dn_fac.reshape((1, E_L * H))
-    # this program's accumulator: the contiguous [NS, T, Hs] block pid of y, zeroed first
+    # this program's accumulator: an INTERNAL HBM scratch [NPROG, NS, T, Hs] (a static DMA inside the runtime loop
+    # may only read an internal tensor, NCC_IBIR251), zeroed first and copied to the output after the loop
+    acc_t = nl.ndarray((nprog, n_hsplit, T, Hs), dtype=nl.float32, buffer=nl.hbm)
     y_flat = y.reshape((1, nprog * n_hsplit * T * Hs))
+    acc_f = acc_t.reshape((1, nprog * n_hsplit * T * Hs))
     z = nl.ndarray((T, NCHUNK), dtype=nl.float32, buffer=nl.sbuf)
     nisa.memset(z, 0.0)
     for sh in range(n_hsplit):
         for c in range(Hs // NCHUNK):
-            nisa.dma_copy(dst=y_flat.ap(pattern=[[Hs, T], [1, NCHUNK]],
-                                        offset=pid * n_hsplit * T * Hs + sh * T * Hs + c * NCHUNK), src=z)
-    acc_f = y_flat
+            nisa.dma_copy(dst=acc_f.ap(pattern=[[Hs, T], [1, NCHUNK]],
+                                       offset=pid * n_hsplit * T * Hs + sh * T * Hs + c * NCHUNK), src=z)
 
     x_sb = nl.ndarray((T, H), dtype=nl.bfloat16, buffer=nl.sbuf)
     nisa.dma_copy(dst=x_sb, src=x)
@@ -870,6 +872,12 @@ def _moe_pairs_impl(x, rowe, up_rec, up_fac, dn_rec, dn_fac, offs, cnt, n_hsplit
                         I, H, T, act_relu2=False, out_hs=hs_arg, acc_hbm=acc_f, acc_base=pid * n_hsplit * T * Hs)
 
     nl.fori_loop(0, n_reg, body_e)
+    cp = nl.ndarray((T, NCHUNK), dtype=nl.float32, buffer=nl.sbuf)
+    for sh in range(n_hsplit):
+        for c in range(Hs // NCHUNK):
+            o_ = pid * n_hsplit * T * Hs + sh * T * Hs + c * NCHUNK
+            nisa.dma_copy(dst=cp, src=acc_f.ap(pattern=[[Hs, T], [1, NCHUNK]], offset=o_))
+            nisa.dma_copy(dst=y_flat.ap(pattern=[[Hs, T], [1, NCHUNK]], offset=o_), src=cp)
     return y
 
 
