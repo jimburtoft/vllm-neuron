@@ -302,6 +302,12 @@ class NeuronModelRunnerV2:
         )
         if self.packed_prefill_limit == 0:
             self.packed_prefill_rows = 1
+        if self.packed_prefill_rows > 1 and packed_prefill.block_align_requested():
+            # The llama3 module trusts the flag and takes the whole-block KV write on
+            # packed graphs; this runner lays prompts back to back, so refuse.
+            raise ValueError(
+                f"{packed_prefill.BLOCK_ALIGN_ENV}=1 is supported on the V1 model runner only"
+            )
         if self.packed_prefill_rows > 1:
             logger.info(
                 "Packed prefill: prefill buckets <= %d take %d request rows.",

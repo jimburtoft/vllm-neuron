@@ -347,6 +347,14 @@ class NeuronScheduler(Scheduler):
             self.max_prefills_per_batch, self.num_batched_tokens_buckets
         )
         self._packed_token_budget: int = 0
+        # VLLM_NEURON_PACKED_PREFILL_BLOCK_ALIGN=1: the runner pads every packed
+        # prompt but the last to a KV-block boundary; admission counts each
+        # prompt at its block-rounded length so the step still fits the budget.
+        self._packed_align: int = (
+            int(vllm_config.cache_config.block_size)
+            if packed_prefill.block_align_requested()
+            else 0
+        )
         if self.max_prefills_per_batch > 1:
             self._packed_token_budget = packed_prefill.packed_bucket_limit(
                 self.num_batched_tokens_buckets,
@@ -1257,7 +1265,14 @@ class NeuronScheduler(Scheduler):
             return False
         if not all(self._is_packable_prefill(r) for r in self.waiting):
             return False
-        total = request.num_tokens + sum(r.num_tokens for r in self.waiting)
+        from vllm_neuron.vllm.core.packed_prefill import aligned_len
+
+        # Block-aligned packing (_packed_align > 0) rounds every prompt up to a
+        # block (conservative: the runner leaves the last row unrounded).
+        a = self._packed_align
+        total = aligned_len(request.num_tokens, a) + sum(
+            aligned_len(r.num_tokens, a) for r in self.waiting
+        )
         if total > self._packed_token_budget:
             return False
         live = self._kv_in_use() + len(self.waiting) + 1

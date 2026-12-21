@@ -222,40 +222,105 @@ def bucket_for(total: int, buckets: list[int]) -> int:
     raise ValueError(f"packed prefill of {total} tokens exceeds the largest bucket {buckets[-1]}")
 
 
-def pack_padding(actual: list[int], buckets: list[int]) -> list[int]:
-    """Per-row padded token counts of a packed prefill: all padding on the last row.
+BLOCK_ALIGN_ENV = "VLLM_NEURON_PACKED_PREFILL_BLOCK_ALIGN"
+
+
+def block_align_requested() -> bool:
+    """``VLLM_NEURON_PACKED_PREFILL_BLOCK_ALIGN=1`` (default off).
+
+    Every packed prompt but the last is padded up to a KV-block boundary, so
+    each prompt starts at in-block position 0 of its first block and every
+    ``block_size`` chunk of the step fills one cache block or is all padding.
+    A packed FP8 K cache can then take the whole-block write (no per-token
+    partner gather; ``VLLM_NEURON_LLAMA3_PACKED_K_NOGATHER``). Costs up to
+    ``block_size - 1`` pad tokens per prompt against the packed token budget.
+    Graph-changing for llama3 (the packed graph takes the block write). V1
+    runner only; GPT-OSS (``packed_real_tokens`` masks by position) is not
+    supported.
+    """
+    return (os.getenv(BLOCK_ALIGN_ENV) or "0").strip() == "1"
+
+
+def aligned_len(n: int, align: int) -> int:
+    """``n`` rounded up to a multiple of ``align`` (``align`` <= 1: ``n``).
+
+    Example:
+        >>> aligned_len(1000, 32), aligned_len(1024, 32), aligned_len(5, 0)
+        (1024, 1024, 5)
+    """
+    if align <= 1:
+        return int(n)
+    return -(-int(n) // align) * align
+
+
+def packed_total(actual: list[int], align: int = 0) -> int:
+    """Step tokens before bucket padding: every row but the last rounded to ``align``.
+
+    Example:
+        >>> packed_total([13, 40, 70], 32), packed_total([13, 40, 70])
+        (166, 123)
+    """
+    if not actual:
+        return 0
+    return sum(aligned_len(a, align) for a in actual[:-1]) + int(actual[-1])
+
+
+def pack_padding(actual: list[int], buckets: list[int], align: int = 0) -> list[int]:
+    """Per-row padded token counts of a packed prefill.
+
+    ``align`` 0 (default): all padding on the last row. ``align`` > 1 (block
+    size; ``VLLM_NEURON_PACKED_PREFILL_BLOCK_ALIGN``): every row but the last
+    is padded to a multiple of ``align``, and the last row takes the bucket
+    padding. The buckets are multiples of the block size, so every row then
+    starts at a block boundary.
 
     Example:
         >>> pack_padding([13, 40, 70], [128, 256, 512])
         [13, 40, 75]
         >>> pack_padding([100], [128, 256])
         [128]
+        >>> pack_padding([13, 40, 70], [128, 256, 512], align=32)
+        [32, 64, 160]
     """
     if not actual:
         return []
-    total = int(sum(actual))
-    out = [int(a) for a in actual]
+    out = [aligned_len(a, align) for a in actual[:-1]] + [int(actual[-1])]
+    total = int(sum(out))
     out[-1] += bucket_for(total, buckets) - total
     return out
 
 
-def segment_bounds(actual: list[int] | np.ndarray, total: int) -> tuple[np.ndarray, np.ndarray]:
+def segment_bounds(
+    actual: list[int] | np.ndarray, total: int, padded: list[int] | np.ndarray | None = None
+) -> tuple[np.ndarray, np.ndarray]:
     """Per-token [start, end) of the token's prompt in the packed layout (int32).
 
-    ``actual``: real token counts of the rows, back to back from 0. Tokens from
-    ``sum(actual)`` to ``total`` are padding and form their own segment, so a
-    prompt attends exactly its own real tokens wherever it sits in the step.
+    ``actual``: real token counts of the rows. ``padded`` (optional): the rows'
+    padded token counts (``pack_padding``); default: the rows sit back to back
+    from 0 and tokens from ``sum(actual)`` to ``total`` are padding. Every run
+    of padding forms its own segment, so a prompt attends exactly its own real
+    tokens wherever it sits in the step.
 
     Example:
         >>> lo, hi = segment_bounds([2, 3], 7)
         >>> lo.tolist(), hi.tolist()
         ([0, 0, 2, 2, 2, 5, 5], [2, 2, 5, 5, 5, 7, 7])
+        >>> lo, hi = segment_bounds([2, 3], 8, padded=[4, 4])
+        >>> lo.tolist(), hi.tolist()
+        ([0, 0, 2, 2, 4, 4, 4, 7], [2, 2, 4, 4, 7, 7, 7, 8])
     """
     actual = np.asarray(actual, dtype=np.int64)
-    pad = int(total) - int(actual.sum())
-    if pad < 0:
-        raise ValueError(f"{int(actual.sum())} real tokens exceed the step size {total}")
-    sizes = np.concatenate([actual, [pad]]) if pad else actual
+    if padded is not None:
+        padded = np.asarray(padded, dtype=np.int64)
+        if padded.shape != actual.shape or bool((padded < actual).any()) or int(padded.sum()) != int(total):
+            raise ValueError(f"padded rows {padded.tolist()} do not fit real rows {actual.tolist()} / step {total}")
+        sizes = np.stack([actual, padded - actual], axis=1).reshape(-1)
+        sizes = sizes[sizes > 0]
+    else:
+        pad = int(total) - int(actual.sum())
+        if pad < 0:
+            raise ValueError(f"{int(actual.sum())} real tokens exceed the step size {total}")
+        sizes = np.concatenate([actual, [pad]]) if pad else actual
     ends = np.cumsum(sizes)
     starts = ends - sizes
     return (

@@ -491,6 +491,12 @@ _PACKED_K_BY_POSITION = os.environ.get("VLLM_NEURON_LLAMA3_PACKED_K_BY_POSITION"
 # Graph-changing.
 _PACKED_K_NOGATHER = os.environ.get("VLLM_NEURON_LLAMA3_PACKED_K_NOGATHER", "0") == "1"
 
+# Block-aligned packed prefill (``VLLM_NEURON_PACKED_PREFILL_BLOCK_ALIGN=1``, default off; the
+# runner pads every packed prompt but the last to a block boundary, packed_prefill.pack_padding).
+# A packed-prefill graph is then block-aligned too, so with _PACKED_K_NOGATHER it takes the
+# whole-block write. Graph-changing.
+_PACKED_PREFILL_BLOCK_ALIGN = os.environ.get("VLLM_NEURON_PACKED_PREFILL_BLOCK_ALIGN", "0") == "1"
+
 
 def _native_prefill_attention(q, k, v, scale, bound_min=None, bound_max=None):
     """Causal (or packed block-diagonal) attention in torch ops, attention_cte layouts.
@@ -1314,12 +1320,14 @@ class LlamaAttention(nn.Module):
         else:
             # A one-prompt full prefill (no packed-prefill bounds) starts at position 0 and pads
             # only after its prompt, so every block_size chunk fills one block or is padding. A
-            # packed-prefill graph lays prompts back to back (not block-aligned).
+            # packed-prefill graph lays prompts back to back (not block-aligned), unless the
+            # runner pads each prompt to a block boundary (VLLM_NEURON_PACKED_PREFILL_BLOCK_ALIGN).
             _write_kv_cache(
                 k,
                 v,
                 slot_mapping,
-                block_aligned=attn_metadata[layer_name].get("packed_bound_min") is None,
+                block_aligned=_PACKED_PREFILL_BLOCK_ALIGN
+                or attn_metadata[layer_name].get("packed_bound_min") is None,
             )
 
             # Full prefill: standard flash attention

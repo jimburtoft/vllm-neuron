@@ -1237,11 +1237,27 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         )
         if self.packed_prefill_limit == 0:
             self.packed_prefill_rows = 1
+        # VLLM_NEURON_PACKED_PREFILL_BLOCK_ALIGN=1 (default off): pad every packed
+        # prompt but the last to a KV-block boundary (packed_prefill.pack_padding),
+        # so the packed graph is block-aligned. llama3 family only (GPT-OSS masks
+        # padding by packed_real_tokens / positions, which assumes no inner padding).
+        self.packed_prefill_align = 0
+        if self.packed_prefill_rows > 1 and _packed_prefill.block_align_requested():
+            archs = set(getattr(vllm_config.model_config, "architectures", None) or [])
+            if archs and archs <= {"LlamaForCausalLM", "MistralForCausalLM", "Qwen2ForCausalLM"}:
+                self.packed_prefill_align = int(vllm_config.cache_config.block_size)
+            else:
+                logger.warning(
+                    "%s=1 ignored: block-aligned packing supports the llama3 module only (%s).",
+                    _packed_prefill.BLOCK_ALIGN_ENV,
+                    sorted(archs),
+                )
         if self.packed_prefill_rows > 1:
             logger.info(
-                "Packed prefill: prefill buckets <= %d take %d request rows.",
+                "Packed prefill: prefill buckets <= %d take %d request rows (block align %d).",
                 self.packed_prefill_limit,
                 self.packed_prefill_rows,
+                self.packed_prefill_align,
             )
         # VLLM_NEURON_SWA_RING: SWA layers keep a ring layout in the cache. A
         # segmented or prefix-cached prefill reads prior K/V in the linear
@@ -4253,6 +4269,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             tokens = _packed_prefill.pack_padding(
                 [scheduler_output.num_scheduled_tokens[r] for r in req_ids],
                 self.neuron_config.num_batched_tokens_buckets,
+                align=getattr(self, "packed_prefill_align", 0),
             )
             for req_id, n in zip(req_ids, tokens):
                 scheduler_output.num_scheduled_tokens_padded[req_id] = n
@@ -4456,7 +4473,12 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         )
         if packed_step:
             self._add_packed_prefill_bounds(
-                attn_metadata, actual_num_tokens, total_num_scheduled_tokens_padded
+                attn_metadata,
+                actual_num_tokens,
+                total_num_scheduled_tokens_padded,
+                padded=num_scheduled_tokens_padded
+                if getattr(self, "packed_prefill_align", 0)
+                else None,
             )
 
         # Spec decoding
@@ -4859,7 +4881,12 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         req_ids = self.input_batch.req_ids[:num_reqs]
         if any(self._is_decode_row(i) for i in range(num_reqs)):
             return False
-        total = sum(scheduler_output.num_scheduled_tokens[r] for r in req_ids)
+        from vllm_neuron.vllm.core import packed_prefill as _packed_prefill
+
+        total = _packed_prefill.packed_total(
+            [scheduler_output.num_scheduled_tokens[r] for r in req_ids],
+            getattr(self, "packed_prefill_align", 0),
+        )
         if total > self.packed_prefill_limit:
             return False
         # Mixed mode (segmented prefill on): only whole, fresh prompts take the
@@ -4874,12 +4901,20 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         return True
 
     def _add_packed_prefill_bounds(
-        self, attn_metadata: dict, actual_num_tokens: np.ndarray, total: int
+        self,
+        attn_metadata: dict,
+        actual_num_tokens: np.ndarray,
+        total: int,
+        padded: np.ndarray | None = None,
     ) -> None:
-        """Attach per-token segment bounds (packed_prefill.segment_bounds) to every group."""
+        """Attach per-token segment bounds (packed_prefill.segment_bounds) to every group.
+
+        ``padded``: per-row padded counts when rows carry their own padding
+        (block-aligned packing); None when all padding is on the last row.
+        """
         from vllm_neuron.vllm.core import packed_prefill as _packed_prefill
 
-        lo, hi = _packed_prefill.segment_bounds(actual_num_tokens, total)
+        lo, hi = _packed_prefill.segment_bounds(actual_num_tokens, total, padded=padded)
         lo_t = torch.from_numpy(lo).to(self.device)
         hi_t = torch.from_numpy(hi).to(self.device)
         real_t = torch.tensor(
