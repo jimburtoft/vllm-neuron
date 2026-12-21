@@ -115,6 +115,10 @@ class MuseGlimmerForConditionalGeneration(
     supports_encoder_tp_data: ClassVar[bool] = False
     requires_raw_input_tokens: ClassVar[bool] = False
     is_text_generation_model: ClassVar[bool] = True
+    # Model Runner V2 serves this model with its encoder (vllm-neuron
+    # serves_v2_multimodal): embed_multimodal writes the encoder cache and the
+    # prefill forward takes encoder_embedding_buffer / encoder_slot_mapping.
+    supports_neuron_v2_multimodal: ClassVar[bool] = True
 
     def __init__(self, *, vllm_config=None, prefix: str = "", **kwargs) -> None:
         raise RuntimeError(
