@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: Apache-2.0
+"""DSpark speculative decoding (served as method dflash) on CPU with the tiny target + a tiny random draft:
+greedy output must equal plain greedy decoding (spec decode verifies every draft with the target)."""
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+SCRIPT = r'''
+import json, os, sys
+from vllm import LLM, SamplingParams
+ckpt, draft, spec = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+# TP4: one KV head per rank, as full Ergo at TP64 (the draft's torch decode fallback takes one KV head per rank)
+kw = dict(model=ckpt, tensor_parallel_size=4, max_model_len=256, max_num_seqs=2, block_size=32, enforce_eager=True,
+          enable_prefix_caching=False, num_gpu_blocks_override=64, skip_tokenizer_init=True,
+          max_num_batched_tokens=256, enable_expert_parallel=True,
+          additional_config={"neuron_config": {"ep_degree": 2}})
+# DFlash needs every draft layer in one KV-cache group; Ergo mixes sliding and global layers, so put every layer in
+# one full-attention group (as served with --disable-hybrid-kv-cache-manager)
+kw["disable_hybrid_kv_cache_manager"] = True
+if spec:
+    kw["speculative_config"] = {"method": "dflash", "model": draft, "num_speculative_tokens": 7}
+llm = LLM(**kw)
+P = [[2, 17, 99, 512, 7, 1000, 33, 44], [2] + list(range(300, 330))]
+outs = llm.generate([{"prompt_token_ids": p} for p in P], SamplingParams(max_tokens=16, temperature=0, ignore_eos=True),
+                    use_tqdm=False)
+print("IDS " + json.dumps([list(o.outputs[0].token_ids) for o in outs]))
+'''
+
+
+def _run(ckpt, draft, spec, env):
+    r = subprocess.run([sys.executable, "-c", SCRIPT, ckpt, draft, "1" if spec else "0"], env=env, capture_output=True,
+                       text=True, timeout=3000)
+    line = [ln for ln in r.stdout.splitlines() if ln.startswith("IDS ")]
+    assert line, r.stdout[-4000:] + r.stderr[-4000:]
+    return json.loads(line[-1][4:])
+
+
+@pytest.mark.slow
+def test_dspark_greedy_equals_plain(tiny_checkpoint, tmp_path):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+    from make_tiny_checkpoint import build_dspark
+
+    draft = build_dspark(str(tmp_path / "dspark"), tiny_checkpoint)
+    env = dict(os.environ, VLLM_NEURON_CPU_MODE="1", HF_HUB_OFFLINE="1", VLLM_CACHE_ROOT=str(tmp_path / "vc"),
+               ERGO_MOE_EPG="2")
+    plain = _run(tiny_checkpoint, draft, False, env)
+    spec = _run(tiny_checkpoint, draft, True, env)
+    print("plain", plain, "\nspec ", spec)
+    assert plain == spec
+
+
+def test_dspark_sampling_matches_upstream_algorithm():
+    """propose_query_block: drafts from block positions 0..N-1 (anchor sampling) with the sequential Markov bias,
+    as upstream vLLM DSparkSpeculator._sample_sequential (greedy). Checked on a stub backbone."""
+    import torch
+
+    from ergo_mxfp4_neuron.dspark import ErgoDSparkDraft
+
+    torch.manual_seed(0)
+    R, bl, H, V, r = 3, 8, 16, 50, 4
+    nd = bl - 1
+    m = ErgoDSparkDraft.__new__(ErgoDSparkDraft)
+    torch.nn.Module.__init__(m)
+    m.config = type("C", (), {"block_size": bl, "vocab_size": V, "torch_dtype": torch.float32})()
+    m.num_speculative_tokens = nd
+    m.world_size = 1
+    hidden = torch.randn(R * bl, H)
+    m.model = lambda ids, pos, meta: hidden
+    W = torch.randn(V, H)
+    m.lm_head = lambda h: h @ W.t()
+    m.markov_w1 = torch.randn(V, r)
+    m.markov_w2 = torch.randn(V, r)
+    anchors = torch.tensor([5, 17, 42])
+    ids = torch.full((R, bl), 4); ids[:, 0] = anchors
+    got, _ = m.propose_query_block(ids.reshape(-1), None, None, None)
+    # reference: upstream _sample_sequential with sample_from_anchor=True
+    want = []
+    for q in range(R):
+        prev = int(anchors[q]); row = []
+        for i in range(nd):
+            logits = hidden[q * bl + i] @ W.t() + m.markov_w1[prev] @ m.markov_w2.t()
+            prev = int(torch.argmax(logits)); row.append(prev)
+        want.extend(row)
+    assert got.tolist() == want

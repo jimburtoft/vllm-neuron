@@ -15,6 +15,8 @@ Installed as a ``vllm.general_plugins`` entry point (``pyproject.toml`` in the f
      If two Ergo contribs are installed, the one whose plugin loads last owns this name; set the variable to 0 and
      use the override above.
 
+4. Registers the DSpark draft (``Amazon-FMR/Ergo-dspark``) for ``--speculative-config '{"method": "dflash", ...}'``
+   (:mod:`.dspark`).
 3. Rounds the trimmed sliding-window decode block table to ``lnc * P_MAX`` (:mod:`.swa_lnc_rounding`,
    vllm-neuron issue #307); without it every decode graph fails to compile at LNC 2.
 
@@ -44,3 +46,34 @@ def register() -> None:
     from .swa_lnc_rounding import apply as _swa_lnc_rounding
 
     _swa_lnc_rounding()
+    _register_dspark_draft()
+
+
+def _register_dspark_draft() -> None:
+    """DSpark draft (``Amazon-FMR/Ergo-dspark``) served as ``method: dflash``: vLLM names it
+    ``DFlashDSparkDraftModel``; register that name with vLLM and with vllm-neuron's model list."""
+    from vllm import ModelRegistry
+
+    ModelRegistry.register_model("DFlashDSparkDraftModel", "ergo_mxfp4_neuron.dspark:ErgoDSparkDraft")
+    try:
+        from vllm_neuron.model import registry
+    except Exception:  # noqa: BLE001
+        return
+    if getattr(registry.get_models, "_ergo_dspark", False):
+        return
+    original = registry.get_models
+
+    def get_models():
+        from .dspark import ARCHITECTURE, ErgoDSparkDraft
+
+        return [m for m in original() if m[0] != ARCHITECTURE] + [(ARCHITECTURE, ErgoDSparkDraft)]
+
+    get_models._ergo_dspark = True  # type: ignore[attr-defined]
+    registry.get_models = get_models
+    # the DFlash proposer imported get_models by name: point it at the wrapper too
+    try:
+        from vllm_neuron.vllm.spec_decode import dflash as _dflash
+
+        _dflash.get_models = get_models
+    except Exception:  # noqa: BLE001 - no spec-decode module (older plugin)
+        pass

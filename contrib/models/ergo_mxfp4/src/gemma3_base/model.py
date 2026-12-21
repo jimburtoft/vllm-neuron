@@ -2336,7 +2336,7 @@ class Gemma3ForCausalLM(nn.Module):
                 f"Prompt Length ({T}) must be > world_size ({self.world_size}) for SP."
             )
 
-        hidden_states, _ = self.model(
+        hidden_states, aux_hidden_states = self.model(
             input_ids,
             positions,
             attn_metadata=attn_metadata,
@@ -2344,6 +2344,7 @@ class Gemma3ForCausalLM(nn.Module):
             inputs_embeds=inputs_embeds,
             is_token_ids=is_token_ids,
         )
+        aux_cat = torch.cat(aux_hidden_states, dim=-1) if aux_hidden_states else None
 
         hidden_states_for_logits = torch.index_select(
             hidden_states, dim=0, index=sampling_positions
@@ -2354,6 +2355,8 @@ class Gemma3ForCausalLM(nn.Module):
         logits = self.lm_head(hidden_states_for_logits)
 
         if self.on_device_sampling_config is None:
+            if aux_cat is not None:
+                return logits, aux_cat
             return logits
 
         sampled_tokens = self.sampler(
@@ -2370,9 +2373,22 @@ class Gemma3ForCausalLM(nn.Module):
         if spec_decode_metadata is not None:
             from vllm_neuron.nn.rejection_sampler import rejection_sampler
 
-            return rejection_sampler(spec_decode_metadata, sampled_tokens)
+            rs = rejection_sampler(spec_decode_metadata, sampled_tokens)
+            if aux_cat is not None:
+                return rs, aux_cat, gathered_logits
+            return rs
 
+        if aux_cat is not None:
+            return sampled_tokens, aux_cat, gathered_logits
         return sampled_tokens, gathered_logits
+
+    # ── speculative-decoding target interface (Eagle3 / DFlash / DSpark aux states) ──
+    def set_aux_hidden_state_layers(self, layers) -> None:
+        if layers is not None:
+            self.model.aux_hidden_state_layers = tuple(int(i) for i in layers)
+
+    def get_eagle3_aux_hidden_state_layers(self):
+        return tuple(getattr(self.model, "aux_hidden_state_layers", ()) or ())
 
     @classmethod
     def from_configs(cls, hf_config: PretrainedConfig, neuron_config: NeuronConfig):

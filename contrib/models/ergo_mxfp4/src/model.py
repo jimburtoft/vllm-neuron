@@ -1586,7 +1586,12 @@ class ErgoModel(nn.Module):
         if _dump:
             _dbg = {"embed": hidden_states.detach().clone(), "positions": positions.detach().clone()}
             _DBG["d"] = _dbg
+        aux_hidden_states = []
+        aux_layers = getattr(self, "aux_hidden_state_layers", ())
         for layer in self.layers:
+            if layer.layer_idx in aux_layers:
+                # speculative decoding (DSpark / DFlash / Eagle3): the INPUT of this layer = output of the previous
+                aux_hidden_states.append(hidden_states.to(dtype))
             sliding = layer.self_attn.is_sliding
             hidden_states = layer(
                 hidden_states,
@@ -1615,7 +1620,8 @@ class ErgoModel(nn.Module):
         hidden_states = self.norm(hidden_states).to(dtype)
         if is_prefill and self.world_size > 1:
             hidden_states = self.tp_group.all_gather(hidden_states, dim=0)
-        return hidden_states, []
+            aux_hidden_states = [self.tp_group.all_gather(a, dim=0) for a in aux_hidden_states]
+        return hidden_states, aux_hidden_states
 
 
 # =============================================================================
@@ -1650,7 +1656,14 @@ class _FP32OutLMHead(neuron_nn.ColumnParallelLinear):
         return all_gather_tensor(local_output, gather_dim=1, group=self.tp_group)
 
 
-class ErgoForCausalLM(Gemma3ForCausalLM):
+from vllm_neuron.vllm.spec_decode.decorator import async_speculative_decoding  # noqa: E402
+
+
+from vllm.model_executor.models.interfaces import SupportsEagle3  # noqa: E402
+
+
+@async_speculative_decoding
+class ErgoForCausalLM(Gemma3ForCausalLM, SupportsEagle3):
     is_text_generation_model = True
 
     def __init__(self, config: ErgoConfig | None = None, *, vllm_config=None, prefix: str = ""):

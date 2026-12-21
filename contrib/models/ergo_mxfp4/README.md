@@ -42,9 +42,14 @@ inside NKI kernels on the GpSimd engine, so the whole 1.1T-parameter model fits 
 cross-core reduction of expert outputs stays inside one device (on-chip links); only one small combine per layer
 crosses devices. This is the Trn2 mapping of the EP16 x TP8 layout used for Ergo on Trn3.
 
-- **Decode** (`_forward_epg_decode_grouped`): each core runs only its group's routed experts; the partial outputs are
-  reduce-scattered along H inside the device, the per-expert RMSNorm takes the full-H sum of squares (tiny in-device
-  all-reduce), and one TP all-reduce of `[2, B, H]` sums the groups and the shared expert.
+- **Decode, small batch** (`_forward_epg_decode_grouped`, < 16 rows): each core runs only its group's routed
+  experts over the batch; the partial outputs are reduce-scattered along H inside the device, the per-expert RMSNorm
+  takes the full-H sum of squares (tiny in-device all-reduce), and one TP all-reduce of `[2, B, H]` sums the groups
+  and the shared expert.
+- **Decode, large batch** (`_forward_epg_decode_pairs`, >= `ERGO_EPG_DEC_PAIRS_MIN_T` = 16 rows): the group's routed
+  (token, route) pairs (~B x 8 / 16 of them) are gathered into one 128-row tile; `mx_moe_pairs_hs_f32` runs each routed
+  expert over the tile with h masked to the expert's own rows and accumulates the down projection across experts in
+  SBUF, so one `[128, H]` output (not `[16, B, H]`) goes through the reduce-scatter, norm and a one-hot combine.
 - **Prefill** (`_forward_epg_blocks`): the step's (token, route) pairs of the group's experts are gathered into
   128-row expert blocks and one kernel call runs each block's expert on its rows only; the output is written in the
   H-split layout of the in-device reduce-scatter.
@@ -60,6 +65,7 @@ Trn2 has no MX matmul, so the weights are dequantized in SBUF and multiplied as 
 - `mx_moe_slots_f32` / `mx_moe_slots_hs_bf16`: a runtime loop over a list of routed local experts (decode), with
   either an fp32 or an H-split bf16 output.
 - `mx_moe_blocks_hs_bf16`: token-grouped expert blocks (prefill).
+- `mx_moe_pairs_hs_f32`: pair-tile decode (cross-expert accumulation in SBUF).
 
 The instruction is emitted the way `nki.experimental.dequantize` (nki 0.7 / 0.8) emits it: an inline-asm
 TensorDequantize on GpSimd. **`nki.experimental` is not a stable API**; this was verified on hardware with nki
@@ -105,16 +111,24 @@ vllm-neuron 0.32.0.1.3.0 on the SDK 2.34 DLAMI, this folder as committed. Greedy
 random-token prompts of exact length, fixed-length outputs, >= 60 s per level, zero failed requests
 (`serve_bench`).
 
-**FP8 KV cache** (`--kv-cache-dtype fp8`, 32768 blocks = 126 concurrent at 2K context, single-step prefill):
+**FP8 KV cache** (`--kv-cache-dtype fp8`, 32768 blocks = 126 concurrent at 2K context, single-step prefill),
+pair-space decode MoE (default from 16 decode rows):
 
 | input / output tokens | c=1 | 8 | 32 | 64 | 128 | 256 | TPOT p50 at peak | c=1 TTFT / TPOT |
 |---|---|---|---|---|---|---|---|---|
-| 128 / 512 | 33 | 126 | 249 | 328 | 373 | **378** (126 running) | 306 ms | 0.19 s / 29.8 ms |
-| 1024 / 512 | 30 | 90 | 137 | 156 | 165 | **166** (126 running) | 512 ms | 1.93 s / 29.8 ms |
+| 128 / 512 | 33 | 125 | 296 | 423 | 606 | **620** (126 running) | 172 ms | 0.20 s / 30.0 ms |
+| 1024 / 512 | 30 | 89 | 148 | 174 | 196 | **198** (126 running) | 384 ms | 1.96 s / 30.0 ms |
 
-**BF16 KV cache** (16384 blocks = 59 concurrent at 4K context): 128 / 512 gives 33 / 126 / 249 / 285 / **295** tok/s at
-c = 1 / 8 / 32 / 64 / 128 (59 running). FP8 KV is identical at equal concurrency and doubles the running requests,
-so the peak rises 295 -> 378 tok/s (+28 %).
+**BF16 KV cache** (16384 blocks = 59 concurrent at 4K context, grouped decode MoE): 128 / 512 gives
+33 / 126 / 249 / 285 / **295** tok/s at c = 1 / 8 / 32 / 64 / 128 (59 running).
+
+Decode step time vs batch (FP8 KV, 128-token context, median inter-token latency):
+
+| decode batch | 1 | 16 | 32 | 64 | 126 |
+|---|---|---|---|---|---|
+| grouped decode MoE | 30.0 ms | 84 | 123 | 184 | 305 |
+| pair-space decode MoE (default) | 30.0 ms | 84 | 97 | 127 | **150** |
+| decode tok/s (pair-space) | 33 | 191 | 329 | 505 | **840** |
 
 Decode inter-token latency at ~1K context, batch 1 / 4 / 8: 29.8 / 45.7 / 59.9 ms (FP8 KV), 30.0 / 47.0 / 61.0 ms
 (BF16 KV). Time to first token: 0.41 s (300 tokens), 1.94 s (1.8K tokens) with FP8 KV; 0.43 / 2.18 s at 300 / 3K

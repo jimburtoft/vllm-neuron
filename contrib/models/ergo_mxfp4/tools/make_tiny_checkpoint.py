@@ -93,3 +93,48 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+def build_dspark(out, target_dir, layers=2, seed=1):
+    """Tiny random DSpark draft (``DSparkDraftModel`` layout of ``Amazon-FMR/Ergo-dspark``) for the tiny target."""
+    g = torch.Generator().manual_seed(seed)
+    tc = json.load(open(os.path.join(target_dir, "config.json")))
+    H, V = tc["hidden_size"], tc["vocab_size"]
+    nh, nkv, d = tc["num_attention_heads"], tc["num_key_value_heads"], tc["head_dim"]
+    ff = 2 * H
+    taps = [0, tc["num_hidden_layers"] - 1][: tc["num_hidden_layers"]]
+
+    def rnd(*shape, scale=0.02):
+        return (torch.randn(*shape, generator=g) * scale).to(torch.bfloat16)
+
+    t = {"fc.weight": rnd(H, len(taps) * H), "hidden_norm.weight": torch.ones(H, dtype=torch.bfloat16),
+         "norm.weight": torch.ones(H, dtype=torch.bfloat16),
+         "markov_head.markov_w1.weight": rnd(V, 256, scale=0.5), "markov_head.markov_w2.weight": rnd(V, 256, scale=0.5),
+         "confidence_head.proj.weight": rnd(1, H + 256), "confidence_head.proj.bias": torch.zeros(1, dtype=torch.bfloat16)}
+    for i in range(layers):
+        p = f"layers.{i}."
+        t[p + "self_attn.q_proj.weight"] = rnd(nh * d, H)
+        t[p + "self_attn.k_proj.weight"] = rnd(nkv * d, H)
+        t[p + "self_attn.v_proj.weight"] = rnd(nkv * d, H)
+        t[p + "self_attn.o_proj.weight"] = rnd(H, nh * d)
+        t[p + "self_attn.q_norm.weight"] = torch.ones(d, dtype=torch.bfloat16)
+        t[p + "self_attn.k_norm.weight"] = torch.ones(d, dtype=torch.bfloat16)
+        t[p + "mlp.gate_proj.weight"] = rnd(ff, H)
+        t[p + "mlp.up_proj.weight"] = rnd(ff, H)
+        t[p + "mlp.down_proj.weight"] = rnd(H, ff)
+        t[p + "input_layernorm.weight"] = torch.ones(H, dtype=torch.bfloat16)
+        t[p + "post_attention_layernorm.weight"] = torch.ones(H, dtype=torch.bfloat16)
+    os.makedirs(out, exist_ok=True)
+    save_file({k: v.contiguous() for k, v in t.items()}, os.path.join(out, "model.safetensors"))
+    cfg = {"architectures": ["DSparkDraftModel"], "model_type": "qwen3", "block_size": 8, "dtype": "bfloat16",
+           "dflash_config": {"markov_rank": 256, "mask_token_id": 4, "target_layer_ids": taps,
+                             "markov_head_type": "vanilla", "projector_type": "dspark", "enable_confidence_head": True},
+           "markov_rank": 256, "head_dim": d, "hidden_act": "silu", "hidden_size": H, "intermediate_size": ff,
+           "layer_types": ["sliding_attention"] * layers, "max_position_embeddings": 1048576,
+           "num_attention_heads": nh, "num_hidden_layers": layers, "num_key_value_heads": nkv,
+           "num_target_layers": tc["num_hidden_layers"], "rms_norm_eps": 1e-12,
+           "rope_parameters": {"rope_theta": 1000000, "rope_type": "default"}, "rope_theta": 1000000,
+           "sliding_window": 32768, "use_sliding_window": True, "tie_word_embeddings": False, "vocab_size": V,
+           "draft_vocab_size": V, "bos_token_id": 2, "eos_token_id": 1, "pad_token_id": 0}
+    json.dump(cfg, open(os.path.join(out, "config.json"), "w"), indent=1)
+    return out
