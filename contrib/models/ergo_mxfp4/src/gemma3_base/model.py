@@ -1267,8 +1267,10 @@ class Gemma3Attention(nn.Module):
             bias_out=None,
             transposed_out=False,
             out_in_sb=False,
+            # [128, 1] for the NKI kernel; the torch fallback (CPU) broadcasts ``k * k_scale`` and needs [1, 1]
             **(
-                {"k_scale": self.kv_scale_t, "v_scale": self.kv_scale_t}
+                {"k_scale": self.kv_scale_t[0:1] if _cpu_mode() else self.kv_scale_t,
+                 "v_scale": self.kv_scale_t[0:1] if _cpu_mode() else self.kv_scale_t}
                 if getattr(self, "kv_scale_t", None) is not None
                 else {}
             ),
@@ -1754,6 +1756,10 @@ def _precompute_decode_attn_masks(
 # already taken HBM write per step from 41.10 GB to 0.186 GB), so its own headroom
 # is a few percent at most. Do not expect the coalescing half to show up big.
 # =============================================================================
+
+
+def _cpu_mode() -> bool:
+    return os.environ.get("VLLM_NEURON_CPU_MODE", "0").lower() in ("1", "true")
 
 
 def _to_cache_dtype(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:

@@ -161,6 +161,17 @@ class ErgoDSparkDraft(DFlashQwen3ForCausalLM):
         self.lm_head.weight_layout = getattr(lm, "weight_layout", "out_in")
         self.lm_head.weight = lm.weight
 
+    def bind_kv_cache(self, kv_caches):
+        """Bind the draft KV, and with an FP8 cache give every draft attention unit K/V scales (the checkpoint has
+        none): the decode kernel quantizes the new K/V in-kernel only when scales are passed."""
+        super().bind_kv_cache(kv_caches)
+        for layer in self.model.layers:
+            attn = layer.self_attn
+            if attn.k_cache.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+                attn.k_scale = torch.ones(1, 1, dtype=torch.bfloat16, device=attn.k_cache.device)
+                attn.v_scale = torch.ones(1, 1, dtype=torch.bfloat16, device=attn.k_cache.device)
+                attn.k_scale_float = attn.v_scale_float = 1.0
+
     def get_kv_spec(self) -> KVSpec:
         """Full-attention draft KV (the inherited DFlash spec). The checkpoint's window (32768) exceeds every
         context this contrib serves, so a full layer is identical and stays in the target's full-attention KV

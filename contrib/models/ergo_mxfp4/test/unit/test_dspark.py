@@ -13,10 +13,11 @@ SCRIPT = r'''
 import json, os, sys
 from vllm import LLM, SamplingParams
 ckpt, draft, spec = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+kvd = sys.argv[4] if len(sys.argv) > 4 else "auto"
 # TP4: one KV head per rank, as full Ergo at TP64 (the draft's torch decode fallback takes one KV head per rank)
 kw = dict(model=ckpt, tensor_parallel_size=4, max_model_len=256, max_num_seqs=2, block_size=32, enforce_eager=True,
           enable_prefix_caching=False, num_gpu_blocks_override=64, skip_tokenizer_init=True,
-          max_num_batched_tokens=256, enable_expert_parallel=True,
+          max_num_batched_tokens=256, enable_expert_parallel=True, kv_cache_dtype=kvd,
           additional_config={"neuron_config": {"ep_degree": 2}})
 # DFlash needs every draft layer in one KV-cache group; Ergo mixes sliding and global layers, so put every layer in
 # one full-attention group (as served with --disable-hybrid-kv-cache-manager)
@@ -31,8 +32,8 @@ print("IDS " + json.dumps([list(o.outputs[0].token_ids) for o in outs]))
 '''
 
 
-def _run(ckpt, draft, spec, env):
-    r = subprocess.run([sys.executable, "-c", SCRIPT, ckpt, draft, "1" if spec else "0"], env=env, capture_output=True,
+def _run(ckpt, draft, spec, env, kvd="auto"):
+    r = subprocess.run([sys.executable, "-c", SCRIPT, ckpt, draft, "1" if spec else "0", kvd], env=env, capture_output=True,
                        text=True, timeout=3000)
     line = [ln for ln in r.stdout.splitlines() if ln.startswith("IDS ")]
     assert line, r.stdout[-4000:] + r.stderr[-4000:]
@@ -51,6 +52,15 @@ def test_dspark_greedy_equals_plain(tiny_checkpoint, tmp_path):
     spec = _run(tiny_checkpoint, draft, True, env)
     print("plain", plain, "\nspec ", spec)
     assert plain == spec
+    # FP8 KV: the verify step attends over the drafted rows' FP8-rounded K/V of the same step, while plain decode
+    # writes one token at a time; on random weights (near-flat logits) that flips near-ties. Require the same
+    # tokens up to the first divergence in >= 8 positions per sequence.
+    plain8 = _run(tiny_checkpoint, draft, False, env, "fp8")
+    spec8 = _run(tiny_checkpoint, draft, True, env, "fp8")
+    print("plain fp8", plain8, "\nspec fp8 ", spec8)
+    for a, b in zip(plain8, spec8):
+        first = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), len(a))
+        assert first >= 8, (a, b)
 
 
 def test_dspark_sampling_matches_upstream_algorithm():
