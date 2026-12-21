@@ -154,10 +154,14 @@ class ErgoDSparkDraft(DFlashQwen3ForCausalLM):
             self.markov_w2 = nn.Parameter(w2.to(self.config.torch_dtype).to(device), requires_grad=False)
 
     def alias_target_head(self, target_model: nn.Module) -> None:
-        """Share the target's embedding and LM head. Ergo's embedding table is fp32: it is aliased as is (no
-        second copy; a device-side fp32 -> bf16 copy also fails at this point) and the draft casts the looked-up
-        rows to BF16 (``DSparkQwen3Model.embed_input_ids``). The LM head is aliased with the target's layout."""
-        self.model.embed_tokens.weight = target_model.model.embed_tokens.weight
+        """Share the target's embedding (as a BF16 copy when Ergo's table is fp32) and LM head module."""
+        w = target_model.model.embed_tokens.weight
+        if w.dtype != self.config.torch_dtype:
+            # The draft's embedding module is BF16: give it a BF16 copy of Ergo's fp32 table (one vocab shard,
+            # ~134 MB/rank at TP64), converted on the host (a device-side dtype copy fails here). Aliasing the fp32
+            # tensor into the BF16 module reads it with the wrong element size on device (out-of-bound DMA).
+            w = nn.Parameter(w.detach().cpu().to(self.config.torch_dtype).to(w.device), requires_grad=False)
+        self.model.embed_tokens.weight = w
         # Ergo's LM head is its own module (fp32 logits, weight stored transposed [H, V/TP] by default): share the
         # module, not just the weight, so the draft runs the same matmul.
         self._target_lm_head = [target_model.lm_head]  # list: do not register as a submodule (no double params)
