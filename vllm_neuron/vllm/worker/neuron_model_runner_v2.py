@@ -630,6 +630,9 @@ class NeuronModelRunnerV2:
     _draft_capture_model = None
     _submitted_draft_keepalive = None
     _spec_last_req_ids: tuple = ()
+    # VLLM_NEURON_SWA_RING (set by __init__). The class default keeps the ring off
+    # for a runner built without __init__ (object.__new__ in tests).
+    _swa_ring = False
     # Set by __init__ from neuron_config.enable_structured_outputs. When set,
     # every target graph takes a logit_mask input, unless split sampling applies.
     _enable_structured_outputs = False
