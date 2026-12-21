@@ -37,6 +37,10 @@ ARCHITECTURE = "DFlashDSparkDraftModel"
 class DSparkQwen3Model(DFlashQwen3Model):
     """DFlash backbone with causal query-block attention."""
 
+    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """Target's (fp32) embedding rows, rounded to the draft dtype (BF16)."""
+        return self.embed_tokens(input_ids, scatter_tokens=False).to(self.config.torch_dtype)
+
     @torch.no_grad()
     def forward(self, input_ids, positions, attn_metadata):
         hidden_states = self.embed_input_ids(input_ids)
@@ -149,14 +153,10 @@ class ErgoDSparkDraft(DFlashQwen3ForCausalLM):
             self.markov_w2 = nn.Parameter(w2.to(self.config.torch_dtype).to(device), requires_grad=False)
 
     def alias_target_head(self, target_model: nn.Module) -> None:
-        """Share the target's embedding and LM head. Ergo's embedding is fp32: the draft keeps its own BF16 copy
-        (rounded), the LM head is aliased with the target's layout."""
-        emb = target_model.model.embed_tokens.weight
-        if emb.dtype != self.config.torch_dtype:
-            self.model.embed_tokens.weight = nn.Parameter(emb.detach().to(self.config.torch_dtype),
-                                                          requires_grad=False)
-        else:
-            self.model.embed_tokens.weight = emb
+        """Share the target's embedding and LM head. Ergo's embedding table is fp32: it is aliased as is (no
+        second copy; a device-side fp32 -> bf16 copy also fails at this point) and the draft casts the looked-up
+        rows to BF16 (``DSparkQwen3Model.embed_input_ids``). The LM head is aliased with the target's layout."""
+        self.model.embed_tokens.weight = target_model.model.embed_tokens.weight
         lm = target_model.lm_head
         self.lm_head.weight_layout = getattr(lm, "weight_layout", "out_in")
         self.lm_head.weight = lm.weight
