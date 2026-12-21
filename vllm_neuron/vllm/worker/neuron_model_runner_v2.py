@@ -1019,6 +1019,15 @@ class NeuronModelRunnerV2:
                 "speculative decoding": speculative_config is not None,
                 "jump-forward decoding": max_jump_forward_tokens > 0,
                 "decode context parallelism": self._dcp_size > 1,
+                # Each prompt must prefill in one step: a later chunk would read
+                # the prior K/V in the linear layout.
+                "chunked prefill (max_num_batched_tokens < max_model_len)": (
+                    scheduler_config.max_num_batched_tokens < self.max_model_len
+                ),
+                # A KV transfer peer reads the blocks in the linear layout.
+                "KV transfer (disaggregated inference)": (
+                    getattr(vllm_config, "kv_transfer_config", None) is not None
+                ),
             }
             bad = [name for name, on in refusals.items() if on]
             if bad:
@@ -7177,7 +7186,9 @@ class NeuronModelRunnerV2:
         if positions.size == 0:
             return np.zeros(0, dtype=np.int64)
         # A chunk that continues a prefill would need the prior K/V in the
-        # linear layout. Single-shot prefill starts at position 0.
+        # linear layout. Startup refuses chunked prefill (max_num_batched_tokens
+        # < max_model_len), so every prefill starts at position 0; this check
+        # guards that invariant.
         first = np.flatnonzero(np.r_[True, req_indices[1:] != req_indices[:-1]])
         multi = np.asarray(query_lens)[req_indices[first]] > 1
         if bool((positions[first][multi] > 0).any()):

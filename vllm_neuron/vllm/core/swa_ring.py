@@ -107,16 +107,26 @@ def hold_blocks(sliding_window: int, block_size: int) -> int:
 
 
 def check_ring_geometry(sliding_window: int, block_size: int) -> None:
-    """Raise if the ring cannot hold the full window.
+    """Raise unless the block size divides the sliding window.
 
-    The ring holds R = ring_slots - 1 prior tokens. The model attends the
-    window - 1 prior tokens, so R must be at least window - 1.
+    The ring holds R = ring_slots - 1 prior tokens, and the decode offset is
+    max(0, p - R). The models compute their window start from the shifted
+    position (clamp(min(p, R) - W + 1, 0)), which selects exactly the R prior
+    slots only when ring_slots == W. With W % block_size != 0 the ring is
+    longer than the window, and after the wrap the mask keeps up to
+    ring_slots - W stale positions that are outside the window.
+
+    Example:
+        >>> check_ring_geometry(1024, 32)
+        >>> check_ring_geometry(1000, 32)
+        Traceback (most recent call last):
+        ...
+        ValueError: VLLM_NEURON_SWA_RING=1 needs the KV block size (32) to divide the sliding window (1000).
     """
-    R = ring_modulus(sliding_window, block_size)
-    if R < sliding_window - 1:
+    if sliding_window % block_size:
         raise ValueError(
-            f"SWA ring modulus {R} is smaller than window - 1 ({sliding_window - 1}). "
-            "Use a block size that divides the sliding window."
+            f"VLLM_NEURON_SWA_RING=1 needs the KV block size ({block_size}) to divide "
+            f"the sliding window ({sliding_window})."
         )
 
 
@@ -289,6 +299,20 @@ def ring_hold_blocks_for_tokens(
     return min(cdiv(num_tokens, block_size), hold_blocks(sliding_window, block_size))
 
 
+def _init_ring_state(manager) -> None:
+    """Set the ring state of an SWA manager: geometry check, hold count, admission cap.
+
+    Shared by ``RingSlidingWindowManager.__init__`` and ``install_ring_managers``,
+    which changes ``__class__`` and so skips ``__init__``.
+    """
+    check_ring_geometry(manager.sliding_window, manager.block_size)
+    manager._ring_hold = hold_blocks(manager.sliding_window, manager.block_size)
+    cap = manager.max_admission_blocks_per_request
+    manager.max_admission_blocks_per_request = (
+        manager._ring_hold if cap is None else min(cap, manager._ring_hold)
+    )
+
+
 def make_ring_manager_class(base_cls):
     """Return a SlidingWindowManager subclass that keeps a fixed ring per request.
 
@@ -306,12 +330,7 @@ def make_ring_manager_class(base_cls):
 
         def __init__(self, kv_cache_spec, **kwargs) -> None:
             super().__init__(kv_cache_spec, **kwargs)
-            check_ring_geometry(kv_cache_spec.sliding_window, self.block_size)
-            self._ring_hold = hold_blocks(kv_cache_spec.sliding_window, self.block_size)
-            cap = self.max_admission_blocks_per_request
-            self.max_admission_blocks_per_request = (
-                self._ring_hold if cap is None else min(cap, self._ring_hold)
-            )
+            _init_ring_state(self)
 
         def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
             # The ring reuses the head blocks. Nothing is out of the window.
@@ -376,11 +395,6 @@ def install_ring_managers(kv_cache_manager) -> int:
         if type(m) is SlidingWindowManager:
             assert not m.req_to_blocks, "install the SWA ring before the first request"
             m.__class__ = ring_cls
-            check_ring_geometry(m.sliding_window, m.block_size)
-            m._ring_hold = hold_blocks(m.sliding_window, m.block_size)
-            cap = m.max_admission_blocks_per_request
-            m.max_admission_blocks_per_request = (
-                m._ring_hold if cap is None else min(cap, m._ring_hold)
-            )
+            _init_ring_state(m)
             n += 1
     return n
