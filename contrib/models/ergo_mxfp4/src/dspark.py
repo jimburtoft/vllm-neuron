@@ -99,7 +99,8 @@ class ErgoDSparkDraft(DFlashQwen3ForCausalLM):
 
     def _full_vocab_logits(self, h: torch.Tensor) -> torch.Tensor:
         """[R, H] -> [R, V] full-vocabulary logits (gathered over TP when the LM head is vocab-sharded)."""
-        logits = self.lm_head(h)
+        head = self._target_lm_head[0] if getattr(self, "_target_lm_head", None) else self.lm_head
+        logits = head(h)
         if logits.shape[-1] != self.config.vocab_size and self.world_size > 1:
             logits = self.tp_group.all_gather(logits, dim=-1)
         return logits.float()
@@ -157,9 +158,9 @@ class ErgoDSparkDraft(DFlashQwen3ForCausalLM):
         second copy; a device-side fp32 -> bf16 copy also fails at this point) and the draft casts the looked-up
         rows to BF16 (``DSparkQwen3Model.embed_input_ids``). The LM head is aliased with the target's layout."""
         self.model.embed_tokens.weight = target_model.model.embed_tokens.weight
-        lm = target_model.lm_head
-        self.lm_head.weight_layout = getattr(lm, "weight_layout", "out_in")
-        self.lm_head.weight = lm.weight
+        # Ergo's LM head is its own module (fp32 logits, weight stored transposed [H, V/TP] by default): share the
+        # module, not just the weight, so the draft runs the same matmul.
+        self._target_lm_head = [target_model.lm_head]  # list: do not register as a submodule (no double params)
 
     def bind_kv_cache(self, kv_caches):
         """Bind the draft KV, and with an FP8 cache give every draft attention unit K/V scales (the checkpoint has
