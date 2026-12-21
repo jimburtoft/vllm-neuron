@@ -194,6 +194,87 @@ def ring_mask_pos(
     return np.minimum(np.asarray(positions), ring_modulus(sliding_window, block_size))
 
 
+def ring_table_width(
+    sliding_window: int,
+    block_size: int,
+    num_decode_rows: int,
+    lnc: int,
+    full_ctx_blocks: int,
+    p_max: int = 128,
+) -> int:
+    """Decode table width (blocks) of an SWA group with the ring on.
+
+    The fixed ring of ``ring_blocks`` blocks, rounded up to ``2 * P_MAX`` tokens
+    (each s_prior shard of the decode kernel must be a multiple of P_MAX at
+    LNC=2), with the LNC floor of the trimmed table for a row bucket that does
+    not batch-shard, clipped to the block-table width. The pad columns are null
+    blocks past the ring modulus R, which the ring mask (s < min(p, R)) never
+    selects.
+
+    Example:
+        >>> ring_table_width(2048, 32, 32, 2, 256)
+        64
+        >>> ring_table_width(128, 32, 1, 2, 256)
+        16
+    """
+    n = ring_blocks(sliding_window, block_size)
+    per = max(1, (2 * p_max) // block_size)
+    n = -(-n // per) * per
+    if num_decode_rows % lnc != 0:
+        n = max(n, (2 * lnc * p_max) // block_size)
+    return min(n, full_ctx_blocks)
+
+
+def ring_decode_rows(
+    block_rows: np.ndarray,
+    num_blocks: np.ndarray,
+    num_computed: np.ndarray,
+    padded_num_reqs: int,
+    width: int,
+    sliding_window: int,
+    block_size: int,
+    pad_slot: int = -1,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Decode kernel rows and KV position offsets of an SWA group with the ring on.
+
+    Each row is the first ``width`` columns of the request's block table (the
+    ring, then ``pad_slot`` past the allocated blocks), and its offset is
+    ``max(0, p - R)``: the model's mask then ends at ``min(p, R)`` with window
+    start 0, so prior slot ``s`` is valid iff ``s < min(p, R)``.
+
+    Args:
+        block_rows: ``[num_active, table_width]`` block ids of the active rows
+            (scheduler order).
+        num_blocks: ``[num_active]`` allocated block count of each row.
+        num_computed: ``[num_active]`` tokens already in the KV cache (p).
+        padded_num_reqs: Compiled row count.
+        width: Table width from :func:`ring_table_width`.
+        sliding_window: Window of the group.
+        block_size: Tokens per block.
+        pad_slot: Sentinel for an empty column or row.
+
+    Returns:
+        int32 ``[padded_num_reqs, width]`` rows and int32 ``[padded_num_reqs]`` offsets.
+
+    Example:
+        >>> rows, off = ring_decode_rows(np.arange(1, 41).reshape(1, 40), np.array([40]),
+        ...                              np.array([5000]), 2, 32, 1024, 32)
+        >>> rows[0, :3].tolist(), int(rows[1, 0]), off.tolist()
+        ([1, 2, 3], -1, [3977, 0])
+    """
+    R = ring_modulus(sliding_window, block_size)
+    out = np.full((padded_num_reqs, width), pad_slot, dtype=np.int32)
+    offsets = np.zeros(padded_num_reqs, dtype=np.int32)
+    n_act = block_rows.shape[0]
+    cols = min(width, block_rows.shape[1])
+    if n_act:
+        valid = np.minimum(np.asarray(num_blocks, dtype=np.int64), cols)
+        mask = np.arange(cols)[None, :] < valid[:, None]
+        out[:n_act, :cols] = np.where(mask, block_rows[:, :cols], pad_slot)
+        offsets[:n_act] = np.clip(np.asarray(num_computed, dtype=np.int64) - R, 0, None)
+    return out, offsets
+
+
 def ring_hold_blocks_for_tokens(
     num_tokens: int, sliding_window: int, block_size: int
 ) -> int:

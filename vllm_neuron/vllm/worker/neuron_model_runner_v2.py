@@ -79,6 +79,7 @@ from .neuron_forward_adapter import (
 )
 from .neuron_input_build import (
     NULL_BLOCK_ID,
+    PAD_SLOT_ID,
     NeuronModelInput,
     build_flat_positions,
     build_kernel_block_rows,
@@ -1002,6 +1003,29 @@ class NeuronModelRunnerV2:
         speculative_config = getattr(vllm_config, "speculative_config", None)
         if speculative_config is not None:
             self._init_speculative_decoding(speculative_config)
+        # VLLM_NEURON_SWA_RING: SWA layers keep a ring layout in the KV cache
+        # (vllm_neuron/vllm/core/swa_ring.py). A segmented or prefix-cached
+        # prefill reads prior K/V in the linear layout, and a multi-token decode
+        # row breaks the reserved active slot.
+        self._swa_ring = bool(envs.VLLM_NEURON_SWA_RING)
+        if self._swa_ring:
+            refusals = {
+                "segmented prefill (kv_segment_size_buckets is set)": bool(
+                    self.kv_segment_size
+                ),
+                "automatic prefix caching": bool(
+                    getattr(cache_config, "enable_prefix_caching", False)
+                ),
+                "speculative decoding": speculative_config is not None,
+                "jump-forward decoding": max_jump_forward_tokens > 0,
+                "decode context parallelism": self._dcp_size > 1,
+            }
+            bad = [name for name, on in refusals.items() if on]
+            if bad:
+                raise ValueError(
+                    f"VLLM_NEURON_SWA_RING=1 does not support {', '.join(bad)}. "
+                    "Disable these features, or unset VLLM_NEURON_SWA_RING."
+                )
         logger.info("Using the standalone V2 Neuron model runner.")
 
     def _init_speculative_decoding(self, speculative_config) -> None:
@@ -2805,14 +2829,18 @@ class NeuronModelRunnerV2:
         self._swa_num_blocks = [
             (
                 {
-                    rows: compute_swa_num_blocks(
-                        window,
-                        size,
-                        self.max_model_len,
-                        num_decode_rows=rows,
-                        dcp_size=self._dcp_size,
-                        fp8_packed=fp8_packed_kv and dtype == torch.float8_e4m3fn,
-                        num_spec_tokens=num_spec,
+                    rows: (
+                        self._swa_ring_width(window, size, rows)
+                        if self._swa_ring
+                        else compute_swa_num_blocks(
+                            window,
+                            size,
+                            self.max_model_len,
+                            num_decode_rows=rows,
+                            dcp_size=self._dcp_size,
+                            fp8_packed=fp8_packed_kv and dtype == torch.float8_e4m3fn,
+                            num_spec_tokens=num_spec,
+                        )
                     )
                     for rows in self.num_seqs_buckets
                 }
@@ -7056,6 +7084,116 @@ class NeuronModelRunnerV2:
             max_num_computed + positions, list(buckets) + [self.max_model_len]
         )
 
+    def _swa_ring_width(self, sliding_window: int, block_size: int, rows: int) -> int:
+        """Decode table width of an SWA group with VLLM_NEURON_SWA_RING=1.
+
+        Args:
+            sliding_window: Window of the group.
+            block_size: Tokens per block.
+            rows: Decode row bucket.
+
+        Returns:
+            The ring table width in blocks (:func:`swa_ring.ring_table_width`).
+        """
+        from vllm_neuron.utils.hardware_config import get_logical_nc_config
+        from vllm_neuron.vllm.core import swa_ring
+
+        swa_ring.check_ring_geometry(sliding_window, block_size)
+        return swa_ring.ring_table_width(
+            sliding_window,
+            block_size,
+            rows,
+            get_logical_nc_config(),
+            block_row_width(self.max_model_len, block_size),
+        )
+
+    def _swa_ring_rows(
+        self,
+        group: int,
+        idx_mapping_np: np.ndarray,
+        padded_num_reqs: int,
+        num_computed: np.ndarray,
+        width: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Decode kernel rows and KV position offsets of an SWA group with the ring on.
+
+        Args:
+            group: KV-cache group index.
+            idx_mapping_np: Stable slot of each active row, scheduler order.
+            padded_num_reqs: Compiled row count.
+            num_computed: Tokens already in the KV cache per active row.
+            width: Ring table width from :meth:`_swa_ring_width`.
+
+        Returns:
+            Host int32 rows ``[padded_num_reqs, width]`` and offsets
+            ``[padded_num_reqs]``.
+        """
+        from vllm_neuron.vllm.core import swa_ring
+
+        rs = self.request_state
+        slots = idx_mapping_np.astype(np.int64)
+        table = rs.block_table(group)
+        counts = np.array([rs.num_blocks(group, int(s)) for s in slots], dtype=np.int64)
+        rows, offsets = swa_ring.ring_decode_rows(
+            table[slots],
+            counts,
+            num_computed,
+            padded_num_reqs,
+            width,
+            self._group_sliding_windows[group],
+            self.block_sizes[group],
+            pad_slot=PAD_SLOT_ID,
+        )
+        return torch.from_numpy(rows), torch.from_numpy(offsets)
+
+    def _swa_ring_slot_mapping(
+        self,
+        group: int,
+        raw_rows: np.ndarray,
+        positions: np.ndarray,
+        req_indices: np.ndarray,
+        query_lens: np.ndarray,
+    ) -> np.ndarray:
+        """Slot mapping of an SWA group with the ring on (``swa_ring.ring_slot_mapping``).
+
+        Each request keeps the last R positions of the step at ring slot
+        ``p % R``; earlier positions of the step go to the null block.
+
+        Args:
+            group: KV-cache group index.
+            raw_rows: Raw (zero-padded) block rows of the group, per row.
+            positions: Absolute position of each scored token.
+            req_indices: Row of each scored token.
+            query_lens: Scheduled token count per active row.
+
+        Returns:
+            int64 slot per scored token.
+
+        Raises:
+            RuntimeError: If a prefill chunk does not start at position 0.
+        """
+        from vllm_neuron.vllm.core import swa_ring
+
+        if positions.size == 0:
+            return np.zeros(0, dtype=np.int64)
+        # A chunk that continues a prefill would need the prior K/V in the
+        # linear layout. Single-shot prefill starts at position 0.
+        first = np.flatnonzero(np.r_[True, req_indices[1:] != req_indices[:-1]])
+        multi = np.asarray(query_lens)[req_indices[first]] > 1
+        if bool((positions[first][multi] > 0).any()):
+            raise RuntimeError(
+                "VLLM_NEURON_SWA_RING=1 got a prefill chunk that does not start at "
+                "position 0. Raise max_num_batched_tokens above the longest prompt."
+            )
+        return swa_ring.ring_slot_mapping(
+            positions,
+            req_indices,
+            raw_rows,
+            self.block_sizes[group],
+            self._group_sliding_windows[group],
+            null_slot=NULL_BLOCK_ID,
+        )
+
     def _decode_ctx_num_blocks(self, group: int, ctx_bucket: int | None) -> int | None:
         """Return the kernel block-table width for a full-attention decode group.
 
@@ -7231,17 +7369,26 @@ class NeuronModelRunnerV2:
                         + 1,
                         0,
                     )
-                rows_host, offsets_host = build_swa_kernel_block_rows(
-                    rs,
-                    g,
-                    idx_mapping_np,
-                    padded_num_reqs,
-                    num_computed_np=num_computed,
-                    num_swa_blocks=swa_widths[padded_num_reqs],
-                    block_size=self.block_sizes[g],
-                    output_device=host,
-                    window_start_np=window_start,
-                )
+                if self._swa_ring:
+                    rows_host, offsets_host = self._swa_ring_rows(
+                        g,
+                        idx_mapping_np,
+                        padded_num_reqs,
+                        num_computed,
+                        swa_widths[padded_num_reqs],
+                    )
+                else:
+                    rows_host, offsets_host = build_swa_kernel_block_rows(
+                        rs,
+                        g,
+                        idx_mapping_np,
+                        padded_num_reqs,
+                        num_computed_np=num_computed,
+                        num_swa_blocks=swa_widths[padded_num_reqs],
+                        block_size=self.block_sizes[g],
+                        output_device=host,
+                        window_start_np=window_start,
+                    )
                 offsets = self._upload_operand(
                     ("swa_kv_pos_offset", g), offsets_host.numpy(), device, stage
                 )
@@ -7315,6 +7462,13 @@ class NeuronModelRunnerV2:
                     ("recurrent_raw_block_table", g), raw_g, device, stage
                 )
                 slot_mappings_flat.append(np.zeros(total_scored, dtype=np.int64))
+            elif self._swa_ring and self._group_sliding_windows[g] is not None:
+                recurrent_metadata.append(None)
+                slot_mappings_flat.append(
+                    self._swa_ring_slot_mapping(
+                        g, raw_g, positions_flat, req_indices, query_lens
+                    )
+                )
             else:
                 recurrent_metadata.append(None)
                 slot_mappings_flat.append(
