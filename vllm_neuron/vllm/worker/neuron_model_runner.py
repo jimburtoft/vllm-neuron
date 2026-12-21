@@ -11338,7 +11338,44 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             and os.environ.get("VLLM_NEURON_PACKED_SPEC_SYNC", "1") != "0"
         ):
             drafts_only.reshape(-1)[:1].cpu()
+        elif self._should_reclaim_spec_aux(aux_hidden_states, getattr(self, "_on_device_logits", None)):
+            # EAGLE3 HBM reclaim (VLLM_NEURON_SPEC_AUX_RECLAIM_MIB, off by default).
+            # The runtime returns the HBM of a released NEFF output only when
+            # this process next waits on a NEFF execution. Under async
+            # scheduling only the output rank (TP rank 0) waits each step, so
+            # on the other ranks every step's large outputs stay resident until
+            # some later step syncs: the [T, 3 * hidden] aux hidden states of a
+            # prefill and the [T, vocab] gathered logits of a verify step. A
+            # burst of long prefills piles these up (58 x 84 MiB of aux, 4.9 GiB,
+            # on one rank at an OOM on Qwen2.5-7B TP4 with 3k prompts at c64),
+            # which the KV budget does not hold. Wait for this step's draft (the step's last NEFF)
+            # once the un-awaited bytes reach the budget; one wait frees every
+            # earlier released output.
+            drafts_only.reshape(-1)[:1].cpu()
+            self._spec_aux_unawaited_bytes = 0
         return draft_token_ids
+
+    def _should_reclaim_spec_aux(self, *step_outputs) -> bool:
+        """True when the un-awaited spec-step output bytes reached the reclaim budget.
+
+        Adds the bytes of this step's large NEFF outputs (the EAGLE3 aux hidden
+        states and the gathered logits) to a running count of bytes produced
+        since the last wait. Returns True (the caller waits and resets the
+        count) when the count reaches ``VLLM_NEURON_SPEC_AUX_RECLAIM_MIB``.
+        Only under async scheduling; 0 or unset turns it off. The resident
+        un-awaited output HBM on a rank is then at most the budget plus one
+        step's outputs.
+        """
+        if not self.use_async_scheduling:
+            return False
+        budget_mib = float(os.environ.get("VLLM_NEURON_SPEC_AUX_RECLAIM_MIB", "0"))
+        if budget_mib <= 0:
+            return False
+        nbytes = sum(
+            t.numel() * t.element_size() for t in step_outputs if isinstance(t, torch.Tensor)
+        )
+        self._spec_aux_unawaited_bytes = getattr(self, "_spec_aux_unawaited_bytes", 0) + nbytes
+        return self._spec_aux_unawaited_bytes >= budget_mib * 1024 * 1024
 
     # ------------------------------------------------------------------------
     # KV CACHE INTERFACE

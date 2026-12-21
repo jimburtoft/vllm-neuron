@@ -43,6 +43,7 @@ from vllm_neuron.metrics import STARTUP_TIME
 from vllm_neuron.model.interfaces import SupportsEncoderWarmup
 from vllm_neuron.utils.bucket_utils import segmented_prefill_supports_q_len
 from vllm_neuron.utils.neuron_utils import in_lane_grad_mode
+from vllm_neuron.utils import tensor_census as _tensor_census
 from vllm_neuron.utils.hardware_config import (
     get_efa_interface,
     get_logical_cores_per_hbm_stack,
@@ -2770,10 +2771,14 @@ class NeuronWorker(WorkerBase):
         """
         if self._profiler is not None:
             self._profiler.step()
+        if _tensor_census.enabled():
+            _tensor_census.install()
 
         logger.debug("Executing model on NeuronWorker")
         output = self.model_runner.execute_model(scheduler_output)
 
+        if _tensor_census.enabled():
+            _tensor_census.maybe_census(self.rank, "execute_model")
         return output
 
     def _create_profiler(self) -> WorkerProfiler:
