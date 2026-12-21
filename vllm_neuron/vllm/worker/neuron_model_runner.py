@@ -11355,24 +11355,30 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             self._spec_aux_unawaited_bytes = 0
         return draft_token_ids
 
-    def _should_reclaim_spec_aux(self, *step_outputs) -> bool:
-        """True when the un-awaited spec-step output bytes reached the reclaim budget.
+    def _should_reclaim_spec_aux(self, aux_hidden_states, *other_outputs) -> bool:
+        """True when this step must wait so the runtime frees un-awaited spec outputs.
 
-        Adds the bytes of this step's large NEFF outputs (the EAGLE3 aux hidden
-        states and the gathered logits) to a running count of bytes produced
-        since the last wait. Returns True (the caller waits and resets the
-        count) when the count reaches ``VLLM_NEURON_SPEC_AUX_RECLAIM_MIB``.
-        Only under async scheduling; 0 or unset turns it off. The resident
-        un-awaited output HBM on a rank is then at most the budget plus one
-        step's outputs.
+        Two triggers, both off unless ``VLLM_NEURON_SPEC_AUX_RECLAIM_MIB`` > 0 and
+        async scheduling is on:
+
+        - a prefill-sized aux buffer (at least ``VLLM_NEURON_SPEC_AUX_RECLAIM_STEP_MIB``,
+          default 16 MiB): wait on this step. Under load one wait does not reliably
+          free every earlier released output, so each large aux gets its own wait.
+        - the running count of other large outputs (the gathered logits of verify
+          steps) since the last wait reaches the budget.
         """
         if not self.use_async_scheduling:
             return False
         budget_mib = float(os.environ.get("VLLM_NEURON_SPEC_AUX_RECLAIM_MIB", "0"))
         if budget_mib <= 0:
             return False
+        step_mib = float(os.environ.get("VLLM_NEURON_SPEC_AUX_RECLAIM_STEP_MIB", "16"))
+        if isinstance(aux_hidden_states, torch.Tensor):
+            aux_bytes = aux_hidden_states.numel() * aux_hidden_states.element_size()
+            if aux_bytes >= step_mib * 1024 * 1024:
+                return True
         nbytes = sum(
-            t.numel() * t.element_size() for t in step_outputs if isinstance(t, torch.Tensor)
+            t.numel() * t.element_size() for t in other_outputs if isinstance(t, torch.Tensor)
         )
         self._spec_aux_unawaited_bytes = getattr(self, "_spec_aux_unawaited_bytes", 0) + nbytes
         return self._spec_aux_unawaited_bytes >= budget_mib * 1024 * 1024
