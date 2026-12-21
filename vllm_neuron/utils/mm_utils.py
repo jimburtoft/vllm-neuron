@@ -14,6 +14,26 @@ if TYPE_CHECKING:
     from vllm_neuron.model.neuron_config import EncoderNeuronConfig
 
 
+def _model_cls(arch: str) -> type | None:
+    """The class that serves ``arch``: the plugin's model list, else vLLM's registry.
+
+    A ``contrib/`` model registered through a ``vllm.general_plugins`` entry point
+    is not in the plugin's list, so its capabilities (merge factor, encoder-cache
+    layout, encoder budget, video sharding) would read as absent.
+    """
+    from vllm_neuron.model.registry import get_models
+
+    cls = dict(get_models()).get(arch)
+    if cls is not None:
+        return cls
+    try:
+        from vllm import ModelRegistry
+
+        return ModelRegistry._try_load_model_cls(arch)
+    except Exception:  # best effort: an unknown architecture has no capabilities
+        return None
+
+
 def get_vision_token_merge_factor(hf_config: PretrainedConfig) -> int:
     """Return the vision token merge factor for a model.
 
@@ -29,10 +49,9 @@ def get_vision_token_merge_factor(hf_config: PretrainedConfig) -> int:
         E.g., 4 for Qwen3-VL (spatial_merge_size=2, so 2x2=4).
     """
     from vllm_neuron.model.interfaces import SupportsSpatialMerge
-    from vllm_neuron.model.registry import get_models
 
     arch = hf_config.architectures[0]
-    model_cls = dict(get_models()).get(arch)
+    model_cls = _model_cls(arch)
     if model_cls and issubclass(model_cls, SupportsSpatialMerge):
         return model_cls.get_vision_token_merge_factor(hf_config)
     return 1
@@ -56,9 +75,8 @@ def get_encoder_cache_layout_model(hf_config: PretrainedConfig) -> type | None:
         >>> # -> Qwen3VLForConditionalGeneration
     """
     from vllm_neuron.model.interfaces import SupportsEncoderCacheLayout
-    from vllm_neuron.model.registry import get_models
 
-    model_cls = dict(get_models()).get(hf_config.architectures[0])
+    model_cls = _model_cls(hf_config.architectures[0])
     if model_cls and issubclass(model_cls, SupportsEncoderCacheLayout):
         return model_cls
     return None
@@ -198,10 +216,9 @@ def get_max_encoder_embed_budget(
         The embed-token budget, or None if unsupported.
     """
     from vllm_neuron.model.interfaces import SupportsEncoderBudget
-    from vllm_neuron.model.registry import get_models
 
     arch = hf_config.architectures[0]
-    model_cls = dict(get_models()).get(arch)
+    model_cls = _model_cls(arch)
     if model_cls and issubclass(model_cls, SupportsEncoderBudget):
         return model_cls.get_max_encoder_embed_budget(hf_config, encoder_neuron_config)
     return None
@@ -229,9 +246,8 @@ def get_video_shard_bucket(
         30720
     """
     from vllm_neuron.model.interfaces import SupportsVideoSharding
-    from vllm_neuron.model.registry import get_models
 
-    model_cls = dict(get_models()).get(hf_config.architectures[0])
+    model_cls = _model_cls(hf_config.architectures[0])
     if model_cls and issubclass(model_cls, SupportsVideoSharding):
         return model_cls.get_video_shard_bucket(hf_config, encoder_neuron_config)
     return None
@@ -254,10 +270,9 @@ def get_max_pixels_token_count(
         Raw (pre-merge) vision token count, or None if unsupported.
     """
     from vllm_neuron.model.interfaces import SupportsMaxPixels
-    from vllm_neuron.model.registry import get_models
 
     arch = hf_config.architectures[0]
-    model_cls = dict(get_models()).get(arch)
+    model_cls = _model_cls(arch)
     if model_cls and issubclass(model_cls, SupportsMaxPixels):
         return model_cls.get_max_pixels_token_count(hf_config, max_pixels)
     return None
@@ -281,10 +296,9 @@ def get_epd_kwargs(
         The LM-relevant mm kwargs item.
     """
     from vllm_neuron.model.interfaces import SupportsDisaggEncoder
-    from vllm_neuron.model.registry import get_models
 
     arch = hf_config.architectures[0]
-    model_cls = dict(get_models()).get(arch)
+    model_cls = _model_cls(arch)
     if model_cls and issubclass(model_cls, SupportsDisaggEncoder):
         return model_cls.get_epd_kwargs(item)
     return item
@@ -311,10 +325,9 @@ def get_placeholder_is_embed(
         A list[bool] mask over the span, or None if dense.
     """
     from vllm_neuron.model.interfaces import SupportsDisaggEncoder
-    from vllm_neuron.model.registry import get_models
 
     arch = hf_config.architectures[0]
-    model_cls = dict(get_models()).get(arch)
+    model_cls = _model_cls(arch)
     if model_cls and issubclass(model_cls, SupportsDisaggEncoder):
         return model_cls.get_placeholder_is_embed(
             hf_config, modality, placeholder_token_ids

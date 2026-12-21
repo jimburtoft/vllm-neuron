@@ -52,10 +52,43 @@ _V2_DEFAULT_MOE_ARCHITECTURES = frozenset({"GptOssForCausalLM"})
 # Multimodal architectures that the V2 runner serves by default as one
 # monolithic server (encoder and language model in one process). A multimodal
 # serving mode that V2 does not support is recorded unsupported and routes to
-# V1. Any other multimodal architecture stays unsupported.
+# V1. Any other multimodal architecture stays unsupported, except a model that
+# opts in (serves_v2_multimodal).
 V2_MULTIMODAL_ARCHITECTURES = frozenset(
     {"Qwen3VLForConditionalGeneration", "Qwen3ASRForConditionalGeneration"}
 )
+
+
+def serves_v2_multimodal(architectures) -> bool:
+    """Whether the V2 runner serves a multimodal architecture with its encoder.
+
+    The in-tree architectures are in ``V2_MULTIMODAL_ARCHITECTURES``. A model
+    registered from outside the plugin (a ``contrib/`` model) opts in with the
+    class attribute ``supports_neuron_v2_multimodal = True``. It then implements
+    the V2 multimodal contract: ``embed_multimodal(encoder_cache=..., mm_hashes=...)``
+    writes the encoder cache, and the prefill forward takes
+    ``encoder_embedding_buffer`` / ``encoder_slot_mapping``.
+
+    Args:
+        architectures: Hugging Face architecture names of the model.
+
+    Returns:
+        True if any architecture is in the set or opts in.
+
+    Example:
+        >>> serves_v2_multimodal(["Qwen3VLForConditionalGeneration"])
+        True
+    """
+    archs = list(architectures or [])
+    if V2_MULTIMODAL_ARCHITECTURES.intersection(archs):
+        return True
+    from vllm_neuron.utils.mm_utils import _model_cls
+
+    return any(
+        bool(getattr(_model_cls(a), "supports_neuron_v2_multimodal", False))
+        for a in archs
+    )
+
 
 # Neuron component data-parallel fields. These shard attention/embedding/MLP/LM-head work across cores
 # and are NOT covered by vLLM's data_parallel_size, so they are read from neuron_config directly.
@@ -501,7 +534,7 @@ def _is_v2_epd_ec_pool(vllm_config: object) -> bool:
         consumer that is a language-only pool.
     """
     model_config = getattr(vllm_config, "model_config", None)
-    if model_config is None or not V2_MULTIMODAL_ARCHITECTURES.intersection(
+    if model_config is None or not serves_v2_multimodal(
         _model_architectures(model_config)
     ):
         return False
@@ -589,9 +622,7 @@ def get_neuron_model_runner_v2_policy(
             unsupported.append("encoder-decoder model")
             dense_generate = False
         if getattr(model_config, "multimodal_config", None) is not None:
-            if V2_MULTIMODAL_ARCHITECTURES.intersection(
-                _model_architectures(model_config)
-            ):
+            if serves_v2_multimodal(_model_architectures(model_config)):
                 unsupported.extend(_v2_multimodal_unsupported_features(vllm_config))
             else:
                 dense_generate = False
