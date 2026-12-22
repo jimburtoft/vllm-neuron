@@ -7082,7 +7082,9 @@ class NeuronModelRunnerV2:
         from vllm_neuron.vllm.core import packed_prefill
 
         return (
-            packed_prefill.packed_total([int(q) for q in query_lens], self._packed_align)
+            packed_prefill.packed_total(
+                [int(q) for q in query_lens], self._packed_align
+            )
             <= self.packed_prefill_limit
         )
 
@@ -7348,10 +7350,7 @@ class NeuronModelRunnerV2:
         # back. token_index maps each scored token to its index in the step; the
         # alignment padding gets position 0, the null slot and no valid input.
         packed_aligned = (
-            is_prefill
-            and row_bucket > 1
-            and self._packed_align > 1
-            and num_active > 1
+            is_prefill and row_bucket > 1 and self._packed_align > 1 and num_active > 1
         )
         if packed_aligned:
             from vllm_neuron.vllm.core import packed_prefill

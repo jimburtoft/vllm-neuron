@@ -1253,6 +1253,8 @@ class NeuronScheduler(Scheduler):
             return False
         if not all(self._is_packable_prefill(r) for r in self.waiting):
             return False
+        from vllm_neuron.vllm.core import packed_prefill
+
         # Rows but the last are aligned (VLLM_NEURON_PACKED_PREFILL_ALIGN), so the
         # budget is checked on the aligned layout the runner builds.
         total = packed_prefill.packed_total(

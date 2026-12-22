@@ -275,7 +275,9 @@ def pack_padding(actual: list[int], buckets: list[int], align: int = 0) -> list[
 
 
 def segment_bounds(
-    actual: list[int] | np.ndarray, total: int, padded: list[int] | np.ndarray | None = None
+    actual: list[int] | np.ndarray,
+    total: int,
+    padded: list[int] | np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Per-token [start, end) of the token's prompt in the packed layout (int32).
 
@@ -298,7 +300,9 @@ def segment_bounds(
         padded = actual.copy()
     padded = np.asarray(padded, dtype=np.int64)
     if padded.shape != actual.shape or (padded < actual).any():
-        raise ValueError(f"padded row widths {padded.tolist()} do not cover {actual.tolist()}")
+        raise ValueError(
+            f"padded row widths {padded.tolist()} do not cover {actual.tolist()}"
+        )
     tail = int(total) - int(padded.sum())
     if tail < 0:
         raise ValueError(f"{int(padded.sum())} row tokens exceed the step size {total}")
