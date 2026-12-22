@@ -198,7 +198,7 @@ vllm serve /nvme/ergo-mx ... --kv-cache-dtype fp8 --max-model-len 2048 --max-num
 | Instance | `trn2.48xlarge` (TP 64, LNC 2) |
 | Python | 3.12 |
 
-Not tested: Trn3, multi-node, sampling (all runs greedy, speculative decoding included) contexts above 16K, prefix caching,
+Not tested: Trn3, multi-node, sampling (all runs greedy, speculative decoding included), contexts above 16K, prefix caching,
 packed FP8 KV (`fp8_packed_kv`), FP8 KV with chunked prefill.
 
 vllm-neuron 0.32 rounds the trimmed sliding-window decode block table to 128 tokens; at LNC 2 Ergo's 512-token window
