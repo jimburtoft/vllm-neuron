@@ -11,8 +11,8 @@ interface and changes only the draft computation:
    block_size - 1`` (the DFlash width check): the draft runs a ``block_size - 1`` query block and returns its
    ``block_size - 1`` drafts.
 2. **Sequential Markov head**: ``logits_i = lm_head(h_i) + markov_w2(markov_w1[prev])`` with prev = the anchor, then
-   draft i-1 (greedy). ``markov_w1`` [V, r] and ``markov_w2`` [V, r] (r = 256) are replicated per rank (2 x 128 MB
-   BF16 for Ergo's 262144-token vocabulary).
+   draft i-1 (greedy). ``markov_w1`` [V, r] (r = 256, 128 MB BF16 for Ergo's 262144-token vocabulary) is replicated
+   per rank; ``markov_w2`` [V, r] keeps only this rank's vocab rows when the logits are vocab-sharded.
 3. **Causal sliding attention** (all ``layer_types`` are ``sliding_attention``; vLLM's rule makes a sliding draft
    layer causal): the query block attends causally among itself (DFlash: bidirectional).
 
@@ -155,7 +155,8 @@ class ErgoDSparkDraft(DFlashQwen3ForCausalLM):
         rank's shard when ``width`` < V)."""
         e = torch.nn.functional.embedding(prev_ids.to(torch.long).clamp(0, self.config.vocab_size - 1),
                                           self.markov_w1)  # [R, r]
-        w2 = self.markov_w2 if width == self.markov_w2.shape[0] else self._markov_w2_shard
+        w2 = self.markov_w2 if width == self.config.vocab_size else self._markov_w2_shard
+        assert w2 is not None and w2.shape[0] == width, "Markov head: logits width matches neither V nor the shard"
         return torch.nn.functional.linear(e, w2).float()  # [R, width]
 
     def _pick(self, logits: torch.Tensor) -> torch.Tensor:
@@ -219,8 +220,12 @@ class ErgoDSparkDraft(DFlashQwen3ForCausalLM):
                             self._v_scales = _fp8_v_scales(sf, len(self.model.layers))
             assert w1 is not None and w2 is not None, "DSpark checkpoint has no markov_head weights"
             self.markov_w1 = nn.Parameter(w1.to(self.config.torch_dtype).to(device), requires_grad=False)
-            self.markov_w2 = nn.Parameter(w2.to(self.config.torch_dtype).to(device), requires_grad=False)
             ws = self.tp_group.world_size
+            # With on-device sampling at TP > 1 the logits are vocab shards and only this rank's markov_w2 rows are
+            # used: do not keep the full [V, r] replica (128 MB per rank for Ergo).
+            sharded_only = ws > 1 and self.on_device_sampling_config is not None
+            self.markov_w2 = None if sharded_only else nn.Parameter(
+                w2.to(self.config.torch_dtype).to(device), requires_grad=False)
             vs = w2.shape[0] // ws
             rk = self.tp_group.rank_in_group
             self._markov_w2_shard = nn.Parameter(

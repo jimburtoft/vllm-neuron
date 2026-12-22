@@ -19,9 +19,10 @@ kw = dict(model=ckpt, tensor_parallel_size=4, max_model_len=256, max_num_seqs=2,
           enable_prefix_caching=False, num_gpu_blocks_override=64, skip_tokenizer_init=True,
           max_num_batched_tokens=256, enable_expert_parallel=True, kv_cache_dtype=kvd,
           additional_config={"neuron_config": {"ep_degree": 2}})
-# DFlash needs every draft layer in one KV-cache group; Ergo mixes sliding and global layers, so put every layer in
-# one full-attention group (as served with --disable-hybrid-kv-cache-manager)
-kw["disable_hybrid_kv_cache_manager"] = True
+# DFlash needs every draft layer in one KV-cache group. With 2 target layers the hybrid manager splits the draft
+# layers over groups, so the default puts every layer in one group (--disable-hybrid-kv-cache-manager);
+# ERGO_TEST_HYBRID_KV=1 keeps the hybrid manager (needs a target with several global layers, see below)
+kw["disable_hybrid_kv_cache_manager"] = os.environ.get("ERGO_TEST_HYBRID_KV", "0") != "1"
 if spec:
     kw["speculative_config"] = {"method": "dflash", "model": draft, "num_speculative_tokens": 7}
 llm = LLM(**kw)
@@ -97,3 +98,24 @@ def test_dspark_sampling_matches_upstream_algorithm():
             prev = int(torch.argmax(logits)); row.append(prev)
         want.extend(row)
     assert got.tolist() == want
+
+
+@pytest.mark.slow
+def test_dspark_hybrid_kv_greedy_equals_plain(tmp_path):
+    """Hybrid KV manager on (sliding target layers keep window-sized KV): with Ergo's 3:1 sliding:global pattern the
+    draft's full-attention layers join the global-layer groups, so the DFlash one-group check holds (8 target layers:
+    6 sliding + 2 global, plus 2 draft layers -> vLLM groups [sw x3], [sw x3], [global x2 + draft x2])."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+    from make_tiny_checkpoint import build, build_dspark
+
+    ckpt = build(str(tmp_path / "ergo8"), layers=8, global_every=4)
+    draft = build_dspark(str(tmp_path / "dspark8"), ckpt)
+    env = dict(os.environ, VLLM_NEURON_CPU_MODE="1", HF_HUB_OFFLINE="1", VLLM_CACHE_ROOT=str(tmp_path / "vc"),
+               ERGO_MOE_EPG="2")
+    # The 8-layer random model is numerically chaotic (vLLM BF16 vs HF fp32 logit gaps ~1-2 already at prefill), so
+    # its spec output need not equal plain greedy (the k+1-row verify graph rounds differently from 1-row decode).
+    # The hybrid KV manager must not change anything: same output with and without it.
+    spec = _run(ckpt, draft, True, env)
+    spec_hyb = _run(ckpt, draft, True, dict(env, ERGO_TEST_HYBRID_KV="1"))
+    print("spec ", spec, "\nspec hybrid", spec_hyb)
+    assert spec == spec_hyb

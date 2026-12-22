@@ -17,7 +17,7 @@ from safetensors.torch import save_file
 
 
 def build(out, hidden=1024, layers=2, experts=8, top_k=2, inter=1024, moe_inter=4096, heads=8, kv_heads=4,
-          head_dim=128, vocab=4096, seed=0):
+          head_dim=128, vocab=4096, seed=0, global_every=2):
     g = torch.Generator().manual_seed(seed)
 
     def rnd(*shape, dtype=torch.bfloat16, scale=0.02):
@@ -67,8 +67,8 @@ def build(out, hidden=1024, layers=2, experts=8, top_k=2, inter=1024, moe_inter=
         "shared_intermediate_size": inter, "num_dense_blocks": 1, "num_experts": experts,
         "num_experts_per_tok": top_k, "moe_expert_output_rms_norm": True, "moe_latent_size": 0,
         "moe_routed_scaling_factor": 2.8284271247461903, "moe_routing_method": "sigmoid_topk",
-        "moe_load_balance_strategy": "deepseek", "global_attention_every_n_layers": 2, "global_attention_scale": None,
-        "layer_types": ["sliding_attention" if (j + 1) % 2 else "full_attention" for j in range(layers)],
+        "moe_load_balance_strategy": "deepseek", "global_attention_every_n_layers": global_every, "global_attention_scale": None,
+        "layer_types": ["sliding_attention" if (j + 1) % global_every else "full_attention" for j in range(layers)],
         "mlp_layer_types": ["dense"] + ["sparse"] * (layers - 1), "max_position_embeddings": 1048576,
         "rms_norm_eps": 1e-12, "sliding_window": 512, "tie_word_embeddings": False, "use_cache": True,
         "rope_parameters": {"full_attention": None,
