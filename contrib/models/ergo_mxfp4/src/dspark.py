@@ -252,7 +252,7 @@ class ErgoDSparkDraft(DFlashQwen3ForCausalLM):
                 attn.k_scale = torch.ones(1, 1, dtype=torch.bfloat16, device=attn.k_cache.device)
                 attn.v_scale = torch.full((1, 1), vs, dtype=torch.bfloat16, device=attn.k_cache.device)
                 attn.k_scale_float = 1.0
-                attn.v_scale_float = float(attn.v_scale.float().item())
+                attn.v_scale_float = vs  # a power of two: exact in BF16, so the host value matches the tensor
 
     def get_kv_spec(self) -> KVSpec:
         """Full-attention draft KV (the inherited DFlash spec). The checkpoint's window (32768) exceeds every
