@@ -47,6 +47,47 @@ def register() -> None:
 
     _swa_lnc_rounding()
     _register_dspark_draft()
+    _maybe_log_drafts()
+
+
+def _maybe_log_drafts() -> None:
+    """``ERGO_DSPARK_LOG=<n>``: log the first n draft proposals (target tokens in, drafts out) on TP rank 0. Wraps the
+    DFlash proposer outside the compiled graph, so it changes no NEFF."""
+    import os
+
+    n = int(os.environ.get("ERGO_DSPARK_LOG", "0") or 0)
+    if n <= 0:
+        return
+    try:
+        from vllm_neuron.vllm.spec_decode import dflash as _dflash
+    except Exception:  # noqa: BLE001
+        return
+    P = _dflash.DFlashProposer
+    if getattr(P.propose, "_ergo_log", False):
+        return
+    orig = P.propose
+    state = {"n": 0}
+
+    def propose(self, *args, **kwargs):
+        out = orig(self, *args, **kwargs)
+        if not kwargs.get("is_warmup", False) and state["n"] < n:
+            try:
+                from vllm.distributed import get_tensor_model_parallel_rank
+
+                if get_tensor_model_parallel_rank() == 0:
+                    state["n"] += 1
+                    raw = kwargs.get("raw_sampled_token_ids")
+                    pos = kwargs.get("target_positions")
+                    li = kwargs.get("last_token_indices")
+                    print(f"[ergo-dspark] step {state['n']}: sampled {raw.cpu().tolist() if raw is not None else None} "
+                          f"bonus_pos {pos.cpu()[li.cpu()].tolist() if pos is not None and li is not None else None} "
+                          f"drafts {out[1].cpu().tolist()}", flush=True)
+            except Exception as e:  # noqa: BLE001
+                print("[ergo-dspark] log failed", e, flush=True)
+        return out
+
+    propose._ergo_log = True  # type: ignore[attr-defined]
+    P.propose = propose
 
 
 def _register_dspark_draft() -> None:
