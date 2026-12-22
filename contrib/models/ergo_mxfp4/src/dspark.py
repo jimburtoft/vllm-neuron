@@ -34,6 +34,26 @@ from vllm_neuron.model.qwen3.dflash_model import DFlashQwen3ForCausalLM, DFlashQ
 ARCHITECTURE = "DFlashDSparkDraftModel"
 
 
+def _fp8_v_scales(sf, num_layers: int, headroom: float = 6.0) -> list:
+    """Per-layer FP8 V quantization scale from the checkpoint: V = W_v @ (norm_w * x_hat) with unit-RMS x_hat, so
+    channel j has std ~ ||W_v[j] * norm_w||. Scale the largest channel's ``headroom``-sigma value to the FP8 clamp,
+    over both inputs a V sees (context: ``hidden_norm``; query block: the layer's ``input_layernorm``). Rounded to a
+    power of two (exact in BF16 and in the folded output projection)."""
+    import math
+
+    from vllm_neuron.utils.dtype_utils import FP8_CLAMP_MAX
+
+    hn = sf.get_tensor("hidden_norm.weight").float()
+    out = []
+    for i in range(num_layers):
+        w = sf.get_tensor(f"layers.{i}.self_attn.v_proj.weight").float()
+        ln = sf.get_tensor(f"layers.{i}.input_layernorm.weight").float()
+        std = max((w * hn[None, :]).norm(dim=1).max().item(), (w * ln[None, :]).norm(dim=1).max().item())
+        s = float(FP8_CLAMP_MAX) / (headroom * std)
+        out.append(min(1.0, 2.0 ** math.floor(math.log2(s))))
+    return out
+
+
 class DSparkQwen3Model(DFlashQwen3Model):
     """DFlash backbone with causal query-block attention."""
 
@@ -66,6 +86,38 @@ class DSparkQwen3Model(DFlashQwen3Model):
         for layer in self.layers:
             hidden_states = layer(hidden_states, (cos, sin), attn_metadata, attention_mask)
         return self.norm(hidden_states)
+
+    @torch.no_grad()
+    def precompute_and_store_context_kv(self, context_states, context_positions, context_slot_mapping) -> None:
+        """DFlash context-KV write, plus FP8 quantize-on-write with the layer's K/V scales and clamp (the stock write
+        casts unscaled; the DSpark V projections reach 1e4+, far past the FP8 range)."""
+        attn0 = self.layers[0].self_attn
+        if attn0.k_cache.dtype not in (torch.float8_e4m3fn, torch.float8_e5m2):
+            return super().precompute_and_store_context_kv(context_states, context_positions, context_slot_mapping)
+        from vllm_neuron.model.qwen3.dflash_model import _rotate_half
+        from vllm_neuron.utils.dtype_utils import FP8_CLAMP_MAX
+
+        L = len(self.layers)
+        nkv, hd = attn0.num_key_value_heads_per_rank, attn0.head_dim
+        num_ctx = context_states.shape[0]
+        ctx = self.hidden_norm(self.fc(context_states))
+        all_kv = nn.functional.linear(ctx, self._fused_kv_weight).view(num_ctx, L, 2, nkv, hd).permute(2, 1, 0, 3, 4)
+        cos, sin = self.rotary_emb(context_positions, device=ctx.device, dtype=ctx.dtype)
+        cos, sin = cos[:, None, :], sin[:, None, :]
+        block_size = attn0.k_cache.shape[2]
+        block_idx = context_slot_mapping // block_size
+        pos_idx = context_slot_mapping % block_size
+        head_idx = torch.arange(nkv, device=ctx.device).repeat_interleave(num_ctx)
+        block_idx_put, pos_idx_put = block_idx.repeat(nkv), pos_idx.repeat(nkv)
+        m = float(FP8_CLAMP_MAX)
+        for i, layer in enumerate(self.layers):
+            attn = layer.self_attn
+            k = attn.k_norm(all_kv[0][i])
+            k = k * cos + _rotate_half(k) * sin
+            k_flat = (k.transpose(0, 1).reshape(-1, hd) * attn.k_scale).clamp(-m, m).to(attn.k_cache.dtype)
+            v_flat = (all_kv[1][i].transpose(0, 1).reshape(-1, hd) * attn.v_scale).clamp(-m, m).to(attn.v_cache.dtype)
+            attn.k_cache.index_put_((block_idx_put, head_idx, pos_idx_put), k_flat)
+            attn.v_cache.index_put_((block_idx_put, head_idx, pos_idx_put), v_flat)
 
 
 class ErgoDSparkDraft(DFlashQwen3ForCausalLM):
@@ -159,9 +211,12 @@ class ErgoDSparkDraft(DFlashQwen3ForCausalLM):
                     path = snapshot_download(path, cache_dir=cache_dir, allow_patterns=["*.safetensors", "*.json"])
                 for f in glob.glob(os.path.join(path, "*.safetensors")):
                     with safe_open(f, "pt") as sf:
-                        if "markov_head.markov_w1.weight" in sf.keys():
+                        keys = set(sf.keys())
+                        if "markov_head.markov_w1.weight" in keys:
                             w1 = sf.get_tensor("markov_head.markov_w1.weight")
                             w2 = sf.get_tensor("markov_head.markov_w2.weight")
+                        if "hidden_norm.weight" in keys:
+                            self._v_scales = _fp8_v_scales(sf, len(self.model.layers))
             assert w1 is not None and w2 is not None, "DSpark checkpoint has no markov_head weights"
             self.markov_w1 = nn.Parameter(w1.to(self.config.torch_dtype).to(device), requires_grad=False)
             self.markov_w2 = nn.Parameter(w2.to(self.config.torch_dtype).to(device), requires_grad=False)
@@ -188,12 +243,16 @@ class ErgoDSparkDraft(DFlashQwen3ForCausalLM):
         """Bind the draft KV, and with an FP8 cache give every draft attention unit K/V scales (the checkpoint has
         none): the decode kernel quantizes the new K/V in-kernel only when scales are passed."""
         super().bind_kv_cache(kv_caches)
-        for layer in self.model.layers:
+        for i, layer in enumerate(self.model.layers):
             attn = layer.self_attn
             if attn.k_cache.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+                # K is RMS-normalized (|k| ~ 10): unit scale. V is not and reaches 1e4-1e5 (past e4m3's range), so
+                # each layer gets a checkpoint-derived scale, identical on every rank (one shared NEFF).
+                vs = float(getattr(self, "_v_scales", None)[i]) if getattr(self, "_v_scales", None) else 1.0
                 attn.k_scale = torch.ones(1, 1, dtype=torch.bfloat16, device=attn.k_cache.device)
-                attn.v_scale = torch.ones(1, 1, dtype=torch.bfloat16, device=attn.k_cache.device)
-                attn.k_scale_float = attn.v_scale_float = 1.0
+                attn.v_scale = torch.full((1, 1), vs, dtype=torch.bfloat16, device=attn.k_cache.device)
+                attn.k_scale_float = 1.0
+                attn.v_scale_float = float(attn.v_scale.float().item())
 
     def get_kv_spec(self) -> KVSpec:
         """Full-attention draft KV (the inherited DFlash spec). The checkpoint's window (32768) exceeds every
