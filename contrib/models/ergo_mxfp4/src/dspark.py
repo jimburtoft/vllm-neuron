@@ -92,18 +92,25 @@ class ErgoDSparkDraft(DFlashQwen3ForCausalLM):
         return cls(cfg, start_layer_idx=start_layer_idx)
 
     # -- draft computation ---------------------------------------------------------------------------------------------
-    def _markov_bias(self, prev_ids: torch.Tensor) -> torch.Tensor:
-        """[R] previous token ids -> [R, V] transition bias (replicated, full vocabulary)."""
-        e = torch.nn.functional.embedding(prev_ids.to(torch.long), self.markov_w1)  # [R, r]
-        return torch.nn.functional.linear(e, self.markov_w2)  # [R, V]
-
-    def _full_vocab_logits(self, h: torch.Tensor) -> torch.Tensor:
-        """[R, H] -> [R, V] full-vocabulary logits (gathered over TP when the LM head is vocab-sharded)."""
+    def _head_logits(self, h: torch.Tensor) -> torch.Tensor:
+        """[R, H] -> logits as the target LM head returns them: vocab-sharded [R, V/TP] with on-device sampling
+        (the distributed sampler consumes them), full [R, V] otherwise."""
         head = self._target_lm_head[0] if getattr(self, "_target_lm_head", None) else self.lm_head
-        logits = head(h)
-        if logits.shape[-1] != self.config.vocab_size and self.world_size > 1:
-            logits = self.tp_group.all_gather(logits, dim=-1)
-        return logits.float()
+        return head(h).float()
+
+    def _markov_bias(self, prev_ids: torch.Tensor, width: int) -> torch.Tensor:
+        """[R] previous token ids -> [R, width] transition bias for the vocabulary slice the logits hold (this
+        rank's shard when ``width`` < V)."""
+        e = torch.nn.functional.embedding(prev_ids.to(torch.long).clamp(0, self.config.vocab_size - 1),
+                                          self.markov_w1)  # [R, r]
+        w2 = self.markov_w2 if width == self.markov_w2.shape[0] else self._markov_w2_shard
+        return torch.nn.functional.linear(e, w2).float()  # [R, width]
+
+    def _pick(self, logits: torch.Tensor) -> torch.Tensor:
+        """Greedy token from (possibly vocab-sharded) logits: the distributed sampler (as DFlash), or argmax."""
+        if logits.shape[-1] != self.config.vocab_size and self.on_device_sampling_config is not None:
+            return self._sample_draft_tokens(logits)
+        return torch.argmax(logits, dim=-1).to(torch.int32)
 
     @torch.no_grad()
     def propose_query_block(self, input_ids, positions, attn_metadata, draft_indices):
@@ -120,19 +127,20 @@ class ErgoDSparkDraft(DFlashQwen3ForCausalLM):
         sel = (torch.arange(R, device=input_ids.device)[:, None] * bl
                + torch.arange(nd, device=input_ids.device)[None, :]).reshape(-1)  # positions 0..N-2
         h = torch.index_select(hidden_states, 0, sel)  # [R * nd, H]
-        base = self._full_vocab_logits(h).view(R, nd, -1)
+        base = self._head_logits(h)
+        W = base.shape[-1]
+        base = base.view(R, nd, W)
         prev = input_ids.view(R, bl)[:, 0]  # the anchor (bonus) token
-        drafts = []
-        logits_all = []
         no_markov = os.environ.get("ERGO_DSPARK_BISECT") == "nomarkov"
+        drafts, logits_all = [], []
         for i in range(nd):
-            li = base[:, i] if no_markov else base[:, i] + self._markov_bias(prev).float()
-            d = torch.argmax(li, dim=-1).to(torch.int32)
+            li = base[:, i] if no_markov else base[:, i] + self._markov_bias(prev, W)
+            d = self._pick(li)
             drafts.append(d)
             logits_all.append(li)
             prev = d
         draft_ids = torch.stack(drafts, 1).reshape(-1)
-        return draft_ids, torch.stack(logits_all, 1).reshape(R * nd, -1)
+        return draft_ids, torch.stack(logits_all, 1).reshape(R * nd, W)
 
     # -- weights -------------------------------------------------------------------------------------------------------
     def load_weights(self, checkpoint_path: str, device: torch.device, cache_dir: str | None = None) -> None:
@@ -157,6 +165,11 @@ class ErgoDSparkDraft(DFlashQwen3ForCausalLM):
             assert w1 is not None and w2 is not None, "DSpark checkpoint has no markov_head weights"
             self.markov_w1 = nn.Parameter(w1.to(self.config.torch_dtype).to(device), requires_grad=False)
             self.markov_w2 = nn.Parameter(w2.to(self.config.torch_dtype).to(device), requires_grad=False)
+            ws = self.tp_group.world_size
+            vs = w2.shape[0] // ws
+            rk = self.tp_group.rank_in_group
+            self._markov_w2_shard = nn.Parameter(
+                w2[rk * vs:(rk + 1) * vs].to(self.config.torch_dtype).contiguous().to(device), requires_grad=False)
 
     def alias_target_head(self, target_model: nn.Module) -> None:
         """Share the target's embedding (as a BF16 copy when Ergo's table is fp32) and LM head module."""

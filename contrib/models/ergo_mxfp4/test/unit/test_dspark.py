@@ -78,6 +78,7 @@ def test_dspark_sampling_matches_upstream_algorithm():
     m.config = type("C", (), {"block_size": bl, "vocab_size": V, "torch_dtype": torch.float32})()
     m.num_speculative_tokens = nd
     m.world_size = 1
+    m.on_device_sampling_config = None
     hidden = torch.randn(R * bl, H)
     m.model = lambda ids, pos, meta: hidden
     W = torch.randn(V, H)
