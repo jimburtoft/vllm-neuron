@@ -109,6 +109,10 @@ class ErgoDSparkDraft(DFlashQwen3ForCausalLM):
     def propose_query_block(self, input_ids, positions, attn_metadata, draft_indices):
         """``draft_indices`` (from the DFlash proposer) select block positions 1..N-1; DSpark samples positions
         0..N-2 of the same block (the anchor predicts draft 1), then applies the Markov head sequentially."""
+        import os
+
+        if os.environ.get("ERGO_DSPARK_BISECT") == "dflash":  # debug: the stock DFlash sampling
+            return super().propose_query_block(input_ids, positions, attn_metadata, draft_indices)
         hidden_states = self.model(input_ids, positions, attn_metadata)
         bl = self.config.block_size
         nd = self.num_speculative_tokens  # drafts per request (= block_size - 1)
@@ -120,8 +124,9 @@ class ErgoDSparkDraft(DFlashQwen3ForCausalLM):
         prev = input_ids.view(R, bl)[:, 0]  # the anchor (bonus) token
         drafts = []
         logits_all = []
+        no_markov = os.environ.get("ERGO_DSPARK_BISECT") == "nomarkov"
         for i in range(nd):
-            li = base[:, i] + self._markov_bias(prev).float()
+            li = base[:, i] if no_markov else base[:, i] + self._markov_bias(prev).float()
             d = torch.argmax(li, dim=-1).to(torch.int32)
             drafts.append(d)
             logits_all.append(li)
