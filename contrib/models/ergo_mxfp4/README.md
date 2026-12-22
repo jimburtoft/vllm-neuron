@@ -107,7 +107,7 @@ vllm serve /nvme/ergo-mx --served-model-name ergo \
 
 ## Results (one trn2.48xlarge, TP 64, LNC 2)
 
-vllm-neuron 0.32.0.1.3.0 on the SDK 2.34 DLAMI, this folder as committed. Greedy, no speculative decoding,
+vllm-neuron 0.32.0.1.3.0 on the SDK 2.34 DLAMI, this folder as committed. Greedy, no speculative decoding (see [DSpark](#speculative-decoding-dspark)),
 random-token prompts of exact length, fixed-length outputs, >= 60 s per level, zero failed requests
 (`serve_bench`).
 
@@ -161,6 +161,34 @@ vllm serve /nvme/ergo-mx ... --kv-cache-dtype fp8 --max-model-len 2048 --max-num
   chunked configuration with an error instead of attending to each chunk alone.
 - Cold compile ~3.5 h for these buckets (640 NEFFs).
 
+### Speculative decoding (DSpark)
+
+The release's DSpark draft (`Amazon-FMR/Ergo-dspark`: 5 dense layers, 8-token draft block, Markov head) runs through
+vllm-neuron's V1 DFlash speculator; the plugin registers the draft (`src/dspark.py`). Greedy only.
+
+```bash
+vllm serve /nvme/ergo-mx ... --kv-cache-dtype fp8 --max-model-len 2048 --max-num-batched-tokens 2048 \
+    --max-num-seqs 16 --num-gpu-blocks-override 4096 --disable-hybrid-kv-cache-manager \
+    --speculative-config '{"method": "dflash", "model": "/nvme/ergo-dspark", "num_speculative_tokens": 7}' \
+    --additional-config '{"neuron_config": {"ep_degree": 16, "num_batched_tokens_buckets": [128, 512, 2048], "num_seqs_buckets": [1, 4, 8, 16]}}'
+```
+
+- `method` is `dflash` (vllm-neuron 0.32 has no `dspark` method); `num_speculative_tokens` must be 7 (block size - 1).
+- `--disable-hybrid-kv-cache-manager` is required (the DFlash proposer needs one KV group), so all 69 layers keep
+  full-context KV: 4096 blocks with decode buckets up to 16 fit; 8192 blocks run out of HBM at runtime.
+- FP8 KV: the draft's V projections reach 1e4 (past e4m3), so each draft layer gets a power-of-two V scale derived
+  from the checkpoint; K (RMS-normed) uses a unit scale.
+
+16 chat prompts (natural EOS, max 256 tokens), FP8 KV, same prompts without and with DSpark:
+
+| concurrent requests | 1 | 4 | 8 | 16 |
+|---|---|---|---|---|
+| per-request tok/s, no spec | 33.8 | 20.4 | 16.6 | 12.0 |
+| per-request tok/s, DSpark | **100.5** | 44.3 | 35.8 | 26.4 |
+| total tok/s, no spec | 31.5 | 49.9 | 87.0 | 125.6 |
+| total tok/s, DSpark | **83.4** | 99.6 | 145.9 | 226.1 |
+| DSpark acceptance length (1 + accepted / draft) | 5.94 | 3.80 | 4.04 | 4.08 |
+
 ## Compatibility
 
 | | |
@@ -170,7 +198,7 @@ vllm serve /nvme/ergo-mx ... --kv-cache-dtype fp8 --max-model-len 2048 --max-num
 | Instance | `trn2.48xlarge` (TP 64, LNC 2) |
 | Python | 3.12 |
 
-Not tested: Trn3, multi-node, speculative decoding, sampling (all runs greedy), contexts above 16K, prefix caching,
+Not tested: Trn3, multi-node, sampling (all runs greedy, speculative decoding included) contexts above 16K, prefix caching,
 packed FP8 KV (`fp8_packed_kv`), FP8 KV with chunked prefill.
 
 vllm-neuron 0.32 rounds the trimmed sliding-window decode block table to 128 tokens; at LNC 2 Ergo's 512-token window
