@@ -119,6 +119,8 @@ class MuseGlimmerForConditionalGeneration(
     # serves_v2_multimodal): embed_multimodal writes the encoder cache and the
     # prefill forward takes encoder_embedding_buffer / encoder_slot_mapping.
     supports_neuron_v2_multimodal: ClassVar[bool] = True
+    # Several whole prompts per prefill step (vllm-neuron packed prefill).
+    supports_packed_prefill: ClassVar[bool] = True
 
     def __init__(self, *, vllm_config=None, prefix: str = "", **kwargs) -> None:
         raise RuntimeError(

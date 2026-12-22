@@ -618,14 +618,66 @@ class MuseGlimmerAttention(nn.Module):
         )
         return block_idx, head_idx, pos_idx
 
-    def _write_paged_kv(self, k, v, slot_mapping, block_size):
-        """k, v: [nkh, T, d] -> 4D paged cache [blocks, nkh, block, d]."""
+    def _write_paged_kv(self, k, v, slot_mapping, block_size, block_write=False):
+        """k, v: [nkh, T, d] -> 4D paged cache [blocks, nkh, block, d].
+
+        ``block_write``: the step's slots are block-aligned (one prompt from position
+        0, or a packed step whose rows start at block boundaries), so the write takes
+        one ``index_put_`` row per (block, head) instead of one per token.
+        """
         # fp8 caches quantize (scale + clamp) here; already-fp8 values pass through.
         k_q = _kv_fp8.to_cache(self, k.reshape(-1, self.head_dim), "k", self.k_cache)
         v_q = _kv_fp8.to_cache(self, v.reshape(-1, self.head_dim), "v", self.v_cache)
+        if block_write:
+            nkh, T, d = (
+                self.num_key_value_heads_per_rank,
+                slot_mapping.shape[0],
+                self.head_dim,
+            )
+            nblk = T // block_size
+            safe = torch.where(
+                slot_mapping < 0, torch.zeros_like(slot_mapping), slot_mapping
+            )
+            blk = safe.view(nblk, block_size)[:, 0] // block_size
+            index = (
+                blk.repeat(nkh),
+                torch.arange(nkh, dtype=blk.dtype, device=blk.device).repeat_interleave(
+                    nblk
+                ),
+            )
+            self.k_cache.index_put_(index, k_q.reshape(nkh * nblk, block_size, d))
+            self.v_cache.index_put_(index, v_q.reshape(nkh * nblk, block_size, d))
+            return
         idx = self._paged_kv_indices(slot_mapping, block_size, k.device)
         self.k_cache.index_put_(idx, k_q)
         self.v_cache.index_put_(idx, v_q)
+
+    def _prefill_block_write_ok(self, meta: dict, tokens: int) -> bool:
+        """Trace-time choice of the whole-block prefill KV write (``MUSE_GLIMMER_PREFILL_KV_BLOCK``).
+
+        Needs every prompt of the step to start at a block boundary: a single-shot
+        prefill, or a packed step whose rows the runner aligned to the block size
+        (``packed_row_align``, VLLM_NEURON_PACKED_PREFILL_ALIGN). The SWA ring maps
+        position p to slot p % R, which is linear only below R, so ring layers keep the
+        per-token write for buckets longer than R.
+        """
+        if os.environ.get(PREFILL_KV_BLOCK_ENV, "0") != "1":
+            return False
+        bs = meta["block_size"]
+        if meta.get("kv_segment_size") or bs <= 0 or tokens % bs:
+            return False
+        if meta.get("packed_bound_min") is not None:
+            align = int(meta.get("packed_row_align") or 0)
+            if not (align > 0 and align % bs == 0):
+                return False
+        if self.sliding_window is not None and os.environ.get(
+            "VLLM_NEURON_SWA_RING", "0"
+        ) in ("1", "true", "True"):
+            from vllm_neuron.vllm.core import swa_ring
+
+            if tokens > swa_ring.ring_modulus(self.sliding_window, bs):
+                return False
+        return True
 
     def _fp8_decode_mask(
         self,
@@ -724,7 +776,18 @@ class MuseGlimmerAttention(nn.Module):
         ).transpose(0, 1)
 
         kv_segment_size = meta.get("kv_segment_size")
-        self._write_paged_kv(k, v, meta["slot_mapping"], meta["block_size"])
+        # Packed prefill (several whole prompts in one step, vllm-neuron packed_prefill):
+        # per-token [start, end) of the token's prompt. Attention is block-diagonal.
+        bmin = meta.get("packed_bound_min")
+        bmax = meta.get("packed_bound_max")
+        packed = bmin is not None and not kv_segment_size
+        self._write_paged_kv(
+            k,
+            v,
+            meta["slot_mapping"],
+            meta["block_size"],
+            block_write=self._prefill_block_write_ok(meta, tokens),
+        )
 
         if kv_segment_size:
             # Chunked (segmented) prefill (BF16 KV; FP8 KV requires single-shot prefill,
@@ -745,6 +808,17 @@ class MuseGlimmerAttention(nn.Module):
             )  # [N, D, T]
         else:
             # attention_cte handles GQA natively (q batch N, kv batch N/groups): no K/V replication.
+            bounds = {}
+            if packed:
+                nq = self.num_attention_heads_per_rank
+                bounds = dict(
+                    bound_min=bmin.view(1, tokens, 1)
+                    .expand(nq, tokens, 1)
+                    .contiguous(),
+                    bound_max=bmax.view(1, tokens, 1)
+                    .expand(nq, tokens, 1)
+                    .contiguous(),
+                )
             attn_output = NF.flash_attention(
                 q.transpose(1, 2),  # [N, D, T]
                 k.transpose(1, 2),  # [N, D, T]
@@ -753,6 +827,7 @@ class MuseGlimmerAttention(nn.Module):
                 sliding_window=self.sliding_window,
                 tp_q=False,
                 tp_out=True,
+                **bounds,
             )  # [N, D, T]
 
         # <-- MODEL-SPECIFIC: sigmoid output gate before o_proj.
@@ -1504,11 +1579,19 @@ class MuseGlimmerTextModel(nn.Module):
 # Section 7: Top-level model (LM head, softcap, KV spec, weight loading)
 # ---------------------------------------------------------------------------
 
+# Full-prefill KV write in whole cache blocks when every prompt of the step starts at a
+# block boundary (single-shot, or packed with VLLM_NEURON_PACKED_PREFILL_ALIGN = block size).
+PREFILL_KV_BLOCK_ENV = "MUSE_GLIMMER_PREFILL_KV_BLOCK"
+
 HF_TEXT_PREFIX = "model.language_model"
 
 
 class MuseGlimmerForConditionalGeneration(nn.Module):
     """MuseGlimmer multimodal model: text decoder + perception encoder."""
+
+    # Several whole prompts per prefill step (vllm-neuron packed prefill): the
+    # attention reads the per-token segment bounds when the runner sends them.
+    supports_packed_prefill = True
 
     def __init__(self, config: MuseGlimmerConfig):
         super().__init__()
