@@ -39,3 +39,7 @@ three files import each other). With `MUSE_GLIMMER_ATTN_TKG=main`, `attn_gate_tk
 instead of the installed one. For an unpacked FP8 KV cache with at least `_DPAIR_MIN_TOKENS_PER_CORE` (64K) cached
 tokens per core it loads K by DMA transpose of its bfloat16 view (`fp8_dpair`) instead of a PE transpose and an FP8
 PSUM eviction. `MUSE_GLIMMER_ATTN_DPAIR_MIN=<tokens>` overrides the threshold. Default: `stock`.
+
+Local change in `nkl_attention_tkg.py`: `MUSE_GLIMMER_ATTN_PV_SWAP=1` extends `_use_pv_swapped_layout` (P as the
+stationary operand, V as a 512-column moving operand, 4 batches column-tiled) to d_head 128, any block_len and any
+s_prior (upstream gates it to d_head 64, block_len 16, s_prior >= 10240). Default off.

@@ -18,6 +18,7 @@ scenarios where the active sequence length is small (typically 8 or smaller).
 """
 
 import math
+import os as _os
 from dataclasses import dataclass
 from typing import Any
 
@@ -4798,6 +4799,20 @@ def _use_pv_swapped_layout(
     if atp.qk_swapped and atp.s_active_bqh_remainder != 0:  # pragma: no branch
         return False
 
+    # Muse-Glimmer (contrib vendored copy): MUSE_GLIMMER_ATTN_PV_SWAP=1 also takes the swapped layout for
+    # d_head 128 (fold_pack 4 x 128 = 512 columns, one PSUM bank), any block_len and s_prior, batch-sharded LNC2.
+    if _os.environ.get("MUSE_GLIMMER_ATTN_PV_SWAP", "0") == "1":
+        return (
+            sbm.is_auto_alloc()
+            and atp.is_block_kv
+            and cfg.out_in_sb
+            and atp.sprior_n_prgs == 1
+            and atp.n_d_tiles == 1
+            and atp.d_tile_size == cfg.d_head
+            and atp.bs % batch_tile == 0
+            and fa_ctx.tile_n_sprior % fold_pack == 0
+            and not atp.use_online_softmax
+        )
     # PV swapped layout should work on broader set of configs, but these are performance tested.
     return (
         sbm.is_auto_alloc()
