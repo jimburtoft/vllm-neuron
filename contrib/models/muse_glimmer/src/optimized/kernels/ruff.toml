@@ -6,4 +6,4 @@ ignore = ["E711", "E712", "E741", "F541", "F601", "F841", "G004"]
 
 # Not reformatted either, for the same reason.
 [format]
-exclude = ["attn_gate_tkg.py"]
+exclude = ["attn_gate_tkg.py", "nkl_attention_tkg.py", "nkl_attention_tkg_utils.py", "nkl_gen_mask_tkg.py"]

@@ -29,3 +29,13 @@ copy, which is why `gate_decode.py` wraps it itself. Nothing in nkilib is patche
 
 To update it to a new nkilib release: copy the new upstream file, re-apply the two changes, and run the trn2
 integration test (`test/integration/test_model_optimized.py`).
+
+## Optional: the decode attention core from nki-library main (`MUSE_GLIMMER_ATTN_TKG=main`)
+
+`nkl_attention_tkg.py`, `nkl_attention_tkg_utils.py` and `nkl_gen_mask_tkg.py` are copies of `attention_tkg.py`,
+`attention_tkg_utils.py` and `gen_mask_tkg.py` from `aws-neuron/nki-library` `main` (commit `7c9c531`, after the 2.34
+tag). The only change is the imports (relative `..utils` imports point to the installed `nkilib.core.utils`, and the
+three files import each other). With `MUSE_GLIMMER_ATTN_TKG=main`, `attn_gate_tkg.py` calls this `attention_tkg`
+instead of the installed one. For an unpacked FP8 KV cache with at least `_DPAIR_MIN_TOKENS_PER_CORE` (64K) cached
+tokens per core it loads K by DMA transpose of its bfloat16 view (`fp8_dpair`) instead of a PE transpose and an FP8
+PSUM eviction. `MUSE_GLIMMER_ATTN_DPAIR_MIN=<tokens>` overrides the threshold. Default: `stock`.

@@ -52,6 +52,8 @@ Features:
 
 from typing import Any, Dict, Optional, Tuple, Union
 
+import os
+
 import nki
 import nki.isa as nisa
 import nki.language as nl
@@ -62,9 +64,7 @@ except ImportError:
     ReplicaGroup = None  # not available in simulation runtime
 from nki.isa.constants import oob_mode
 
-from nkilib.core.attention.attention_tkg import AttnTKGConfig, attention_tkg
 from nkilib.core.attention.attention_tkg_seq_packed import attention_tkg_seq_packed
-from nkilib.core.attention.attention_tkg_utils import is_batch_sharded, is_fp8_e4m3, is_qk_swapped
 from nkilib.core.embeddings.rope import RoPE_sbuf
 from nkilib.core.lora.lora_parameters import LoRAProjection, LoRAWeights
 from nkilib.core.lora.lora_routing import _lora_per_token_delta
@@ -90,6 +90,21 @@ from nkilib.experimental.transformer.attention_block_tkg_sharding import (
     _KVDP_attention_input_collectives,
     _KVDP_attention_output_collectives,
 )
+
+# MUSE_GLIMMER_ATTN_TKG=main: the decode attention core comes from nkl_attention_tkg.py (nki-library main after
+# 2.34, with the fp8_dpair K load for unpacked FP8 KV). Default "stock": the installed nkilib attention_tkg.
+# MUSE_GLIMMER_ATTN_DPAIR_MIN=<tokens>: override that file's _DPAIR_MIN_TOKENS_PER_CORE (cached tokens per core).
+if os.environ.get("MUSE_GLIMMER_ATTN_TKG", "stock").strip().lower() == "main":
+    from . import nkl_attention_tkg as _attn_tkg_mod
+    from .nkl_attention_tkg_utils import is_batch_sharded, is_fp8_e4m3, is_qk_swapped
+
+    if os.environ.get("MUSE_GLIMMER_ATTN_DPAIR_MIN"):
+        _attn_tkg_mod._DPAIR_MIN_TOKENS_PER_CORE = int(os.environ["MUSE_GLIMMER_ATTN_DPAIR_MIN"])
+else:
+    import nkilib.core.attention.attention_tkg as _attn_tkg_mod
+    from nkilib.core.attention.attention_tkg_utils import is_batch_sharded, is_fp8_e4m3, is_qk_swapped
+AttnTKGConfig = _attn_tkg_mod.AttnTKGConfig
+attention_tkg = _attn_tkg_mod.attention_tkg
 
 
 # TODO(NKI-699): Refactor API to use configuration dataclasses for better clarity
