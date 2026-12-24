@@ -28,18 +28,30 @@ for e in range(El):
     us[e, ~act, 0] = 127 + 4
 x = torch.randn(T, H, generator=g) * 0.05
 x[:, :32] = 1.0
+if os.environ.get("XNAN"):
+    x[0, 100] = float("nan")
 x = x.to(torch.bfloat16)
 dq = torch.randint(0, 256, (El, H, I // 2), generator=g, dtype=torch.uint8)
 ds = torch.randint(118, 124, (El, H, I // 32), generator=g, dtype=torch.uint8)
 ur, uf = K.repack_x8(uq, us)
 dr, df = K.repack_x8(dq, ds)
 w8, f8 = K.repack_down_fp8(dq, ds)
-# every row routed (T rows spread over the El experts, as the pair path at B ~ T*El/16/8)
-rowe = (torch.arange(T) % El).float().unsqueeze(1)
-mask = torch.ones(El, dtype=torch.bool)
+# MODE (env): all = every row routed round-robin over El experts; pad = only NR_ROWS rows routed (others padding,
+# El), experts with no row and padding entries (row-mask id -1) present -> zero active rows for those entries
+mode = os.environ.get("MODE", "all")
+if mode == "all":
+    rowe = (torch.arange(T) % El).float().unsqueeze(1)
+    mask = torch.ones(El, dtype=torch.bool)
+else:
+    nr = int(os.environ.get("NR_ROWS", "1"))
+    rowe = torch.full((T, 1), float(El))
+    rowe[:nr, 0] = torch.arange(nr).float() % El
+    mask = torch.zeros(El, dtype=torch.bool)
+    mask[rowe[rowe < El].long().unique()] = True
 ids, cnt = K.split_routed(mask, 2)
 offs = K.pair_offsets(ids, ur, uf, dr, df, H, mask.sum())
 offs8 = K.pair_offsets(ids, ur, uf, w8, f8, H, mask.sum())
+print("mode", mode, "cnt", cnt.reshape(-1).tolist(), "ids", ids.tolist(), "mid", offs8[..., 5].tolist(), flush=True)
 hspec = torch.zeros(NS, 1, dtype=torch.int32)
 dev = "neuron:0"
 
@@ -67,6 +79,25 @@ def timeit(name, fn, args):
 
 
 yb = timeit("pairs_x8", wrap_nki(K.mx_moe_pairs_hs_f32)[2], (x, rowe, ur, uf, dr, df, offs, cnt, hspec))
-yg = timeit("pairs_gd", wrap_nki(K.mx_moe_pairs_gd_hs_f32)[2], (x, rowe, ur, uf, w8, f8, offs8, cnt, hspec))
+ka, kb = wrap_nki(K.mx_moe_pairs_up_hT)[2], wrap_nki(K.mx_moe_gd_items_hs_f32)[2]
+
+
+def two(x_, rowe_, ur_, uf_, w8_, f8_, offs_, cnt_, hspec_, ids_):
+    hT = ka(x_, rowe_, ur_, uf_, offs_, cnt_, K.gd_row_base(2, ids_.shape[1], uf_.shape[2], x_.shape[0], x_.device))
+    hT = hT if isinstance(hT, torch.Tensor) else hT[0]
+    wi, hi, fi, ic = K.gd_items(hT, ids_, cnt_, ur_.shape[0] and uf_.shape[2], x_.shape[1], 2)
+    return kb(hT, w8_, f8_, wi, hi, fi, ic, hspec_)
+
+
+yg = timeit("pairs_gd2", two, (x, rowe, ur, uf, w8, f8, offs8, cnt, hspec, ids.to(torch.int32)))
 a, b = yb.float().sum(0), yg.float().sum(0)
 print("rel gd vs x8", float((a - b).norm() / a.norm()))
+
+# component timing
+rb = K.gd_row_base(2, ids.shape[1], I, T)
+_ = timeit("A_up_hT", ka, (x, rowe, ur, uf, offs8, cnt, rb))
+hT_cpu = K.ref_moe_pairs_up_hT(x, rowe, ur, uf, ids, cnt, offs8)
+wi, hi, fi, ic = K.gd_items(hT_cpu, ids.to(torch.int32), cnt, I, H, 2)
+print("items per program", ic.reshape(-1).tolist(), flush=True)
+_ = timeit("B_items", kb, (hT_cpu, w8, f8, wi, hi, fi, ic, hspec))
+_ = timeit("glue_gd_items", lambda h, i_, c_: K.gd_items(h, i_, c_, I, H, 2)[0], (hT_cpu, ids.to(torch.int32), cnt))

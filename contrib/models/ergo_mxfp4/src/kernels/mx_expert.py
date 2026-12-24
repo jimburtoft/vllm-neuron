@@ -1357,6 +1357,9 @@ GD_STATIC_PASSES = int(_os.environ.get("ERGO_GD_STATIC", "2"))  # unrolled 128-r
 # timing ablations (dev only; wrong results): noscan = static list 0..I-1 (no colsum / nonzero / list round trip),
 # nogather = contiguous rows instead of the indirect gathers, noevict = no fac multiply / accumulate
 GD_ABL = set(filter(None, _os.environ.get("ERGO_GD_ABL", "").split(",")))
+# passes past the static ones: "if" = unrolled behind a runtime branch on the pass count; "all" = always run
+# (correct: pad rows gather the zero hT row) -- a fallback if the branch misbehaves
+GD_DYN_MODE = _os.environ.get("ERGO_GD_DYN", "if")
 
 
 def _down_gathered(acc_sb, h_sb, T, I, H, dn_rows, fac_f, fac_off, eI_b, hT_all, lst_all, pid, np_reg):
@@ -1379,12 +1382,11 @@ def _down_gathered(acc_sb, h_sb, T, I, H, dn_rows, fac_f, fac_off, eI_b, hT_all,
         nisa.iota(lidx, pattern=[[P, n_t]], offset=0, channel_multiplier=1)
         widx = nl.ndarray((P, n_t), dtype=nl.int32, buffer=nl.sbuf)
         nisa.tensor_scalar(dst=widx, data=lidx, op0=nl.minimum, operand0=I - 1, op1=nl.add, operand1=eI_b)
-        one = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
-        nisa.memset(one, GD_STATIC_PASSES)
-        nisa.register_load(np_reg, one)
+        npass = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
+        nisa.memset(npass, n_t)
     else:
-        lidx, widx = _gd_scan(h_sb, T, I, eI_b, lst_all, pid, np_reg)
-    _gd_passes(acc_sb, T, I, H, dn_rows, fac_f, fac_off, hT_all, hb, lidx, widx, np_reg, n_t)
+        lidx, widx, npass = _gd_scan(h_sb, T, I, eI_b, lst_all, pid, np_reg)
+    _gd_passes(acc_sb, T, I, H, dn_rows, fac_f, fac_off, hT_all, hb, lidx, widx, npass, n_t)
 
 
 def _gd_scan(h_sb, T, I, eI_b, lst_all, pid, np_reg):
@@ -1409,11 +1411,12 @@ def _gd_scan(h_sb, T, I, eI_b, lst_all, pid, np_reg):
     npass = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
     nisa.tensor_scalar(dst=npass, data=lst[0:1, I:I + 1], op0=nl.add, operand0=P - 1)
     nisa.tensor_scalar(dst=npass, data=npass, op0=nl.right_shift, operand0=7)
+    nisa.tensor_scalar(dst=npass, data=npass, op0=nl.minimum, operand0=n_t)  # never past the list (NaN h etc.)
     nisa.register_load(np_reg, npass)
-    return lidx, widx
+    return lidx, widx, npass
 
 
-def _gd_passes(acc_sb, T, I, H, dn_rows, fac_f, fac_off, hT_all, hb, lidx, widx, np_reg, n_t):
+def _gd_passes(acc_sb, T, I, H, dn_rows, fac_f, fac_off, hT_all, hb, lidx, widx, npass_sb, n_t):
     fs = nl.ndarray((T, 1), dtype=nl.float32, buffer=nl.sbuf)  # the expert's scale fac[e, 0] on every row
     nisa.dma_copy(dst=fs, src=fac_f.ap(pattern=[[0, T], [1, 1]], offset=0, scalar_offset=fac_off, indirect_dim=1))
     def gather(p):
@@ -1454,14 +1457,20 @@ def _gd_passes(acc_sb, T, I, H, dn_rows, fac_f, fac_off, hT_all, hb, lidx, widx,
         for cc in range(nb):
             _evict_add(acc_sb, ps[cc], fs, c0 + cc, T)
 
-    def body_p(p):
-        wg2, hg2 = gather(p)
-        for c2 in range(NC):
-            ps2 = nl.ndarray((T, NCHUNK), dtype=nl.float32, buffer=nl.psum)
-            nisa.nc_matmul(dst=ps2, stationary=hg2, moving=wg2[0:P, c2 * NCHUNK:(c2 + 1) * NCHUNK])
-            _evict_add(acc_sb, ps2, fs, c2, T)
+    # Passes S..n_t-1: unrolled, each behind a runtime branch on the pass count (a nested fori_loop with a per-expert
+    # trip count inside the expert loop hung the full-model graph on device; see task 040).
+    for p in range(S, n_t):
+        def body_p(_p=p):
+            wg2, hg2 = gather(_p)
+            for c2 in range(NC):
+                ps2 = nl.ndarray((T, NCHUNK), dtype=nl.float32, buffer=nl.psum)
+                nisa.nc_matmul(dst=ps2, stationary=hg2, moving=wg2[0:P, c2 * NCHUNK:(c2 + 1) * NCHUNK])
+                _evict_add(acc_sb, ps2, fs, c2, T)
 
-    nl.fori_loop(S, np_reg, body_p)
+        if GD_DYN_MODE == "if":
+            nl.if_else(nisa.scalar_load(npass_sb) > p, body_p)
+        else:
+            body_p()
 
 
 def _evict_add(acc_sb, ps, fs, c, T):
@@ -1706,4 +1715,251 @@ def ref_moe_blocks_fp8_hs(xg, up_rec, up_fac, dn_w8, dn_fac, ids, blocks, cnt, n
             h = (h * h).to(torch.bfloat16).float()
             out = (h @ (dn_w8[e].float() * dn_fac[e].float()[0, 0])).to(torch.bfloat16)
             y[:, b] = out.view(P, ns, H // ns).permute(1, 0, 2)
+    return y
+
+
+# ----------------------------------------------------------------------------- gathered down, two-kernel form
+#
+# A runtime loop or branch NESTED in the expert loop hangs the full-model graph on device (task 040; even a zero-trip
+# inner loop). So: kernel A (up + ReLU^2, one top-level expert loop) writes each entry's h^T; torch builds the
+# (entry, 128-row pass) work items from the active channels (static shapes); kernel B runs ONE top-level loop over
+# the items (gather 128 W rows + their h^T rows, 16 matmuls, fused evict-accumulate).
+
+
+def _moe_pairs_up_impl(x, rowe, up_rec, up_fac, offs, cnt, rbase):
+    """hT [NPROG * EH * (I + 1), T] bf16: entry (p, i)'s h^T at rows ((p * EH + i) * (I + 1)) + [0, I), row I = 0.
+    Entries past cnt[p] are not written."""
+    T, H = x.shape
+    E_L = up_rec.shape[0]
+    I = up_fac.shape[2]
+    EH = offs.shape[1]
+    NW = offs.shape[2]
+    n_t = I // P
+    pid = nl.program_id(0) if nl.program_ndim() > 0 else 0
+    nprog = nl.num_programs(0) if nl.program_ndim() > 0 else 1
+    hT = nl.ndarray((nprog * EH * (I + 1), T), dtype=nl.bfloat16, buffer=nl.shared_hbm)
+    h_all = nl.ndarray((nprog, T * I), dtype=nl.bfloat16, buffer=nl.shared_hbm)
+    up_f = up_rec.reshape((1, E_L * up_rec.shape[1] * up_rec.shape[2]))
+    upfac_f = up_fac.reshape((1, E_L * I))
+    x_sb = nl.ndarray((T, H), dtype=nl.bfloat16, buffer=nl.sbuf)
+    nisa.dma_copy(dst=x_sb, src=x)
+    xT = nl.ndarray((P, H // 1024, 8, T), dtype=nl.bfloat16, buffer=nl.sbuf)
+    _x_to_passT(xT, x_sb, T, H)
+    re_sb = nl.ndarray((T, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=re_sb, src=rowe)
+    offs_sb = nl.ndarray((1, EH * NW), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=offs_sb, src=offs.reshape((offs.shape[0], EH * NW))[pid:pid + 1, 0:EH * NW])
+    cnt_sb = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=cnt_sb, src=cnt[pid:pid + 1, 0:1])
+    n_reg = nisa.register_alloc()
+    nisa.register_load(n_reg, cnt_sb)
+    h_row = h_all[pid:pid + 1, 0:T * I]
+    offs_f = offs.reshape((1, offs.shape[0] * EH * NW))
+    zrow = nl.ndarray((1, T), dtype=nl.bfloat16, buffer=nl.sbuf)
+    nisa.memset(zrow, 0.0)
+    for i in range(EH):  # zero row I of every entry block (static)
+        r = (pid * EH + i) * (I + 1) + I
+        nisa.dma_copy(dst=hT[r:r + 1, 0:T], src=zrow)
+    # entry i's block row base, as an element offset: (pid * EH + i) * (I + 1) * T (host: gd_row_base)
+    rb = nl.ndarray((1, EH), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=rb, src=rbase[pid:pid + 1, 0:EH])
+    hT_f = hT.reshape((1, nprog * EH * (I + 1) * T))
+
+    def body_e(i):
+        o6 = nl.ndarray((1, NW), dtype=nl.int32, buffer=nl.sbuf)
+        offs3 = offs_sb.reshape((1, EH, NW))
+        nisa.tensor_copy(dst=o6, src=offs3.ap(pattern=[[EH * NW, 1], [1, NW]], offset=0, scalar_offset=i, indirect_dim=1))
+        i6 = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=i6, data=o6[0:1, 4:5], op0=nl.add, operand0=0)
+        efi = nl.ndarray((T, 1), dtype=nl.int32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=efi, src=offs_f.ap(pattern=[[0, T], [1, 1]], offset=pid * EH * NW + 5, scalar_offset=i6,
+                                             indirect_dim=1))
+        efb = nl.ndarray((T, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=efb, src=efi)
+        msk = nl.ndarray((T, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=msk, data1=re_sb, data2=efb, op=nl.equal)
+        _proj_x8_static(h_row, None, xT, up_f, o6[0:1, _OFF_UP:_OFF_UP + 1], upfac_f, o6[0:1, _OFF_UPF:_OFF_UPF + 1],
+                        H, I, T, act_relu2=True, row_scale=msk)
+        h_sb = nl.ndarray((T, I), dtype=nl.bfloat16, buffer=nl.sbuf)
+        nisa.dma_copy(dst=h_sb, src=h_row.reshape((T, I)))
+        base = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=base, src=rb.ap(pattern=[[EH, 1], [1, 1]], offset=0, scalar_offset=i, indirect_dim=1))
+        for j in range(n_t):
+            tp = nl.ndarray((P, T), dtype=nl.bfloat16, buffer=nl.psum)
+            nisa.nc_transpose(dst=tp, data=h_sb[0:T, j * P:(j + 1) * P])
+            tsb = nl.ndarray((P, T), dtype=nl.bfloat16, buffer=nl.sbuf)
+            nisa.tensor_copy(dst=tsb, src=tp)
+            nisa.dma_copy(dst=hT_f.ap(pattern=[[T, P], [1, T]], offset=j * P * T, scalar_offset=base, indirect_dim=1),
+                          src=tsb)
+
+    nl.fori_loop(0, n_reg, body_e)
+    return hT
+
+
+@nki.jit
+def mx_moe_pairs_up_hT(x, rowe, up_rec, up_fac, offs, cnt, rbase):
+    """Kernel A of the two-kernel gathered down: per routed entry, h = relu2(x @ up_e) * [rowe == e], written as h^T.
+    rbase int32 [NPROG, EH] from gd_row_base."""
+    return _moe_pairs_up_impl(x, rowe, up_rec, up_fac, offs, cnt, rbase)
+
+
+def gd_row_base(nprog, EH, I, T, device=None):
+    """int32 [nprog, EH]: element offset of entry (p, i)'s h^T block in kernel A's output."""
+    import torch
+
+    r = (torch.arange(nprog, dtype=torch.int32).unsqueeze(1) * EH + torch.arange(EH, dtype=torch.int32).unsqueeze(0))
+    return (r * ((I + 1) * T)).to(device).contiguous()
+
+
+def _moe_gd_items_impl(hT, dn_w8, dn_fac, witems, hitems, fitems, icnt, n_hsplit):
+    """Kernel B: y f32 [NPROG, NS, T, Hs] per-program partials = sum over this program's items k < icnt[p] of
+    hT[hitems[p, k]]^T @ dn_rows[witems[p, k]] * fac[fitems[p, k]] (128 rows per item)."""
+    NR, T = hT.shape
+    E_L, I, H = dn_w8.shape
+    nprog_i, MI, _ = witems.shape
+    pid = nl.program_id(0) if nl.program_ndim() > 0 else 0
+    nprog = nl.num_programs(0) if nl.program_ndim() > 0 else 1
+    Hs = H // n_hsplit
+    y = nl.ndarray((nprog, n_hsplit, T, Hs), dtype=nl.float32, buffer=nl.shared_hbm)
+    y_flat = y.reshape((1, nprog * n_hsplit * T * Hs))
+    dn_rows = dn_w8.reshape((E_L * I, H))
+    dnfac_f = dn_fac.reshape((1, E_L * H))
+    wit_f = witems.reshape((nprog_i * MI * P, 1))
+    hit_f = hitems.reshape((nprog_i * MI * P, 1))
+    acc_sb = nl.ndarray((T, H), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.memset(acc_sb, 0.0)
+    fit_sb = nl.ndarray((1, MI), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=fit_sb, src=fitems[pid:pid + 1, 0:MI])
+    rowoff = nl.ndarray((1, MI), dtype=nl.int32, buffer=nl.sbuf)  # row offset of item k in w/hitems: (pid*MI + k)*P
+    nisa.iota(rowoff, pattern=[[P, MI]], offset=pid * MI * P, channel_multiplier=0)
+    c_sb = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=c_sb, src=icnt[pid:pid + 1, 0:1])
+    n_reg = nisa.register_alloc()
+    nisa.register_load(n_reg, c_sb)
+    NC = H // NCHUNK
+
+    def body_k(k):
+        ro = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=ro, src=rowoff.ap(pattern=[[MI, 1], [1, 1]], offset=0, scalar_offset=k, indirect_dim=1))
+        fo = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=fo, src=fit_sb.ap(pattern=[[MI, 1], [1, 1]], offset=0, scalar_offset=k, indirect_dim=1))
+        wcol = nl.ndarray((P, 1), dtype=nl.int32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=wcol, src=wit_f.ap(pattern=[[1, P], [1, 1]], offset=0, scalar_offset=ro, indirect_dim=0))
+        hcol = nl.ndarray((P, 1), dtype=nl.int32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=hcol, src=hit_f.ap(pattern=[[1, P], [1, 1]], offset=0, scalar_offset=ro, indirect_dim=0))
+        fs = nl.ndarray((T, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=fs, src=dnfac_f.ap(pattern=[[0, T], [1, 1]], offset=0, scalar_offset=fo, indirect_dim=1))
+        wg = nl.ndarray((P, H), dtype=nl.float8_e5m2, buffer=nl.sbuf)
+        nisa.dma_copy(dst=wg, src=dn_rows.ap(pattern=[[H, P], [1, H]], offset=0, vector_offset=wcol, indirect_dim=0))
+        hg = nl.ndarray((P, T), dtype=nl.bfloat16, buffer=nl.sbuf)
+        nisa.dma_copy(dst=hg, src=hT.ap(pattern=[[T, P], [1, T]], offset=0, vector_offset=hcol, indirect_dim=0))
+        for c in range(NC):
+            ps = nl.ndarray((T, NCHUNK), dtype=nl.float32, buffer=nl.psum)
+            nisa.nc_matmul(dst=ps, stationary=hg, moving=wg[0:P, c * NCHUNK:(c + 1) * NCHUNK])
+            sl = acc_sb[0:T, c * NCHUNK:(c + 1) * NCHUNK]
+            nisa.scalar_tensor_tensor(dst=sl, data=ps, op0=nl.multiply, operand0=fs, op1=nl.add, operand1=sl)
+
+    nl.fori_loop(0, n_reg, body_k)
+    for c in range(NC):
+        col = c * NCHUNK
+        o_ = pid * n_hsplit * T * Hs + (col // Hs) * T * Hs + col % Hs
+        nisa.dma_copy(dst=y_flat.ap(pattern=[[Hs, T], [1, NCHUNK]], offset=o_), src=acc_sb[0:T, col:col + NCHUNK])
+    return y
+
+
+@nki.jit
+def mx_moe_gd_items_hs_f32(hT, dn_w8, dn_fac, witems, hitems, fitems, icnt, hspec):
+    """Kernel B of the two-kernel gathered down (see gd_items)."""
+    return _moe_gd_items_impl(hT, dn_w8, dn_fac, witems, hitems, fitems, icnt, hspec.shape[0])
+
+
+def gd_items(hT, ids, cnt, I, H, nprog):
+    """Torch (static shapes, no host sync): the (entry, pass) work items of kernel B from kernel A's h^T.
+
+    hT [nprog * EH * (I + 1), T]; ids [nprog, EH] local expert ids; cnt [nprog, 1] entries per program.
+    Returns witems / hitems int32 [nprog, MI, 128] (W row ids e * I + c, hT row ids; pad -> the entry's zero row),
+    fitems int32 [nprog, MI] (e * H), icnt int32 [nprog, 1]; MI = EH * I / 128."""
+    import torch
+
+    EH = ids.shape[1]
+    T = hT.shape[1]
+    dev = hT.device
+    n_t = I // P
+    h4 = hT.view(nprog, EH, I + 1, T)[:, :, :I]
+    ent_ok = torch.arange(EH, device=dev).unsqueeze(0) < cnt.to(torch.long)  # [nprog, EH]
+    act = (h4.float().abs().sum(-1) > 0) & ent_ok.unsqueeze(-1)  # [nprog, EH, I]
+    a32 = act.to(torch.int32)
+    pos = torch.cumsum(a32, -1) - 1  # slot of each active channel
+    n_e = a32.sum(-1)  # [nprog, EH]
+    chan = torch.arange(I, device=dev, dtype=torch.int32).expand(nprog, EH, I)
+    slot = torch.where(act, pos, torch.full_like(pos, I))  # inactive -> dump slot I
+    lst = torch.full((nprog, EH, I + 1), I, dtype=torch.int32, device=dev).scatter(-1, slot.to(torch.long), chan)[..., :I]
+    npass = (n_e + (P - 1)) // P  # [nprog, EH]
+    # items (p, i, q): valid iff q < npass[p, i]; compact per program in (i, q) order
+    q = torch.arange(n_t, device=dev, dtype=torch.int32)
+    valid = (q.view(1, 1, n_t) < npass.unsqueeze(-1)).reshape(nprog, EH * n_t)  # [nprog, EH * n_t]
+    v32 = valid.to(torch.int32)
+    ipos = torch.where(valid, torch.cumsum(v32, -1) - 1, torch.full_like(v32, EH * n_t))
+    MI = EH * n_t
+    # per (i, q) candidate: its 128 channels
+    lst_q = lst.view(nprog, EH, n_t, P)  # [nprog, EH, n_t, 128]
+    e = ids.to(torch.int32)
+    w_c = torch.clamp(lst_q, max=I - 1) + (e * I).view(nprog, EH, 1, 1)
+    blk = (torch.arange(nprog, device=dev, dtype=torch.int32).view(nprog, 1) * EH
+           + torch.arange(EH, device=dev, dtype=torch.int32).view(1, EH)) * (I + 1)  # [nprog, EH]
+    h_c = lst_q + blk.view(nprog, EH, 1, 1)
+    f_c = (e * H).view(nprog, EH, 1).expand(nprog, EH, n_t)
+    idx = ipos.to(torch.long).view(nprog, MI, 1).expand(nprog, MI, P)
+    witems = torch.zeros(nprog, MI + 1, P, dtype=torch.int32, device=dev).scatter(
+        1, idx, w_c.reshape(nprog, MI, P))[:, :MI]
+    hitems = torch.zeros(nprog, MI + 1, P, dtype=torch.int32, device=dev).scatter(
+        1, idx, h_c.reshape(nprog, MI, P))[:, :MI]
+    fitems = torch.zeros(nprog, MI + 1, dtype=torch.int32, device=dev).scatter(
+        1, ipos.to(torch.long), f_c.reshape(nprog, MI))[:, :MI]
+    n_it = v32.sum(-1, keepdim=True).to(torch.int32)  # [nprog, 1]
+    # EQUAL trip counts on every program (LNC programs of one core must run the same loop count, as split_routed):
+    # pad each program to the max with zero items (hT zero row of its first entry block, W row 0, scale 0)
+    icnt = n_it.amax(0, keepdim=True).expand(nprog, 1).contiguous()
+    k = torch.arange(MI, device=dev, dtype=torch.int32).unsqueeze(0)
+    pad = k >= n_it  # [nprog, MI]
+    zrow = (torch.arange(nprog, device=dev, dtype=torch.int32) * EH * (I + 1) + I).view(nprog, 1, 1)
+    hitems = torch.where(pad.unsqueeze(-1), zrow.expand(nprog, MI, P), hitems)
+    witems = torch.where(pad.unsqueeze(-1), torch.zeros_like(witems), witems)
+    fitems = torch.where(pad, torch.zeros_like(fitems), fitems)
+    return witems.contiguous(), hitems.contiguous(), fitems.contiguous(), icnt
+
+
+def ref_moe_pairs_up_hT(x, rowe, up_rec, up_fac, ids, cnt, offs):
+    """Torch twin of mx_moe_pairs_up_hT (unwritten entries are zero here)."""
+    import torch
+
+    T, H = x.shape
+    nprog, EH = ids.shape
+    I = up_fac.shape[2]
+    hT = torch.zeros(nprog * EH * (I + 1), T, dtype=torch.bfloat16, device=x.device)
+    for p in range(nprog):
+        for i in range(int(cnt[p, 0])):
+            e = int(ids[p, i])
+            m = (rowe.reshape(-1) == float(int(offs[p, i, 5]))).to(torch.float32).unsqueeze(1)
+            h = torch.relu(x.float() @ _ref_deq_x8(up_rec[e], up_fac[e])) * m
+            r0 = (p * EH + i) * (I + 1)
+            hT[r0:r0 + I] = (h * h).to(torch.bfloat16).t()
+    return hT
+
+
+def ref_moe_gd_items(hT, dn_w8, dn_fac, witems, hitems, fitems, icnt, ns):
+    """Torch twin of mx_moe_gd_items_hs_f32."""
+    import torch
+
+    E_L, I, H = dn_w8.shape
+    T = hT.shape[1]
+    nprog = witems.shape[0]
+    rows = (dn_w8.float() * dn_fac.float()[:, :, 0:1]).reshape(E_L * I, H)
+    y = torch.zeros(nprog, ns, T, H // ns, dtype=torch.float32, device=hT.device)
+    for p in range(nprog):
+        acc = torch.zeros(T, H, dtype=torch.float32, device=hT.device)
+        for k in range(int(icnt[p, 0])):
+            hg = hT[hitems[p, k].long()].float()  # [128, T]
+            acc = acc + hg.t() @ rows[witems[p, k].long()]
+        y[p] = acc.view(T, ns, H // ns).permute(1, 0, 2)
     return y

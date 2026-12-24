@@ -1217,13 +1217,36 @@ class ErgoMoE(nn.Module):
             xg = xz.index_select(0, tok_rows[t0 : t0 + 128]).contiguous()  # [128, H]
             rowe = e_rows[t0 : t0 + 128].to(torch.float32).unsqueeze(1).contiguous()  # [128, 1] local expert (El: pad)
             fp8d = getattr(self, "down_fp8", False)
-            if envs_cpu_mode():
-                ref = _mxk.ref_moe_pairs_gd if fp8d else _mxk.ref_x8_moe_pairs_hs
-                yt = ref(xg, rowe, self.up, self.up_sc, self.down, self.down_sc, ids, cnt, itp, offs)
+            if fp8d:
+                # two kernels (a runtime loop nested in the expert loop hangs on device): up + ReLU^2 -> h^T, torch
+                # work items over the active rows, one gathered-down loop
+                I_s = self.up_sc.shape[2]
+                hspec = torch.zeros(itp, 1, dtype=torch.int32, device=dev)
+                if envs_cpu_mode():
+                    hT = _mxk.ref_moe_pairs_up_hT(xg, rowe, self.up, self.up_sc, ids, cnt, offs)
+                else:
+                    from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+                    ka = wrap_nki(_mxk.mx_moe_pairs_up_hT)
+                    ka = ka[nprog] if nprog > 1 else ka
+                    rbase = _mxk.gd_row_base(nprog, ids.shape[1], I_s, 128, dev)
+                    hT = ka(xg, rowe, self.up, self.up_sc, offs, cnt, rbase)
+                    hT = hT if isinstance(hT, torch.Tensor) else hT[0]
+                wi, hi, fi, ic = _mxk.gd_items(hT, ids, cnt, I_s, H, nprog)
+                if envs_cpu_mode():
+                    yt = _mxk.ref_moe_gd_items(hT, self.down, self.down_sc, wi, hi, fi, ic, itp)
+                else:
+                    kb = wrap_nki(_mxk.mx_moe_gd_items_hs_f32)
+                    kb = kb[nprog] if nprog > 1 else kb
+                    yt = kb(hT, self.down, self.down_sc, wi, hi, fi, ic, hspec)
+                    yt = yt if isinstance(yt, torch.Tensor) else yt[0]
+            elif envs_cpu_mode():
+                yt = _mxk.ref_x8_moe_pairs_hs(xg, rowe, self.up, self.up_sc, self.down, self.down_sc, ids, cnt, itp,
+                                              offs)
             else:
                 from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
-                kern = wrap_nki(_mxk.mx_moe_pairs_gd_hs_f32 if fp8d else _mxk.mx_moe_pairs_hs_f32)
+                kern = wrap_nki(_mxk.mx_moe_pairs_hs_f32)
                 kern = kern[nprog] if nprog > 1 else kern
                 hspec = torch.zeros(itp, 1, dtype=torch.int32, device=dev)
                 yt = kern(xg, rowe, self.up, self.up_sc, self.down, self.down_sc, offs, cnt, hspec)
