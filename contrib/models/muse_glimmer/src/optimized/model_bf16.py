@@ -1254,6 +1254,8 @@ class MuseGlimmerMLP(nn.Module):
         set_weight_loader(self.down_proj_weight, row)
 
     def _mlp_fp8(self, x: torch.Tensor, is_prefill: bool = True) -> torch.Tensor:
+        if not is_prefill and _fp8_ops.mlp_tkg_dr_on(x.shape[0]):
+            return self._mlp_fp8_call(x, computation_mode=ComputationMode.DECODE)
         if not is_prefill and _MLP_TKG_MAX_T < x.shape[0] <= _MLP_TKG_FORCE_MAX_T:
             return self._mlp_fp8_call(x, computation_mode=ComputationMode.DECODE)
         if x.shape[0] > _MLP_TKG_MAX_T:
@@ -1295,7 +1297,17 @@ class MuseGlimmerMLP(nn.Module):
             fused_add_tensor=attn_out,
             store_fused_add_result=True,
         )
-        if self.fp8:
+        if self.fp8 and _fp8_ops.mlp_tkg_dr_on(residual.shape[0]):
+            # MUSE_GLIMMER_MLP_TKG=dr: the double_row kernel takes no fused add / norm, so
+            # do them here (same math as the fused TKG path), then the plain decode MLP.
+            hsum = (residual.to(torch.float32) + attn_out.to(torch.float32)).to(
+                residual.dtype
+            )
+            hf = hsum.to(torch.float32)
+            hn = hf * torch.rsqrt(hf.pow(2).mean(-1, keepdim=True) + norm.eps)
+            hn = (hn * _df.centered_gamma(norm)).to(residual.dtype)
+            out = self._mlp_fp8_call(hn, computation_mode=ComputationMode.DECODE)
+        elif self.fp8:
             out, hsum = _fp8_ops.row_mlp(
                 residual,
                 self.gate_proj_weight,

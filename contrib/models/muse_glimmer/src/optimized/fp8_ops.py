@@ -19,6 +19,7 @@ fallbacks dequantize to fp32, the same way the NKI kernels read the scales.
 from __future__ import annotations
 
 import math
+import os
 
 import torch
 from nkilib.core.mlp.mlp import mlp as _nkilib_mlp
@@ -46,6 +47,17 @@ from vllm_neuron.functional.rmsnorm_quant import (  # noqa: E402
 )
 
 _WRAPPED_MLP = wrap_nki(_nkilib_mlp)
+
+# MUSE_GLIMMER_MLP_TKG=dr: decode FP8 ROW MLP through kernels/mlp_tkg_row_dr (per-token FP8 activations,
+# FP8 double_row matmuls, I-sharded across the two cores). Default "stock": nkilib mlp TKG.
+_MLP_TKG = os.environ.get("MUSE_GLIMMER_MLP_TKG", "stock").strip().lower() or "stock"
+if _MLP_TKG not in ("stock", "dr"):
+    raise ValueError(f"MUSE_GLIMMER_MLP_TKG={_MLP_TKG!r} not in (stock, dr)")
+_WRAPPED_MLP_DR = None
+if _MLP_TKG == "dr":
+    from .kernels.mlp_tkg_row_dr import mlp_tkg_row_dr as _mlp_dr  # noqa: E402
+
+    _WRAPPED_MLP_DR = wrap_nki(_mlp_dr)
 _WRAPPED_RMSNORM_QUANT = wrap_nki(_torch_compatible_rmsnorm_quant_kernel)
 
 
@@ -152,6 +164,13 @@ def _cte_psum_ok(T: int, inter: int) -> bool:
     return math.ceil(eff / _I_TILE) <= _PSUM_BANKS
 
 
+def mlp_tkg_dr_on(T: int) -> bool:
+    """Whether the decode MLP of a T-row step takes the double_row kernel (MUSE_GLIMMER_MLP_TKG=dr)."""
+    return (
+        _WRAPPED_MLP_DR is not None and 1 <= T <= 128 and get_logical_nc_config() == 2
+    )
+
+
 def row_mlp(
     x,
     gate_w,
@@ -212,6 +231,19 @@ def row_mlp(
         )
     from nkilib.core.utils.common_types import ComputationMode, DtypeMode
 
+    if (
+        _WRAPPED_MLP_DR is not None
+        and computation_mode == ComputationMode.DECODE
+        and norm_type == NormType.NO_NORM
+        and fused_add_tensor is None
+        and not packed
+        and 1 <= T <= 128
+        and get_logical_nc_config() == 2
+    ):
+        out = _WRAPPED_MLP_DR[2](
+            x.unsqueeze(0), gate_w, up_w, down_w, gate_s, up_s, down_s
+        )
+        return out.squeeze(0)
     if norm_type != NormType.NO_NORM and ln_w is None:
         ln_w = torch.ones((1, H), dtype=torch.bfloat16, device=x.device)
     result = _WRAPPED_MLP[get_logical_nc_config()](
