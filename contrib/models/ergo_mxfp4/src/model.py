@@ -1217,9 +1217,9 @@ class ErgoMoE(nn.Module):
             xg = xz.index_select(0, tok_rows[t0 : t0 + 128]).contiguous()  # [128, H]
             rowe = e_rows[t0 : t0 + 128].to(torch.float32).unsqueeze(1).contiguous()  # [128, 1] local expert (El: pad)
             fp8d = getattr(self, "down_fp8", False)
-            if fp8d:
-                # two kernels (a runtime loop nested in the expert loop hangs on device): up + ReLU^2 -> h^T, torch
-                # work items over the active rows, one gathered-down loop
+            if fp8d and os.environ.get("ERGO_GD_TWO_KERNEL", "0") == "1":
+                # two kernels: up + ReLU^2 -> h^T, torch work items over the active rows, one gathered-down loop
+                # (slower: the torch item glue; kept as a reference / fallback)
                 I_s = self.up_sc.shape[2]
                 hspec = torch.zeros(itp, 1, dtype=torch.int32, device=dev)
                 if envs_cpu_mode():
@@ -1239,6 +1239,20 @@ class ErgoMoE(nn.Module):
                     kb = wrap_nki(_mxk.mx_moe_gd_items_hs_f32)
                     kb = kb[nprog] if nprog > 1 else kb
                     yt = kb(hT, self.down, self.down_sc, wi, hi, fi, ic, hspec)
+                    yt = yt if isinstance(yt, torch.Tensor) else yt[0]
+            elif fp8d:
+                # fused: up, ReLU^2, active-row scan and the gathered fp8 down in one kernel (pass count equalized
+                # across the LNC programs)
+                if envs_cpu_mode():
+                    yt = _mxk.ref_moe_pairs_gd(xg, rowe, self.up, self.up_sc, self.down, self.down_sc, ids, cnt, itp,
+                                               offs)
+                else:
+                    from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+                    kern = wrap_nki(_mxk.mx_moe_pairs_gd_hs_f32)
+                    kern = kern[nprog] if nprog > 1 else kern
+                    hspec = torch.zeros(itp, 1, dtype=torch.int32, device=dev)
+                    yt = kern(xg, rowe, self.up, self.up_sc, self.down, self.down_sc, offs, cnt, hspec)
                     yt = yt if isinstance(yt, torch.Tensor) else yt[0]
             elif envs_cpu_mode():
                 yt = _mxk.ref_x8_moe_pairs_hs(xg, rowe, self.up, self.up_sc, self.down, self.down_sc, ids, cnt, itp,

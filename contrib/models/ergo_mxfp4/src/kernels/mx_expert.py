@@ -1359,7 +1359,11 @@ GD_STATIC_PASSES = int(_os.environ.get("ERGO_GD_STATIC", "2"))  # unrolled 128-r
 GD_ABL = set(filter(None, _os.environ.get("ERGO_GD_ABL", "").split(",")))
 # passes past the static ones: "if" = unrolled behind a runtime branch on the pass count; "all" = always run
 # (correct: pad rows gather the zero hT row) -- a fallback if the branch misbehaves
-GD_DYN_MODE = _os.environ.get("ERGO_GD_DYN", "if")
+GD_DYN_MODE = _os.environ.get("ERGO_GD_DYN", "loop")
+# ERGO_GD_UNIFORM=1: equalize the per-expert pass count across the two LNC programs (core_barrier + max) before the
+# runtime branches; the two programs of one logical core must take the same control flow
+GD_UNIFORM = _os.environ.get("ERGO_GD_UNIFORM", "1") == "1"
+_GD_NP = {}
 
 
 def _down_gathered(acc_sb, h_sb, T, I, H, dn_rows, fac_f, fac_off, eI_b, hT_all, lst_all, pid, np_reg):
@@ -1412,8 +1416,26 @@ def _gd_scan(h_sb, T, I, eI_b, lst_all, pid, np_reg):
     nisa.tensor_scalar(dst=npass, data=lst[0:1, I:I + 1], op0=nl.add, operand0=P - 1)
     nisa.tensor_scalar(dst=npass, data=npass, op0=nl.right_shift, operand0=7)
     nisa.tensor_scalar(dst=npass, data=npass, op0=nl.minimum, operand0=n_t)  # never past the list (NaN h etc.)
+    if GD_UNIFORM:
+        # the LNC programs of a core must branch alike: take the max pass count of the two (through shared HBM)
+        _gd_lnc_max(npass, pid)
     nisa.register_load(np_reg, npass)
     return lidx, widx, npass
+
+
+def _gd_lnc_max(npass, pid):
+    """npass [1, 1] int32 := max over the two LNC programs (shared HBM exchange + core_barrier)."""
+    import nki.lnc as lnc
+
+    nprog = nl.num_programs(0) if nl.program_ndim() > 0 else 1
+    if nprog == 1:
+        return
+    ex = nl.ndarray((2, 1), dtype=nl.int32, buffer=nl.shared_hbm)
+    nisa.dma_copy(dst=ex[pid:pid + 1, 0:1], src=npass)
+    lnc.core_barrier(ex, (0, 1))
+    both = nl.ndarray((1, 2), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=both, src=ex.ap(pattern=[[1, 1], [1, 2]], offset=0))
+    nisa.tensor_reduce(dst=npass, op=nl.maximum, data=both, axis=1)
 
 
 def _gd_passes(acc_sb, T, I, H, dn_rows, fac_f, fac_off, hT_all, hb, lidx, widx, npass_sb, n_t):
@@ -1457,20 +1479,28 @@ def _gd_passes(acc_sb, T, I, H, dn_rows, fac_f, fac_off, hT_all, hb, lidx, widx,
         for cc in range(nb):
             _evict_add(acc_sb, ps[cc], fs, c0 + cc, T)
 
-    # Passes S..n_t-1: unrolled, each behind a runtime branch on the pass count (a nested fori_loop with a per-expert
-    # trip count inside the expert loop hung the full-model graph on device; see task 040).
-    for p in range(S, n_t):
-        def body_p(_p=p):
-            wg2, hg2 = gather(_p)
-            for c2 in range(NC):
-                ps2 = nl.ndarray((T, NCHUNK), dtype=nl.float32, buffer=nl.psum)
-                nisa.nc_matmul(dst=ps2, stationary=hg2, moving=wg2[0:P, c2 * NCHUNK:(c2 + 1) * NCHUNK])
-                _evict_add(acc_sb, ps2, fs, c2, T)
+    # Passes S..: "loop" (default) = one runtime loop up to the pass count, each pass evicted on its own (PSUM cannot be
+    # live across a runtime loop, NCC_IBIR092); "if" = unrolled, each behind a runtime branch; "all" = always run.
+    # The two LNC programs must take the same control flow (GD_UNIFORM equalizes the count), else the graph hangs.
+    def body_p(p):
+        wg2, hg2 = gather(p)
+        for c2 in range(NC):
+            ps2 = nl.ndarray((T, NCHUNK), dtype=nl.float32, buffer=nl.psum)
+            nisa.nc_matmul(dst=ps2, stationary=hg2, moving=wg2[0:P, c2 * NCHUNK:(c2 + 1) * NCHUNK])
+            _evict_add(acc_sb, ps2, fs, c2, T)
 
+    if S >= n_t:
+        return
+    if GD_DYN_MODE == "loop":
+        np_reg = nisa.register_alloc()
+        nisa.register_load(np_reg, npass_sb)
+        nl.fori_loop(S, np_reg, body_p)
+        return
+    for p in range(S, n_t):
         if GD_DYN_MODE == "if":
-            nl.if_else(nisa.scalar_load(npass_sb) > p, body_p)
+            nl.if_else(nisa.scalar_load(npass_sb) > p, lambda _p=p: body_p(_p))
         else:
-            body_p()
+            body_p(p)
 
 
 def _evict_add(acc_sb, ps, fs, c, T):
