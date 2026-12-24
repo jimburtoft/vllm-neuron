@@ -1190,6 +1190,10 @@ class ErgoMoE(nn.Module):
         nt = int(os.environ.get("ERGO_EPG_DEC_PAIR_TILES", "0")) or max(
             1, -(-(2 * T * k * El // self.num_experts) // 128))
         NR = 128 * nt
+        # small batches: a group holds at most T * min(k, El) pairs, so a tile of that many rows is exact (no pair
+        # can be dropped) and the kernel, reduce-scatter and combine work on T * k rows instead of 128
+        if T * min(k, El) <= NR and os.environ.get("ERGO_EPG_DEC_PAIR_EXACT_ROWS", "1") == "1":
+            NR = max(8, -(-(T * min(k, El)) // 8) * 8)
         # expert-major pair rows with no per-expert block padding: rank of the pair among all local pairs
         le = topi.to(torch.int32) - self.e_lo
         inm = (le >= 0) & (le < El)  # [T, k]
@@ -1214,7 +1218,7 @@ class ErgoMoE(nn.Module):
         offs = _mxk.pair_offsets(ids, self.up, self.up_sc, self.down, self.down_sc, H, lmask.to(torch.int32).sum())
         ys = []
         for t0 in range(0, NR, 128):
-            xg = xz.index_select(0, tok_rows[t0 : t0 + 128]).contiguous()  # [128, H]
+            xg = xz.index_select(0, tok_rows[t0 : t0 + 128]).contiguous()  # [min(NR, 128), H]
             rowe = e_rows[t0 : t0 + 128].to(torch.float32).unsqueeze(1).contiguous()  # [128, 1] local expert (El: pad)
             fp8d = getattr(self, "down_fp8", False)
             if fp8d and os.environ.get("ERGO_GD_TWO_KERNEL", "0") == "1":
