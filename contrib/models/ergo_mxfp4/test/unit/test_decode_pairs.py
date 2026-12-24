@@ -45,3 +45,19 @@ def test_pairs_vs_grouped(tiny_checkpoint, tmp_path):
     print("same sequences", same, "of", len(grouped))
     # identical math up to fp32 summation order: allow a near-tie divergence in at most 2 of 20 sequences
     assert same >= len(grouped) - 2, (grouped, pairs)
+
+
+@pytest.mark.slow
+def test_down_fp8_vs_x8(tiny_checkpoint, tmp_path):
+    """ERGO_DOWN_FP8=1 (fp8 down rows, gathered decode / dense prefill) vs the x8 records: the weights are bit-exact,
+    so only fp32 summation order differs."""
+    env = dict(os.environ, VLLM_NEURON_CPU_MODE="1", HF_HUB_OFFLINE="1", VLLM_CACHE_ROOT=str(tmp_path / "vc"),
+               ERGO_MOE_EPG="2")
+    base = _run(tiny_checkpoint, dict(env, ERGO_EPG_DEC_PAIRS_MIN_T="1"), str(tmp_path / "b"))
+    mark = tmp_path / "mark"
+    fp8 = _run(tiny_checkpoint, dict(env, ERGO_DOWN_FP8="1", ERGO_DEBUG_HSPLIT_MARK=str(mark)), str(tmp_path / "f"))
+    lines = mark.read_text().splitlines() if mark.exists() else []
+    assert any(ln.startswith("pairs ") for ln in lines) and any(ln.startswith("blocks ") for ln in lines), lines[:5]
+    same = sum(a == b for a, b in zip(base, fp8))
+    print("same sequences", same, "of", len(base))
+    assert same >= len(base) - 2, (base, fp8)

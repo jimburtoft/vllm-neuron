@@ -561,7 +561,15 @@ class ErgoMoE(nn.Module):
                 e_lo = self.e_lo
                 self.up = nn.Parameter(torch.empty(El, H // 8, (Is // 512) * X8_ROW, dtype=u8), requires_grad=False)
                 self.up_sc = nn.Parameter(torch.empty(El, 1, Is, dtype=torch.float32), requires_grad=False)
-                self.down = nn.Parameter(torch.empty(El, Is // 8, (H // 512) * X8_ROW, dtype=u8), requires_grad=False)
+                # ERGO_DOWN_FP8=1: down weights as float8_e5m2 rows [El, Is, H] + one power-of-two scale per expert
+                # (exact for the release), so the decode kernel can gather only the rows ReLU^2 leaves nonzero
+                # (mx_moe_pairs_gd_hs_f32). +~3 GiB/rank of HBM (fewer KV blocks): a latency / low-concurrency mode.
+                self.down_fp8 = os.environ.get("ERGO_DOWN_FP8", "0") == "1"
+                if self.down_fp8:
+                    self.down = nn.Parameter(torch.empty(El, Is, H, dtype=torch.float8_e5m2), requires_grad=False)
+                else:
+                    self.down = nn.Parameter(torch.empty(El, Is // 8, (H // 512) * X8_ROW, dtype=u8),
+                                             requires_grad=False)
                 self.down_sc = nn.Parameter(torch.empty(El, 1, H, dtype=torch.float32), requires_grad=False)
 
                 def _rp_is(which, proj):
@@ -573,6 +581,11 @@ class ErgoMoE(nn.Module):
                         else:  # [E, H, I/2], [E, H, I/32] -> cols
                             q = q[es, :, a0 // 2 : (a0 + Is) // 2]
                             sc = sc[es, :, a0 // 32 : (a0 + Is) // 32]
+                        if proj == "down" and self.down_fp8:
+                            from .kernels.mx_expert import repack_down_fp8
+
+                            w8, fac = repack_down_fp8(q.contiguous(), sc.contiguous())
+                            return w8 if which == "q" else fac
                         rec, fac = repack_x8(q.contiguous(), sc.contiguous())
                         return rec if which == "q" else fac
 
@@ -1009,7 +1022,8 @@ class ErgoMoE(nn.Module):
             NB = nb_worst
         NB = ((NB + nprog - 1) // nprog) * nprog
         tok_rows, row_of, b2e, ids, blocks, cnt = _mxk.block_lists(topi, self.e_lo, El, NB, nprog)
-        gather_in = os.environ.get("ERGO_EPG_BLOCKS_GATHER", "0") == "1"
+        fp8d = getattr(self, "down_fp8", False)
+        gather_in = os.environ.get("ERGO_EPG_BLOCKS_GATHER", "0") == "1" and not fp8d
         xz = torch.cat([xb, torch.zeros(1, H, dtype=xb.dtype, device=dev)], 0)  # [T + 1, H], pad row = T
         if gather_in:
             rowtok = tok_rows.reshape(NB, 128).to(torch.int32)
@@ -1027,12 +1041,13 @@ class ErgoMoE(nn.Module):
                 yh = yh if isinstance(yh, torch.Tensor) else yh[0]
         elif envs_cpu_mode():
             xg = xz.index_select(0, tok_rows).contiguous()  # [NB * 128, H]
-            yh = _mxk.ref_x8_moe_blocks_hs(xg, self.up, self.up_sc, self.down, self.down_sc, ids, blocks, cnt, itp)
+            ref = _mxk.ref_moe_blocks_fp8_hs if fp8d else _mxk.ref_x8_moe_blocks_hs
+            yh = ref(xg, self.up, self.up_sc, self.down, self.down_sc, ids, blocks, cnt, itp)
         else:
             from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
             xg = xz.index_select(0, tok_rows).contiguous()  # [NB * 128, H]
-            kern = wrap_nki(_mxk.mx_moe_blocks_hs_bf16)
+            kern = wrap_nki(_mxk.mx_moe_blocks_fp8_hs_bf16 if fp8d else _mxk.mx_moe_blocks_hs_bf16)
             kern = kern[nprog] if nprog > 1 else kern
             hspec = torch.zeros(itp, 1, dtype=torch.int32, device=dev)
             offs = _mxk.block_offsets(ids, blocks, self.up, self.up_sc, self.down, self.down_sc, H, itp)
@@ -1201,13 +1216,14 @@ class ErgoMoE(nn.Module):
         for t0 in range(0, NR, 128):
             xg = xz.index_select(0, tok_rows[t0 : t0 + 128]).contiguous()  # [128, H]
             rowe = e_rows[t0 : t0 + 128].to(torch.float32).unsqueeze(1).contiguous()  # [128, 1] local expert (El: pad)
+            fp8d = getattr(self, "down_fp8", False)
             if envs_cpu_mode():
-                yt = _mxk.ref_x8_moe_pairs_hs(xg, rowe, self.up, self.up_sc, self.down, self.down_sc, ids, cnt, itp,
-                                              offs)
+                ref = _mxk.ref_moe_pairs_gd if fp8d else _mxk.ref_x8_moe_pairs_hs
+                yt = ref(xg, rowe, self.up, self.up_sc, self.down, self.down_sc, ids, cnt, itp, offs)
             else:
                 from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
-                kern = wrap_nki(_mxk.mx_moe_pairs_hs_f32)
+                kern = wrap_nki(_mxk.mx_moe_pairs_gd_hs_f32 if fp8d else _mxk.mx_moe_pairs_hs_f32)
                 kern = kern[nprog] if nprog > 1 else kern
                 hspec = torch.zeros(itp, 1, dtype=torch.int32, device=dev)
                 yt = kern(xg, rowe, self.up, self.up_sc, self.down, self.down_sc, offs, cnt, hspec)
@@ -1254,7 +1270,9 @@ class ErgoMoE(nn.Module):
                 if get_neuron_ep_degree() == self.epg:
                     # pair space from ERGO_EPG_DEC_PAIRS_MIN_T rows (default 16): the [El, B, H] glue of the grouped
                     # path grows with B, the pair-space glue with B * k * El / E
-                    if x.shape[0] >= int(os.environ.get("ERGO_EPG_DEC_PAIRS_MIN_T", "16")):
+                    # fp8 down rows (ERGO_DOWN_FP8): only the pair and block kernels read them -> pairs at every B
+                    if getattr(self, "down_fp8", False) or \
+                            x.shape[0] >= int(os.environ.get("ERGO_EPG_DEC_PAIRS_MIN_T", "16")):
                         return self._forward_epg_decode_pairs(x, xb, aff, topi)
                     return self._forward_epg_decode_grouped(x, xb, aff, mask)
             grouped = (not is_decode) and os.environ.get("ERGO_EPG_GROUPED", "1") == "1"
@@ -1265,6 +1283,10 @@ class ErgoMoE(nn.Module):
             if grouped and os.environ.get("ERGO_EPG_BLOCKS", "1") == "1" and T % self.world_size == 0 and (
                     envs_cpu_mode() or self.hidden % (get_neuron_ep_degree_tp() * 512) == 0):
                 return self._forward_epg_blocks(x, xb, aff, topi)
+            if getattr(self, "down_fp8", False):
+                raise NotImplementedError(
+                    f"ERGO_DOWN_FP8=1 needs the token-grouped prefill blocks (T={T} % TP={self.world_size} == 0, "
+                    "ep_degree == EPG, ERGO_EPG_BLOCKS=1) and the EPG decode pair path")
             if grouped and os.environ.get("ERGO_EPG_HSPLIT", "1") == "1" and T % 128 == 0 and T % self.world_size == 0:
                 return self._forward_epg_hsplit(x, xb, aff)
             if grouped:
