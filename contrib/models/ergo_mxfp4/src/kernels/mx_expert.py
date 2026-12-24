@@ -626,6 +626,14 @@ import os as _os
 _HWDGE = _os.environ.get("ERGO_MX_HWDGE", "0") == "1"  # weight-record DMAs on hardware DGE (frees GpSimd)
 
 
+def _rows(T, n, dtype):
+    """SBUF [T, n] tile. T < 128: a full 128-partition allocation sliced to T rows, so every such tile starts at
+    partition 0 (NCC_IBIR297: two SBUF operands of one instruction need the same base partition). T == 128: unchanged."""
+    if T < P:
+        return nl.ndarray((P, n), dtype=dtype, buffer=nl.sbuf)[0:T, 0:n]
+    return nl.ndarray((T, n), dtype=dtype, buffer=nl.sbuf)
+
+
 def _proj_x8_static(out_hbm, out_off, xT, rec, rec_off, fac, fac_off, K, N, T, act_relu2, xT8=None, xsc=None,
                     out_hs=None, row_scale=None, acc_hbm=None, acc_base=0, acc_sb=None):
     """out_hbm [1, *] flat; *_off: SBUF [1, 1] int32 tensors with the expert's element base offsets.
@@ -658,10 +666,10 @@ def _proj_x8_static(out_hbm, out_off, xT, rec, rec_off, fac, fac_off, K, N, T, a
                                    moving=w8.ap(pattern=[[8 * NCHUNK, P], [16, 2], [32, X8_PER_CHUNK], [1, 4]],
                                                 offset=4 * jj),
                                    accumulate=(kt > 0 or jj > 0), perf_mode=nisa.matmul_perf_mode.double_row)
-        f = nl.ndarray((T, NCHUNK), dtype=nl.float32, buffer=nl.sbuf)
+        f = _rows(T, NCHUNK, nl.float32)
         nisa.dma_copy(dst=f, src=fac.ap(pattern=[[0, T], [1, NCHUNK]], offset=c * NCHUNK, scalar_offset=fac_off,
                                         indirect_dim=1), **_kw)
-        o32 = nl.ndarray((T, NCHUNK), dtype=nl.float32, buffer=nl.sbuf)
+        o32 = _rows(T, NCHUNK, nl.float32)
         nisa.tensor_tensor(dst=o32, data1=ps, data2=f, op=nl.multiply)
         if xsc is not None:
             nisa.tensor_scalar(dst=o32, data=o32, op0=nl.multiply, operand0=xsc)
@@ -670,7 +678,7 @@ def _proj_x8_static(out_hbm, out_off, xT, rec, rec_off, fac, fac_off, K, N, T, a
             sl = acc_sb[0:T, c * NCHUNK:(c + 1) * NCHUNK]
             nisa.tensor_tensor(dst=sl, data1=sl, data2=o32, op=nl.add)
             continue
-        o = nl.ndarray((T, NCHUNK), dtype=(acc_hbm if acc_hbm is not None else out_hbm).dtype, buffer=nl.sbuf)
+        o = _rows(T, NCHUNK, (acc_hbm if acc_hbm is not None else out_hbm).dtype)
         if act_relu2:
             nisa.tensor_scalar(dst=o32, data=o32, op0=nl.maximum, operand0=0.0)
             if row_scale is not None:  # [T, 1] 0/1 row mask: rows of other experts' pairs -> h = 0
@@ -1396,7 +1404,7 @@ def _down_gathered(acc_sb, h_sb, T, I, H, dn_rows, fac_f, fac_off, eI_b, hT_all,
 def _gd_scan(h_sb, T, I, eI_b, lst_all, pid, np_reg):
     n_t = I // P
     # 2. active channels: column sums of h (h >= 0, so sum > 0 iff some row is nonzero)
-    ones = nl.ndarray((T, 1), dtype=nl.bfloat16, buffer=nl.sbuf)
+    ones = nl.ndarray((P, 1), dtype=nl.bfloat16, buffer=nl.sbuf)[0:T, 0:1]
     nisa.memset(ones, 1.0)
     cs = nl.ndarray((1, I), dtype=nl.float32, buffer=nl.sbuf)
     for c in range(I // NCHUNK):
@@ -1439,7 +1447,7 @@ def _gd_lnc_max(npass, pid):
 
 
 def _gd_passes(acc_sb, T, I, H, dn_rows, fac_f, fac_off, hT_all, hb, lidx, widx, npass_sb, n_t):
-    fs = nl.ndarray((T, 1), dtype=nl.float32, buffer=nl.sbuf)  # the expert's scale fac[e, 0] on every row
+    fs = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)[0:T, 0:1]  # the expert's scale fac[e, 0] on every row
     nisa.dma_copy(dst=fs, src=fac_f.ap(pattern=[[0, T], [1, 1]], offset=0, scalar_offset=fac_off, indirect_dim=1))
     def gather(p):
         """Pass p: the 128 listed W rows (all H columns, fp8) and the matching hT rows."""
@@ -1532,14 +1540,14 @@ def _moe_pairs_gd_impl(x, rowe, up_rec, up_fac, dn_w8, dn_fac, offs, cnt, n_hspl
     upfac_f = up_fac.reshape((1, E_L * I))
     dnfac_f = dn_fac.reshape((1, E_L * H))
     y_flat = y.reshape((1, nprog * n_hsplit * T * Hs))
-    acc_sb = nl.ndarray((T, H), dtype=nl.float32, buffer=nl.sbuf)
+    acc_sb = nl.ndarray((P, H), dtype=nl.float32, buffer=nl.sbuf)[0:T, 0:H]
     nisa.memset(acc_sb, 0.0)
 
-    x_sb = nl.ndarray((T, H), dtype=nl.bfloat16, buffer=nl.sbuf)
+    x_sb = nl.ndarray((P, H), dtype=nl.bfloat16, buffer=nl.sbuf)[0:T, 0:H]
     nisa.dma_copy(dst=x_sb, src=x)
     xT = nl.ndarray((P, H // 1024, 8, T), dtype=nl.bfloat16, buffer=nl.sbuf)
     _x_to_passT(xT, x_sb, T, H)
-    re_sb = nl.ndarray((T, 1), dtype=nl.float32, buffer=nl.sbuf)
+    re_sb = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)[0:T, 0:1]
     nisa.dma_copy(dst=re_sb, src=rowe)
     offs_sb = nl.ndarray((1, EH * NW), dtype=nl.int32, buffer=nl.sbuf)
     nisa.dma_copy(dst=offs_sb, src=offs.reshape((offs.shape[0], EH * NW))[pid:pid + 1, 0:EH * NW])
@@ -1561,12 +1569,12 @@ def _moe_pairs_gd_impl(x, rowe, up_rec, up_fac, dn_w8, dn_fac, offs, cnt, n_hspl
         nisa.tensor_copy(dst=o6, src=offs3.ap(pattern=[[EH * NW, 1], [1, NW]], offset=0, scalar_offset=i, indirect_dim=1))
         i6 = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
         nisa.tensor_scalar(dst=i6, data=o6[0:1, 4:5], op0=nl.add, operand0=0)
-        efi = nl.ndarray((T, 1), dtype=nl.int32, buffer=nl.sbuf)
+        efi = nl.ndarray((P, 1), dtype=nl.int32, buffer=nl.sbuf)[0:T, 0:1]
         nisa.dma_copy(dst=efi, src=offs_f.ap(pattern=[[0, T], [1, 1]], offset=pid * EH * NW + 5, scalar_offset=i6,
                                              indirect_dim=1))
-        efb = nl.ndarray((T, 1), dtype=nl.float32, buffer=nl.sbuf)
+        efb = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)[0:T, 0:1]
         nisa.tensor_copy(dst=efb, src=efi)
-        msk = nl.ndarray((T, 1), dtype=nl.float32, buffer=nl.sbuf)
+        msk = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)[0:T, 0:1]
         nisa.tensor_tensor(dst=msk, data1=re_sb, data2=efb, op=nl.equal)
         eI_i = nl.ndarray((P, 1), dtype=nl.int32, buffer=nl.sbuf)  # e * I on every partition (offs word 1)
         nisa.dma_copy(dst=eI_i, src=offs_f.ap(pattern=[[0, P], [1, 1]], offset=pid * EH * NW + _OFF_UPF, scalar_offset=i6,
@@ -1575,7 +1583,7 @@ def _moe_pairs_gd_impl(x, rowe, up_rec, up_fac, dn_w8, dn_fac, offs, cnt, n_hspl
         nisa.tensor_copy(dst=eI_b, src=eI_i)
         _proj_x8_static(h_row, None, xT, up_f, o6[0:1, _OFF_UP:_OFF_UP + 1], upfac_f, o6[0:1, _OFF_UPF:_OFF_UPF + 1],
                         H, I, T, act_relu2=True, row_scale=msk)
-        h_sb = nl.ndarray((T, I), dtype=nl.bfloat16, buffer=nl.sbuf)
+        h_sb = nl.ndarray((P, I), dtype=nl.bfloat16, buffer=nl.sbuf)[0:T, 0:I]
         nisa.dma_copy(dst=h_sb, src=h_row.reshape((T, I)))
         _down_gathered(acc_sb, h_sb, T, I, H, dn_rows, dnfac_f, o6[0:1, _OFF_DNF:_OFF_DNF + 1], eI_b, hT_all, lst_all,
                        pid, np_reg)
