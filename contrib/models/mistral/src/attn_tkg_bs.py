@@ -10,9 +10,10 @@ cross-core exchanges per layer. The vendored copy in ``kernels/attn_tkg_bs`` add
 over the full context, with 8-token blocks, DMA-transposed K and one output exchange.
 
 The decode mask is laid out for the kernel's resized block length, so the mask changes with
-the kernel under the same guard: the mask kernel runs on a grid of 1, which gives the
-batch-sharded layout (block 8) with stock nkilib, and the torch mask fallback uses
-:func:`resize_block_len` with the same override.
+the kernel under the same guard: a vendored ``gen_mask_tkg_hbm`` takes the same
+``batch_shard_sprior_max`` and builds the batch-sharded layout (block 8) on the LNC=2 grid (a
+grid-1 mask kernel is rejected inside an LNC=2 graph, NCC_EVRF066), and the torch mask fallback
+uses :func:`resize_block_len` with the same override.
 
 The config (Mistral-Small-24B at TP=4, LNC=2): B 8, q heads 8 and KV heads 2 per rank, d_head
 128, one decode token, context 1,024 (32 blocks of 32), BF16 activations, weights and KV
@@ -139,8 +140,18 @@ def _torch_mask(pos_ids: torch.Tensor, bs: int, q_head: int, s_active: int, s_pr
     return mask
 
 
+@functools.lru_cache(maxsize=None)
+def _wrapped_gen_mask_bs(lnc: int):
+    import nki
+    from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+    from .kernels.attn_tkg_bs.gen_mask_tkg import gen_mask_tkg_hbm
+
+    return wrap_nki(nki.jit()(gen_mask_tkg_hbm))[lnc]
+
+
 def gen_decode_mask(pos_ids: torch.Tensor, *, bs: int, q_head: int, s_active: int, s_prior: int, block_len: int):
-    """Decode mask for the batch-sharded kernel: ``gen_mask_tkg_hbm`` on a grid of 1 (block 8 layout).
+    """Decode mask for the batch-sharded kernel: vendored ``gen_mask_tkg_hbm`` with the override (block 8).
 
     Args:
         pos_ids: [1, bs * s_active] float32 prior-token count per active token.
@@ -148,14 +159,13 @@ def gen_decode_mask(pos_ids: torch.Tensor, *, bs: int, q_head: int, s_active: in
     Returns:
         [s_prior, bs, q_head, s_active] mask.
     """
-    from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
-    from vllm_neuron.functional.attention.attention_decode_mask import _can_use_kernel, jitted_gen_mask
+    from vllm_neuron.functional.attention.attention_decode_mask import _can_use_kernel
 
     if not _can_use_kernel(pos_ids, bs, s_active, s_prior):
         return _torch_mask(pos_ids.to(torch.float32), bs, q_head, s_active, s_prior, block_len)
     active = torch.triu(torch.ones(s_active, s_active, dtype=torch.float32, device=pos_ids.device))
     active = active[:, None, None, :].expand(s_active, bs, q_head, s_active).contiguous()
-    mask = wrap_nki(jitted_gen_mask)[1](
+    mask = _wrapped_gen_mask_bs(BS_LNC)(
         pos_ids.to(torch.float32),
         bs=bs,
         q_head=q_head,
@@ -164,6 +174,7 @@ def gen_decode_mask(pos_ids: torch.Tensor, *, bs: int, q_head: int, s_active: in
         start_pos_hbm=None,
         block_len=block_len,
         active_mask=active,
+        batch_shard_sprior_max=BS_S_CTX,
     )
     return mask.reshape(s_prior, bs, q_head, s_active)
 

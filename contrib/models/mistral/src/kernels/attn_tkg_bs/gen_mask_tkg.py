@@ -76,8 +76,12 @@ def gen_mask_tkg_hbm(
     fuse_rope: bool = False,
     transposed_out: bool = False,
     cp_seq_offset: int = 0,
+    batch_shard_sprior_max: int = 0,
 ) -> nl.NkiTensor:
     """HBM wrapper for gen_mask_tkg.
+
+    Mistral vendored copy: ``batch_shard_sprior_max`` is the attention kernel's batch-shard override
+    (AttnTKGConfig.batch_shard_sprior_max); the mask is laid out for the same sharding and block resize.
 
     Accepts HBM-resident tensors, manages SBUF allocation, DMA transfers,
     P_MAX broadcast, LNC sharding, and tiling internally.
@@ -198,12 +202,13 @@ def gen_mask_tkg_hbm(
     _, lnc, nc_id = get_verified_program_sharding_info("gen_mask_tkg_hbm", (0, 1))
 
     cfg = AttnTKGConfig(bs=bs, q_head=q_head, s_active=s_active, curr_sprior=s_prior, fuse_rope=fuse_rope)
+    _shard_args = (cfg.bs, cfg.q_head, cfg.s_active, cfg.curr_sprior, P_MAX, cfg.fuse_rope, batch_shard_sprior_max)
 
-    if lnc == 2 and is_s_prior_sharded_fn(cfg.bs, cfg.q_head, cfg.s_active, cfg.curr_sprior, P_MAX, cfg.fuse_rope):
+    if lnc == 2 and is_s_prior_sharded_fn(*_shard_args):
         sprior_sharded = True
         batch_sharded = False
         s_prior_per_shard = s_prior // lnc
-    elif lnc == 2 and is_batch_sharded_fn(cfg.bs, cfg.q_head, cfg.s_active, cfg.curr_sprior, P_MAX, cfg.fuse_rope):
+    elif lnc == 2 and is_batch_sharded_fn(*_shard_args):
         sprior_sharded = False
         batch_sharded = True
         s_prior_per_shard = s_prior
@@ -225,6 +230,7 @@ def gen_mask_tkg_hbm(
             s_active,
             enable_fa_s_prior_tiling=enable_fa_s_prior_tiling,
             fuse_rope=fuse_rope,
+            batch_shard_sprior_max=batch_shard_sprior_max,
         )
 
     if transposed_out:
