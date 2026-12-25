@@ -101,6 +101,7 @@ def gate_up_projection_ipart(
     op_name: str,
     sbm: SbufManager,
     copy_index: int,
+    unit_base: int,
 ):
     """One gate or up projection over one I shard, accumulated as [I0, I_shard/I0, T] fp32 (no dequant).
 
@@ -110,6 +111,12 @@ def gate_up_projection_ipart(
         acc: [I0, I_shard/I0, T] fp32 SBUF destination.
         stage_tiles: fp32 SBUF [128, 512] PSUM-drain buffers, used round-robin.
         copy_index: running counter that alternates the PSUM drain between Scalar and Vector.
+        unit_base: running weight-tile counter across projections and I shards. The ring slot is
+            (unit_base + h) % ring size, so each slot is reused by the tile one ring length later and the
+            DMAs become ready in consumption order across the gate/up and I-shard boundaries.
+
+    Returns:
+        (copy_index, unit_base) advanced past this projection.
     """
     H0 = dims.H0
     T = dims.T
@@ -128,8 +135,6 @@ def gate_up_projection_ipart(
         "every H tile must use all column-tile positions (each PSUM row block must be written)",
     )
 
-    weight_base_idx = div_ceil(H, tiles.HTile) % num_allocated_w_tile if is_up_proj else 0
-
     result_psums = []
     for i_tile in TiledRange(I, dims._psum_fmax):
         psum_idx = (i_tile.index + tiles.up_psum_base_bank) % dims._psum_bmax if is_up_proj else i_tile.index
@@ -147,7 +152,7 @@ def gate_up_projection_ipart(
     for hidden_tiles in TiledRange(H, tiles.HTile):
         h_offset = hidden_tiles.index * (tiles.HTile // H0)
         h1_tiles = hidden_tiles.size // H0
-        weight_idx = (weight_base_idx + hidden_tiles.index) % num_allocated_w_tile
+        weight_idx = (unit_base + hidden_tiles.index) % num_allocated_w_tile
         weight_view = weight.reshape_dim(dim=0, shape=(H0, H1_shard)).slice(
             dim=1, start=h_offset, end=h_offset + h1_tiles
         )
@@ -200,7 +205,7 @@ def gate_up_projection_ipart(
             data=tp_psum.reshape((dims._pmax, n_sub, CF, CT)).slice(dim=3, start=0, end=T).permute((0, 1, 3, 2)),
             axis=3,
         )
-    return copy_index + div_ceil(I, dims._psum_fmax)
+    return copy_index + div_ceil(I, dims._psum_fmax), unit_base + div_ceil(H, tiles.HTile)
 
 
 def _issue_down_prefetch(down_prefetch, I0):
@@ -285,9 +290,10 @@ def run_gate_up_projection_ipart(
     up_acc = acc.select(dim=1, index=1)
 
     copy_index = 0
+    unit = 0
     for i_tile in TiledRange(dims.I, tiles.I_shard_size):
         i1s, i1e = i_tile.start_offset // I0, i_tile.end_offset // I0
-        copy_index = gate_up_projection_ipart(
+        copy_index, unit = gate_up_projection_ipart(
             hidden_pad=hidden_pad,
             weight=gate_w_h.slice(dim=1, start=i_tile.start_offset, end=i_tile.end_offset),
             acc=gate_acc.slice(dim=1, start=i1s, end=i1e),
@@ -298,10 +304,11 @@ def run_gate_up_projection_ipart(
             op_name=f"gate_i{i_tile.index}",
             sbm=sbm,
             copy_index=copy_index,
+            unit_base=unit,
         )
         if ROW_T8_DOWN_PREFETCH_EARLY and i_tile.end_offset == dims.I:
             _issue_down_prefetch(down_prefetch, I0)
-        copy_index = gate_up_projection_ipart(
+        copy_index, unit = gate_up_projection_ipart(
             hidden_pad=hidden_pad,
             weight=up_w_h.slice(dim=1, start=i_tile.start_offset, end=i_tile.end_offset),
             acc=up_acc.slice(dim=1, start=i1s, end=i1e),
@@ -312,6 +319,7 @@ def run_gate_up_projection_ipart(
             op_name=f"up_i{i_tile.index}",
             sbm=sbm,
             copy_index=copy_index,
+            unit_base=unit,
         )
 
     # ---------------- Epilogue on [I0, ..., T] ----------------
