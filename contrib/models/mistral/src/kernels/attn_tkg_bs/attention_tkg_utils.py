@@ -123,6 +123,12 @@ class AttnTKGConfig(nl.NKIObject):
     allocation, where the degree is always 1. The PSUM interleave degree is derived as
     psum_b_max // this value, so lowering this raises PSUM multi-buffering."""
 
+    batch_shard_sprior_max: int = 0
+    """Mistral vendored copy: override of the small-s_prior bound of is_batch_sharded.
+    0 keeps the stock rule (batch-shard when curr_sprior <= 2 * p_max). A positive value
+    replaces that bound, so on LNC2 an even batch with curr_sprior <= batch_shard_sprior_max is
+    batch-sharded. Port of nkilib models/gemma4 attention_tkg_utils (same semantics)."""
+
 
 ### Constants
 @dataclass
@@ -229,7 +235,15 @@ def is_fp8_e5m2(dtype: nl.DType) -> bool:
     return dtype == nl.float8_e5m2 or str(dtype) == "float8e5"
 
 
-def is_batch_sharded(bs: int, q_head: int, s_active: int, curr_sprior: int, p_max: int, fuse_rope: bool = False):
+def is_batch_sharded(
+    bs: int,
+    q_head: int,
+    s_active: int,
+    curr_sprior: int,
+    p_max: int,
+    fuse_rope: bool = False,
+    batch_shard_sprior_max: int = 0,
+):
     """
     Returns true if for lnc=2, batch should be sharded given the configuration.
 
@@ -254,10 +268,19 @@ def is_batch_sharded(bs: int, q_head: int, s_active: int, curr_sprior: int, p_ma
     # - s_prior is too small to shard
     #   (at curr_sprior=256 we can shard on sprior but use batch sharding so we
     #    can support packed fp8 layout which requires block size >= 2 after resize)
-    return (bs % LNC == 0) and (bs * q_head * s_active >= p_max or curr_sprior <= 2 * p_max)
+    sprior_max = batch_shard_sprior_max if batch_shard_sprior_max > 0 else 2 * p_max
+    return (bs % LNC == 0) and (bs * q_head * s_active >= p_max or curr_sprior <= sprior_max)
 
 
-def is_s_prior_sharded(bs: int, q_head: int, s_active: int, curr_sprior: int, p_max: int, fuse_rope: bool = False):
+def is_s_prior_sharded(
+    bs: int,
+    q_head: int,
+    s_active: int,
+    curr_sprior: int,
+    p_max: int,
+    fuse_rope: bool = False,
+    batch_shard_sprior_max: int = 0,
+):
     """
     Returns true if for lnc=2, s_prior should be sharded given the configuration.
 
@@ -279,11 +302,21 @@ def is_s_prior_sharded(bs: int, q_head: int, s_active: int, curr_sprior: int, p_
     # s_prior sharding requires:
     # 1. Batch is not sharded (batch sharding takes priority)
     # 2. s_prior is large enough to shard across 2 cores
-    return not is_batch_sharded(bs, q_head, s_active, curr_sprior, p_max, fuse_rope) and curr_sprior >= 2 * p_max
+    return (
+        not is_batch_sharded(bs, q_head, s_active, curr_sprior, p_max, fuse_rope, batch_shard_sprior_max)
+        and curr_sprior >= 2 * p_max
+    )
 
 
 def get_total_n_prgs(
-    bs: int, q_head: int, s_active: int, curr_sprior: int, lnc: int, p_max: int, fuse_rope: bool = False
+    bs: int,
+    q_head: int,
+    s_active: int,
+    curr_sprior: int,
+    lnc: int,
+    p_max: int,
+    fuse_rope: bool = False,
+    batch_shard_sprior_max: int = 0,
 ) -> int:
     """Compute the total number of programs (NCs) used, matching the kernel's sharding logic.
 
@@ -300,7 +333,7 @@ def get_total_n_prgs(
     """
     if lnc <= 1:
         return 1
-    _args = (bs, q_head, s_active, curr_sprior, p_max, fuse_rope)
+    _args = (bs, q_head, s_active, curr_sprior, p_max, fuse_rope, batch_shard_sprior_max)
     if is_batch_sharded(*_args) or is_s_prior_sharded(*_args):
         return lnc
     return 1
@@ -319,6 +352,7 @@ def is_qk_swapped(
     fp8_packed: bool,
     fuse_rope: bool,
     kv_heads: int = 1,
+    batch_shard_sprior_max: int = 0,
 ) -> bool:
     """Whether the QK-swap (transposed-score, column-tiled) MM1 path is active for a config.
 
@@ -386,10 +420,9 @@ def is_qk_swapped(
     s_active_qh = s_active * q_head_per_kv
 
     # LNC sharding: batch shard takes priority; else s_prior shard (mirrors _get_lnc_sharding).
-    batch_sharded = lnc > 1 and is_batch_sharded(bs, q_head_per_kv, s_active, curr_sprior, p_max, fuse_rope)
-    sprior_sharded = (
-        lnc > 1 and not batch_sharded and is_s_prior_sharded(bs, q_head_per_kv, s_active, curr_sprior, p_max, fuse_rope)
-    )
+    _shard_args = (bs, q_head_per_kv, s_active, curr_sprior, p_max, fuse_rope, batch_shard_sprior_max)
+    batch_sharded = lnc > 1 and is_batch_sharded(*_shard_args)
+    sprior_sharded = lnc > 1 and not batch_sharded and is_s_prior_sharded(*_shard_args)
     bs_per_nc = bs // (lnc if batch_sharded else 1)
     s_prior_per_shard = curr_sprior // (lnc if sprior_sharded else 1)
 
@@ -435,6 +468,7 @@ def resize_cache_block_len_for_attention_tkg_kernel(
     full_sprior: int = 0,
     enable_fa_s_prior_tiling: bool = True,
     fuse_rope: bool = False,
+    batch_shard_sprior_max: int = 0,
 ):
     """
     Block KV in token gen attention loads p_max blocks per fold onto SBUF partitions in parallel.
@@ -462,7 +496,11 @@ def resize_cache_block_len_for_attention_tkg_kernel(
     NOTE: This function is used both at trace time and by testing infrastructure. Thus, it needs to take p_max as an argument.
     """
     bucket_len = num_blocks_per_batch * block_len
-    sprior_n_prgs = lnc if lnc > 1 and is_s_prior_sharded(bs, q_head, s_active, bucket_len, p_max, fuse_rope) else 1
+    sprior_n_prgs = (
+        lnc
+        if lnc > 1 and is_s_prior_sharded(bs, q_head, s_active, bucket_len, p_max, fuse_rope, batch_shard_sprior_max)
+        else 1
+    )
     min_multiple = sprior_n_prgs * p_max
     kernel_assert(
         bucket_len % min_multiple == 0,

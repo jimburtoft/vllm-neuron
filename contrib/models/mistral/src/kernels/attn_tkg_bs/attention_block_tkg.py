@@ -174,6 +174,8 @@ def attention_block_tkg(
     lora_o_A: Optional[nl.NkiTensor] = None,  # [num_slots, d_head*q_heads, o_rank]
     lora_o_B: Optional[nl.NkiTensor] = None,  # [num_slots, o_rank, H]
     adapter_ids: Optional[nl.NkiTensor] = None,  # [BxS, 1] int32
+    # -- Mistral vendored copy: batch-shard threshold override (AttnTKGConfig.batch_shard_sprior_max)
+    batch_shard_sprior_max: int = 0,
 ):
     """
     Fused Attention Block for Token Generation (TKG).
@@ -946,6 +948,7 @@ def attention_block_tkg(
             enable_fa_s_prior_tiling=enable_fa_s_prior_tiling,
             fp8_packed=fp8_packed,
             return_cp_softmax_stats=is_CP,
+            batch_shard_sprior_max=batch_shard_sprior_max,
         )
 
         # Allocate softmax stats output tensors for CP (compact tile layout, not broadcast)

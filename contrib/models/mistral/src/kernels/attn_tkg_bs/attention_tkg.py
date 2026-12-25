@@ -1465,6 +1465,7 @@ def _compute_tile_params(
         is_2byte_kv=sizeinbytes(k_prior.dtype) == 2,
         fp8_packed=cfg.fp8_packed,
         fuse_rope=cfg.fuse_rope,
+        batch_shard_sprior_max=cfg.batch_shard_sprior_max,
     )
     atp.n_sprior_tile = div_ceil(atp.s_prior, TC.p_max)  # total number of p_max-tiles across full s_prior
 
@@ -1646,6 +1647,7 @@ def _setup_block_kv_cache(
         full_sprior=cfg.full_sprior,
         enable_fa_s_prior_tiling=cfg.enable_fa_s_prior_tiling,
         fuse_rope=cfg.fuse_rope,
+        batch_shard_sprior_max=cfg.batch_shard_sprior_max,
     )
 
     # fp8_packed: resized block_len must be >= 2 to keep packed pairs intact
@@ -5377,11 +5379,18 @@ def _get_lnc_sharding(cfg: AttnTKGConfig) -> tuple[int, int, int, int]:
     sprior_n_prgs, sprior_prg_id, bs_n_prgs, bs_prg_id = (1, 0, 1, 0)
     if n_prgs > 1:
         TILE_CONSTANTS = TileConstants.get_tile_constants()
-        if is_batch_sharded(cfg.bs, cfg.q_head, cfg.s_active, cfg.curr_sprior, TILE_CONSTANTS.p_max, cfg.fuse_rope):
+        _shard_args = (
+            cfg.bs,
+            cfg.q_head,
+            cfg.s_active,
+            cfg.curr_sprior,
+            TILE_CONSTANTS.p_max,
+            cfg.fuse_rope,
+            cfg.batch_shard_sprior_max,
+        )
+        if is_batch_sharded(*_shard_args):
             bs_n_prgs, bs_prg_id = (n_prgs, prg_id)
-        elif is_s_prior_sharded(
-            cfg.bs, cfg.q_head, cfg.s_active, cfg.curr_sprior, TILE_CONSTANTS.p_max, cfg.fuse_rope
-        ):  # If s_prior is small, and batch is not divisible by lnc
+        elif is_s_prior_sharded(*_shard_args):  # If s_prior is small, and batch is not divisible by lnc
             sprior_n_prgs, sprior_prg_id = (n_prgs, prg_id)
 
     return sprior_n_prgs, sprior_prg_id, bs_n_prgs, bs_prg_id
