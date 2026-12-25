@@ -85,6 +85,9 @@ from .mlp_cte_basic_transpose import (
     transpose_source_tensor_tile,
 )
 
+# Token counts (B x S) at which the overlapped I-shard tail (R6) is used.
+R6_OVERLAP_TAIL_TOKENS = (384, 512, 768)
+
 
 def mlp_cte_basic(
     mlp_params: MLPParameters,
@@ -508,7 +511,12 @@ def _mlp_cte_single_shard(
 
             # Vendored (R6): the peer's partial sums arrive during the down projection, so the receive
             # buffers (stock: allocated after it, same size) are allocated before the down weight ring.
-            overlap_tail = constants.sharded_dim == ShardedDim.INTERMEDIATE and mlp_params.quant_params.is_quant()
+            # Measured on trn2 (bitwise either way): faster at these token counts only; slower at 128 and >= 1024.
+            overlap_tail = (
+                constants.sharded_dim == ShardedDim.INTERMEDIATE
+                and mlp_params.quant_params.is_quant()
+                and mlp_params.batch_size * mlp_params.sequence_len in R6_OVERLAP_TAIL_TOKENS
+            )
             tail = None
             if overlap_tail:
                 recv_sbuf_list = []
