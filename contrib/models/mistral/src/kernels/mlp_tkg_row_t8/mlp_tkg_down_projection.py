@@ -21,6 +21,7 @@ from nkilib.core.lora.lora_parameters import LoRAParameters, LoRAProjection
 from nkilib.core.lora.lora_routing import _lora_per_token_delta
 from nkilib.core.utils.allocator import SbufManager
 from nkilib.core.utils.interleave_copy import interleave_copy
+from nkilib.core.utils.kernel_assert import kernel_assert
 from nkilib.core.utils.kernel_helpers import div_ceil, resolve_fp8_e4m3_dtype
 from nkilib.core.utils.tiled_range import TiledRange
 from nkilib.core.mlp.mlp_parameters import MLPParameters, mlpp_has_down_projection_bias
@@ -48,9 +49,13 @@ def down_projection(
     tiles: MLPTKGConstantsDownTileCounts,
     params: MLPParameters,
     sbm: SbufManager,
+    num_prefetched: int = 0,
 ):
     """
     Performs a single Down projection shard on the H.
+
+    Vendored change (F2): the first ``num_prefetched`` weight tiles (weight_idx < num_prefetched with a
+    single H tile and no ring reuse) were already loaded during the gate/up phase; their DMA is skipped.
 
     All weight/bias inputs are pre-sharded NkiTensor instances — callers handle LNC/shard slicing.
 
@@ -139,11 +144,12 @@ def down_projection(
             weight_view = weight.slice(dim=0, start=i_tile.start_offset, end=i_tile.end_offset).slice(
                 dim=1, start=h_offset, end=h_offset + hidden_tiles.size
             )
-            nisa.dma_copy(
-                dst=weight_sb_tile_slice,
-                src=weight_view,
-                dge_mode=_DGE_MODE_NONE,
-            )
+            if not (hidden_tiles.index == 0 and weight_idx < num_prefetched):
+                nisa.dma_copy(
+                    dst=weight_sb_tile_slice,
+                    src=weight_view,
+                    dge_mode=_DGE_MODE_NONE,
+                )
 
             # Matmul with column tiling: distribute tiles across columns and PSUM banks
             for compute_tile in TiledRange(hidden_tiles.size, dims._psum_fmax):
@@ -362,3 +368,65 @@ def process_down_projection(
                 nisa.dma_copy(dst=output[0:num_tokens, h_start : h_start + h_size], src=out_sum)
 
     return output, tiles
+
+
+def row_t8_down_weight_view(params: MLPParameters, dims: MLPTKGConstantsDimensionSizes) -> nl.NkiTensor:
+    """This core's [I, H_per_shard] slice of the down weight."""
+    down_w = params.down_proj_weights_tensor
+    return down_w.slice(dim=1, start=dims.H1_offset * dims.H0, end=dims.H1_offset * dims.H0 + dims.H_per_shard)
+
+
+def row_t8_down_tile_dtype(params: MLPParameters):
+    down_w = params.down_proj_weights_tensor
+    _fp8 = resolve_fp8_e4m3_dtype(params.dtype_mode)
+    return _fp8 if str(down_w.dtype) == "float8e4" else down_w.dtype
+
+
+def row_t8_load_down_scale(params: MLPParameters, dims: MLPTKGConstantsDimensionSizes, sbm: SbufManager):
+    """Allocate + load the ROW down dequant tile [T, H_per_shard] (hoisted before gate/up)."""
+    _, down_w_scale = prepare_down_bias_and_scale(params, dims)
+    dequant_tile = sbm.alloc_stack(down_w_scale.shape, dtype=down_w_scale.dtype, name="down_w_scale_sb", align=4)
+    nisa.dma_copy(dst=dequant_tile, src=down_w_scale, dge_mode=adaptive_dge_mode(down_w_scale))
+    return dequant_tile
+
+
+def process_down_projection_prefetched(
+    hidden: nl.NkiTensor,
+    output: nl.NkiTensor,
+    params: MLPParameters,
+    dims: MLPTKGConstantsDimensionSizes,
+    sbm: SbufManager,
+    pre_tiles: list[nl.NkiTensor],
+    dequant_tile: nl.NkiTensor,
+):
+    """Down projection (column tiling, ROW quant, no bias) with the first len(pre_tiles) weight tiles preloaded.
+
+    One weight tile per I0 row block ([I0, H_per_shard], single H tile), so no slot is reused and
+    tile k always holds rows k*I0.. . The remaining tiles are allocated here (they may alias the
+    closed gate/up scope; their DMAs then wait for the epilogue, as in stock).
+    """
+    kernel_assert(params.use_tkg_down_proj_column_tiling, "row_t8: down column tiling required")
+    kernel_assert(not mlpp_has_down_projection_bias(params), "row_t8: no down bias")
+    kernel_assert(params.quant_params.is_quant_row(), "row_t8: ROW quantization only")
+    num_I_tiles = div_ceil(dims.I, dims.I0)
+    HTile = dims.H_per_shard
+    num_pre = len(pre_tiles)
+    kernel_assert(num_pre <= num_I_tiles, "row_t8: too many prefetched down tiles")
+    w_dtype = row_t8_down_tile_dtype(params)
+    weight_tiles = list(pre_tiles)
+    for k in range(num_pre, num_I_tiles):
+        weight_tiles.append(sbm.alloc_stack((dims.I0, HTile), name=f"down_w_tile_{k}", dtype=w_dtype, buffer=nl.sbuf))
+    tiles = MLPTKGConstantsDownTileCounts(HTile=HTile, num_allocated_w_tile=num_I_tiles, weight_base_idx=0)
+    down_projection(
+        hidden=hidden,
+        weight=row_t8_down_weight_view(params, dims),
+        output_tile=output,
+        weight_tiles=weight_tiles,
+        bias_tile=None,
+        dequant_tile=dequant_tile,
+        dims=dims,
+        tiles=tiles,
+        params=params,
+        sbm=sbm,
+        num_prefetched=num_pre,
+    )

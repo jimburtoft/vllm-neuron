@@ -53,6 +53,8 @@ _DGE_MODE_NONE = 3  # Use STATIC DMA mode
 ROW_T8_GATE_UP_HTILE = 512
 ROW_T8_GATE_UP_I_SHARD = 2048
 ROW_T8_GATE_UP_NUM_W_TILES = 4
+# F2 prefetch issue point: 0 = after the epilogue sendrecv; 1 = before the last up I shard's matmuls.
+ROW_T8_DOWN_PREFETCH_EARLY = 0
 
 
 def row_t8_gate_up_tiles(dims: MLPTKGConstantsDimensionSizes, sbm: SbufManager, w_dtype) -> MLPTKGConstantsGateUpTileCounts:
@@ -71,6 +73,19 @@ def row_t8_gate_up_tiles(dims: MLPTKGConstantsDimensionSizes, sbm: SbufManager, 
         up_psum_base_bank=div_ceil(I_shard, dims._psum_fmax),
         I_shard_size=I_shard,
     )
+
+
+def row_t8_gate_up_scope_bytes(dims: MLPTKGConstantsDimensionSizes, hidden_dtype, w_dtype) -> int:
+    """Upper bound of the per-partition SBUF the gate/up scope allocates (mirrors run_gate_up_projection_ipart)."""
+    I1 = dims.I // dims.I0
+    T = dims.T
+    acc_recv = 2 * (2 * I1 * T * 4 + 4)
+    scales = 2 * (I1 * 4 + 32)
+    hidden_pad = dims.H1_shard * dims.column_tiling_dim * sizeinbytes(hidden_dtype) + 4
+    stage = 2 * (dims._psum_fmax * 4 + 4)
+    HTile = min(dims.H_per_shard, ROW_T8_GATE_UP_HTILE)
+    ring = ROW_T8_GATE_UP_NUM_W_TILES * (HTile // dims._pmax) * min(dims.I, ROW_T8_GATE_UP_I_SHARD) * sizeinbytes(w_dtype)
+    return acc_recv + scales + hidden_pad + stage + ring + 256
 
 
 def gate_up_projection_ipart(
@@ -186,12 +201,28 @@ def gate_up_projection_ipart(
     return copy_index + div_ceil(I, dims._psum_fmax)
 
 
+def _issue_down_prefetch(down_prefetch, I0):
+    """F2: DMA the first down-weight tiles. down_prefetch = (tiles, hbm_view); tiles[k] [I0, H_per_shard]
+    gets rows k*I0.. of this core's down weight. The tiles live below the gate/up scope, so they alias
+    no gate/up or epilogue buffer."""
+    if down_prefetch is None:
+        return
+    pre_tiles, down_w_view = down_prefetch
+    for k in range(len(pre_tiles)):
+        nisa.dma_copy(
+            dst=pre_tiles[k],
+            src=down_w_view.slice(dim=0, start=k * I0, end=(k + 1) * I0),
+            dge_mode=_DGE_MODE_NONE,
+        )
+
+
 def run_gate_up_projection_ipart(
     hidden: nl.NkiTensor,
     output: nl.NkiTensor,
     params: MLPParameters,
     dims: MLPTKGConstantsDimensionSizes,
     sbm: SbufManager,
+    down_prefetch=None,
 ):
     """Gate/up projection + epilogue with I on partitions. Writes SiLU(gate)*up as bf16 into output [I0, I/I0, T]."""
     kernel_assert(not params.skip_gate_proj, "row_t8: gate projection required")
@@ -266,6 +297,8 @@ def run_gate_up_projection_ipart(
             sbm=sbm,
             copy_index=copy_index,
         )
+        if ROW_T8_DOWN_PREFETCH_EARLY and i_tile.end_offset == dims.I:
+            _issue_down_prefetch(down_prefetch, I0)
         copy_index = gate_up_projection_ipart(
             hidden_pad=hidden_pad,
             weight=up_w_h.slice(dim=1, start=i_tile.start_offset, end=i_tile.end_offset),
@@ -294,6 +327,9 @@ def run_gate_up_projection_ipart(
         recv_from_rank=(1 - dims.shard_id),
         pipe_id=0,
     )
+    if not ROW_T8_DOWN_PREFETCH_EARLY:
+        _issue_down_prefetch(down_prefetch, I0)
+
     nisa.tensor_tensor(dst=acc, data1=acc, data2=recv, op=nl.add)
     nisa.activation(dst=gate_acc, op=get_nl_act_fn_from_type(params.activation_fn), data=gate_acc, scale=1.0)
     nisa.tensor_tensor(
@@ -315,6 +351,7 @@ def process_gate_up_projection(
     share_memory_scope: bool = False,
     lora_gate_bias_hbm: nl.NkiTensor | None = None,
     lora_up_bias_hbm: nl.NkiTensor | None = None,
+    down_prefetch=None,
 ):
     """Gate/Up projection for the vendored config: column tiling, I-on-partition epilogue.
 
@@ -325,4 +362,6 @@ def process_gate_up_projection(
     kernel_assert(lora_gate_bias_hbm is None and lora_up_bias_hbm is None, "row_t8: no LoRA")
     kernel_assert(params.gate_clamp_lower_limit is None and params.gate_clamp_upper_limit is None, "row_t8: no clamp")
     kernel_assert(params.up_clamp_lower_limit is None and params.up_clamp_upper_limit is None, "row_t8: no clamp")
-    return run_gate_up_projection_ipart(hidden=hidden, output=output, params=params, dims=dims, sbm=sbm)
+    return run_gate_up_projection_ipart(
+        hidden=hidden, output=output, params=params, dims=dims, sbm=sbm, down_prefetch=down_prefetch
+    )

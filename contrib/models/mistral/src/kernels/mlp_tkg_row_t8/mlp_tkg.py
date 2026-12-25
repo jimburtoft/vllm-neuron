@@ -19,7 +19,7 @@ import nki.isa as nisa
 import nki.language as nl
 
 from nkilib.core.lora.lora_parameters import LoRAParameters
-from nkilib.core.utils.allocator import BufferManager, SbufManager
+from nkilib.core.utils.allocator import BufferManager, SbufManager, sizeinbytes
 from nkilib.core.utils.common_types import ActFnType, NormType, QuantizationType
 from nkilib.core.utils.kernel_assert import kernel_assert
 from nkilib.core.utils.kernel_helpers import div_ceil, get_verified_program_sharding_info
@@ -37,14 +37,23 @@ from nkilib.core.mlp.mlp_parameters import (
 )
 from nkilib.core.mlp.mlp_tkg.llama3_70b_high_batch import mlp_tkg_llama3_70b_high_batch
 from .mlp_tkg_constants import MLPTKGConstants
-from .mlp_tkg_down_projection import process_down_projection
-from .mlp_tkg_gate_up_projection import process_gate_up_projection
+from .mlp_tkg_down_projection import (
+    process_down_projection_prefetched,
+    row_t8_down_tile_dtype,
+    row_t8_down_weight_view,
+    row_t8_load_down_scale,
+)
+from .mlp_tkg_gate_up_projection import process_gate_up_projection, row_t8_gate_up_scope_bytes
 from nkilib.core.mlp.mlp_tkg.mlp_tkg_multi_lora import _compute_tkg_gate_up_lora_bias
 from nkilib.core.mlp.mlp_tkg.mlp_tkg_utils import (
     input_fused_add,
     input_norm_load,
     transpose_store_sbuf_copy,
 )
+
+
+# Upper bound on down-weight tiles prefetched during gate/up (each [128, H_per_shard] fp8).
+ROW_T8_DOWN_PREFETCH_MAX = 32
 
 
 def _mlp_tkg_impl(
@@ -201,6 +210,25 @@ def _mlp_tkg_impl(
         buffer=nl.sbuf,
         name="gate_up_sbuf",
     )
+    # ---------- F2: down buffers + non-aliased down-weight prefetch tiles, below the gate/up scope ----------
+    kernel_assert(params.use_tkg_down_proj_column_tiling, "row_t8: down column tiling required")
+    down_sb = sbm.alloc_stack((dims.T, dims.H_per_shard), dtype=io_dtype, buffer=nl.sbuf, name="down_sbuf")
+    down_dequant_tile = row_t8_load_down_scale(params, dims, sbm)
+    down_w_dtype = row_t8_down_tile_dtype(params)
+    down_tile_bytes = dims.H_per_shard * sizeinbytes(down_w_dtype)
+    num_down_tiles = div_ceil(dims.I, dims.I0)
+    gate_up_scope_bytes = row_t8_gate_up_scope_bytes(dims, io_dtype, params.up_proj_weights_tensor.dtype)
+    num_down_prefetch = min(num_down_tiles, ROW_T8_DOWN_PREFETCH_MAX, (sbm.get_free_space() - gate_up_scope_bytes) // down_tile_bytes)
+    kernel_assert(num_down_prefetch > 0, "row_t8: no SBUF left for down prefetch tiles")
+    down_pre_tiles = [
+        sbm.alloc_stack((dims.I0, dims.H_per_shard), name=f"down_w_tile_{k}", dtype=down_w_dtype, buffer=nl.sbuf)
+        for k in range(num_down_prefetch)
+    ]
+    sbm.logger.info(
+        f"[row_t8] down prefetch tiles={num_down_prefetch}/{num_down_tiles}, stack before gate/up scope="
+        f"{sbm.get_stack_curr_addr()} B, gate/up scope bound={gate_up_scope_bytes} B"
+    )
+
     sbm.open_scope()
     gate_tile_info = process_gate_up_projection(
         hidden=input_sb,
@@ -210,37 +238,28 @@ def _mlp_tkg_impl(
         sbm=sbm,
         lora_gate_bias_hbm=lora_gate_bias_hbm,
         lora_up_bias_hbm=lora_up_bias_hbm,
+        down_prefetch=(down_pre_tiles, row_t8_down_weight_view(params, dims)),
     )
     sbm.close_scope()
 
     # dealloc input_sb
     sbm.pop_heap()
 
-    # ---------- Process down projection (includes LoRA down if args provided) ----------
-    # Allocate SBUF tile for down projection output
-    if params.use_tkg_down_proj_column_tiling:
-        down_sb = sbm.alloc_stack(
-            (dims.T, dims.H_per_shard),
-            dtype=io_dtype,
-            buffer=nl.sbuf,
-            name="down_sbuf",
-        )
-    else:
-        down_sb = sbm.alloc_stack(
-            (dims.H0, dims.H1_shard, dims.T),
-            dtype=io_dtype,
-            buffer=nl.sbuf,
-            name="down_sbuf",
-        )
+    # ---------- Down projection: remaining tiles go into the freed gate/up scope ----------
+    kernel_assert(lora is None or not lora.has("down"), "row_t8: no LoRA")
+    kernel_assert(
+        (num_down_tiles - num_down_prefetch) * down_tile_bytes <= sbm.get_free_space(),
+        "row_t8: remaining down tiles do not fit",
+    )
     sbm.open_scope()
-    process_down_projection(
+    process_down_projection_prefetched(
         hidden=gate_up_sb,
         output=down_sb,
         params=params,
         dims=dims,
-        gate_tile_info=gate_tile_info,
         sbm=sbm,
-        lora=lora,
+        pre_tiles=down_pre_tiles,
+        dequant_tile=down_dequant_tile,
     )
     sbm.close_scope()
 
