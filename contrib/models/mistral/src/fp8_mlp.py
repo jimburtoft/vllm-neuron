@@ -18,6 +18,16 @@ the default model is the unchanged BF16 path.
     ``MISTRAL_FP8_MLP_CTE=0`` makes prefill dequantize the weights to BF16
     instead of running the FP8 prefill kernel.
 
+``MISTRAL_FP8_MLP_T8_VENDORED=1``
+    With ``MISTRAL_FP8_MLP=1``, the decode MLP of ONE config runs a vendored copy
+    of nkilib's TKG MLP (``kernels/mlp_tkg_row_t8``: I-on-partition gate/up
+    epilogue, non-aliased down-weight prefetch, deeper gate/up weight ring) instead
+    of stock nkilib. The config is Mistral-Small-24B at TP=4, LNC=2: T in
+    {1, 2, 4, 8}, H 5,120, I per rank 8,192, ROW, fused RMSNorm, column tiling on,
+    SiLU, BF16 in/out. It is bitwise identical to stock at those shapes.
+    Everything else (other T, prefill, other models) stays on stock nkilib; see
+    :func:`use_vendored_row_t8`.
+
 Decode MLP column tiling is turned off above 7,168 intermediate per rank (TP=1
 at Mistral-7B), where nkilib's TKG kernel with column tiling fails validation
 (``NCC_INKI016 Stack out of memory``). The FP8 ROW decode MLP keeps it up to
@@ -70,6 +80,11 @@ def fp8_mlp() -> bool:
         False
     """
     return os.environ.get("MISTRAL_FP8_MLP") == "1"
+
+
+def fp8_mlp_t8_vendored() -> bool:
+    """``MISTRAL_FP8_MLP_T8_VENDORED=1``: the vendored decode MLP for its one config (default off)."""
+    return os.environ.get("MISTRAL_FP8_MLP_T8_VENDORED") == "1"
 
 
 def fp8_mlp_cte() -> bool:
@@ -197,6 +212,52 @@ def patch_nkilib_cte_row_scale_footprint() -> None:
     tile_info.calc_peak_footprint = calc_peak_footprint
 
 
+# The one config the vendored kernel was validated at (bitwise vs stock nkilib on trn2).
+ROW_T8_TOKENS = (1, 2, 4, 8)
+ROW_T8_HIDDEN = 5120
+ROW_T8_INTERMEDIATE_PER_RANK = 8192
+ROW_T8_LNC = 2
+
+
+def use_vendored_row_t8(
+    *,
+    enabled: bool,
+    is_decode: bool,
+    T: int,
+    H: int,
+    I: int,
+    lnc: int,
+    column_tiling: bool,
+    has_norm: bool,
+    x_dtype: torch.dtype,
+    weight_dtype: torch.dtype,
+    output_dtype: torch.dtype,
+) -> bool:
+    """Exact-config guard for the vendored decode MLP. Every other config goes to stock nkilib."""
+    return (
+        enabled
+        and is_decode
+        and T in ROW_T8_TOKENS
+        and H == ROW_T8_HIDDEN
+        and I == ROW_T8_INTERMEDIATE_PER_RANK
+        and lnc == ROW_T8_LNC
+        and column_tiling
+        and has_norm
+        and x_dtype == torch.bfloat16
+        and weight_dtype == torch.float8_e4m3fn
+        and output_dtype == torch.bfloat16
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _wrapped_row_t8_mlp(lnc: int):
+    from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+    from .kernels.mlp_tkg_row_t8.mlp_row_t8 import mlp_row_t8
+
+    return wrap_nki(mlp_row_t8)[lnc]
+
+
 @functools.lru_cache(maxsize=None)
 def _wrapped_nkilib_mlp(lnc: int):
     from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
@@ -275,7 +336,22 @@ def fp8_row_mlp(
         )
         column_tiling = decode_column_tiling(gate_w.shape[1], fp8=True) is None
 
-    out = _wrapped_nkilib_mlp(get_logical_nc_config())(
+    lnc = get_logical_nc_config()
+    vendored = use_vendored_row_t8(
+        enabled=fp8_mlp_t8_vendored(),
+        is_decode=not use_cte and mode == ComputationMode.DECODE,
+        T=T,
+        H=H,
+        I=gate_w.shape[1],
+        lnc=lnc,
+        column_tiling=column_tiling,
+        has_norm=norm_type == NormType.RMS_NORM and norm_w is not None,
+        x_dtype=x.dtype,
+        weight_dtype=gate_w.dtype,
+        output_dtype=output_dtype,
+    )
+    kernel = _wrapped_row_t8_mlp(lnc) if vendored else _wrapped_nkilib_mlp(lnc)
+    out = kernel(
         hidden_tensor=hidden.unsqueeze(0),
         gate_proj_weights_tensor=gate_w,
         up_proj_weights_tensor=up_w,

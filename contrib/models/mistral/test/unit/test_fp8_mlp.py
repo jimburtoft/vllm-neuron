@@ -168,3 +168,53 @@ def test_footprint_patch(monkeypatch):
     assert patched(params(False), None) == 1000
     fp8_mlp.patch_nkilib_cte_row_scale_footprint()  # idempotent
     assert tile_info.calc_peak_footprint is patched
+
+
+_ROW_T8 = dict(
+    enabled=True,
+    is_decode=True,
+    T=8,
+    H=5120,
+    I=8192,
+    lnc=2,
+    column_tiling=True,
+    has_norm=True,
+    x_dtype=torch.bfloat16,
+    weight_dtype=torch.float8_e4m3fn,
+    output_dtype=torch.bfloat16,
+)
+
+
+def test_row_t8_switch_default_off(monkeypatch):
+    monkeypatch.delenv("MISTRAL_FP8_MLP_T8_VENDORED", raising=False)
+    assert not fp8_mlp.fp8_mlp_t8_vendored()
+    monkeypatch.setenv("MISTRAL_FP8_MLP_T8_VENDORED", "1")
+    assert fp8_mlp.fp8_mlp_t8_vendored()
+
+
+@pytest.mark.parametrize("T", [1, 2, 4, 8])
+def test_row_t8_guard_accepts_only_the_validated_config(T):
+    assert fp8_mlp.use_vendored_row_t8(**{**_ROW_T8, "T": T})
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"enabled": False},
+        {"is_decode": False},
+        {"T": 3},
+        {"T": 16},
+        {"T": 128},
+        {"H": 4096},
+        {"I": 3584},
+        {"I": 16384},
+        {"lnc": 1},
+        {"column_tiling": False},
+        {"has_norm": False},
+        {"x_dtype": torch.float16},
+        {"weight_dtype": torch.bfloat16},
+        {"output_dtype": torch.float32},
+    ],
+)
+def test_row_t8_guard_rejects_everything_else(change):
+    assert not fp8_mlp.use_vendored_row_t8(**{**_ROW_T8, **change})
