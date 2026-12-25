@@ -20,6 +20,10 @@ cache, no quantization, no packed FP8, no DCP / attention DP, update_cache on, O
 kernel. Every other call goes to stock ``NF.attention_decode`` / ``NF.gen_attention_decode_mask``.
 The batch-vs-context split changes the softmax accumulation order, so the output is
 within BF16 rounding of stock, not bitwise.
+
+The K/V gather table (block table resized 4x, transposed onto partitions, padding spread) is the
+same in every layer, so :func:`build_kernel_block_table` builds it once per decode step and the
+kernel loads it instead of re-deriving it in each of the 40 layers.
 """
 
 from __future__ import annotations
@@ -163,6 +167,44 @@ def gen_decode_mask(pos_ids: torch.Tensor, *, bs: int, q_head: int, s_active: in
     return mask.reshape(s_prior, bs, q_head, s_active)
 
 
+def build_kernel_block_table(block_table: torch.Tensor, *, kv_heads: int, block_len: int, num_cache_blocks: int):
+    """The batch-sharded kernel's K/V gather table, built once per decode step (layer-invariant).
+
+    Reproduces what attention_tkg derives in every layer from the per-head table
+    (``_load_and_reshape_active_blk_table`` + ``_fill_inactive_block_slots_with_spread``) for the
+    guarded geometry: folded batch ``fb = b * kv_heads + h`` (16), resized block 8 (factor 4),
+    one 128-block fold per batch, batch-sharded LNC2 (8 folded batches per core).
+
+    Args:
+        block_table: [B, num_blocks] int32 shared vLLM table, -1 for unused blocks.
+        kv_heads: KV heads of the cache (2).
+        block_len: cache block length (32).
+        num_cache_blocks: cache blocks (dim 0 of the 4D cache).
+
+    Returns:
+        [128, B * kv_heads] uint32; column fb, partition p holds the resized block index of sub-block p.
+    """
+    bs, nblk = block_table.shape
+    rf = block_len // resize_block_len(block_len, bs, BS_Q_HEADS, BS_S_ACTIVE, nblk * block_len, kv_heads)
+    n_sub = nblk * rf
+    assert n_sub == P_MAX, f"one fold per batch expected, got {n_sub} sub-blocks"
+    device = block_table.device
+    bt = block_table.to(torch.int64)
+    h = torch.arange(kv_heads, device=device, dtype=torch.int64).view(1, kv_heads, 1)
+    per_head = torch.where(bt.unsqueeze(1) < 0, bt.unsqueeze(1), bt.unsqueeze(1) * kv_heads + h)  # [B, kv, nblk]
+    folded = per_head.reshape(bs * kv_heads, nblk)
+    r = torch.arange(rf, device=device, dtype=torch.int64).view(1, 1, rf)
+    sub = (folded.unsqueeze(-1) * rf + r).reshape(bs * kv_heads, n_sub)  # [fb, p]; < 0 for unused
+    # Spread fill: inactive slot -> p + (local column % valid columns) * 128 (local = column on its core).
+    bs_per_nc = bs * kv_heads // BS_LNC
+    valid_cols = min(bs_per_nc, num_cache_blocks * kv_heads * rf // P_MAX)
+    p = torch.arange(P_MAX, device=device, dtype=torch.int64).view(1, P_MAX)
+    local_col = (torch.arange(bs * kv_heads, device=device, dtype=torch.int64) % bs_per_nc).view(-1, 1)
+    spread = p + (local_col % valid_cols) * P_MAX
+    sub = torch.where(sub < 0, spread, sub)
+    return sub.transpose(0, 1).contiguous().to(torch.int32).to(torch.uint32)
+
+
 @functools.lru_cache(maxsize=None)
 def _wrapped_attention_block_tkg_bs(lnc: int):
     from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
@@ -188,8 +230,13 @@ def attention_decode(
     softmax_scale: float,
     kv_cache_update_idx: torch.Tensor,
     W_out: torch.Tensor,
+    kernel_block_table: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """The guarded decode attention block (update_cache=True): returns the O-proj partial [B*S, H]."""
+    """The guarded decode attention block (update_cache=True): returns the O-proj partial [B*S, H].
+
+    ``kernel_block_table`` is :func:`build_kernel_block_table` of this step's table (built once
+    per step and shared by all layers); None lets the kernel derive it from the table.
+    """
     from vllm_neuron.functional.attention.attention_decode import _to_kernel_kv_mapping
 
     assert active_blocks_table.dtype == torch.int32
@@ -212,5 +259,6 @@ def attention_decode(
         kv_cache_update_idx=slots,
         W_out=W_out,
         batch_shard_sprior_max=BS_S_CTX,
+        active_blocks_table_u32=kernel_block_table,
     )
     return out[0]

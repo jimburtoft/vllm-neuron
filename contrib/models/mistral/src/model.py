@@ -73,6 +73,8 @@ logger = logging.getLogger(__name__)
 # one mask geometry across layers (true for llama3's single full-attention group;
 # a hybrid/SWA model with per-group block_size/window would need a per-group key).
 _DECODE_MASK_CACHE_KEY = "_cached_decode_mask"
+# MISTRAL_ATTN_TKG_BATCH_SHARD: the layer-invariant K/V gather table, built once per step.
+_DECODE_BS_TABLE_CACHE_KEY = "_cached_decode_bs_block_table"
 
 
 def _validate_dcp_prefill_kv_cache(
@@ -952,6 +954,15 @@ class MistralAttention(nn.Module):
         # block_len stays >= 2).
 
         if batch_shard:
+            kernel_block_table = attn_metadata.get(_DECODE_BS_TABLE_CACHE_KEY)
+            if kernel_block_table is None:
+                kernel_block_table = attn_tkg_bs.build_kernel_block_table(
+                    active_blocks_table,
+                    kv_heads=self.v_cache.shape[1],
+                    block_len=block_size,
+                    num_cache_blocks=self.v_cache.shape[0],
+                )
+                attn_metadata[_DECODE_BS_TABLE_CACHE_KEY] = kernel_block_table
             output = attn_tkg_bs.attention_decode(
                 X=X,
                 X_hidden_dim_actual=self.hidden_size,
@@ -967,6 +978,7 @@ class MistralAttention(nn.Module):
                 softmax_scale=self.scaling / self.k_scale_float,
                 kv_cache_update_idx=slot_mapping.view(B_local, S_decode).to(torch.uint32),
                 W_out=self.o_proj_weight / self.v_scale_float,
+                kernel_block_table=kernel_block_table,
             )
             self.attn_tp_group.all_reduce(output)
             return output

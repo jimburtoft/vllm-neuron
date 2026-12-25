@@ -93,6 +93,7 @@ def attention_tkg(
     max_context_len: nl.NkiTensor | None = None,
     dtype_mode: DtypeMode = DtypeMode.NON_OCP,
     active_mask: nl.NkiTensor | None = None,
+    active_blocks_table_u32: nl.NkiTensor | None = None,
 ) -> tuple[nl.NkiTensor, nl.NkiTensor | None]:
     """Attention specifically optimized for token-gen, where s_active is small (d_head <= 512, and d_head > 128 must be a multiple of 128). s_active <= 7 is the intended range and is not enforced. Can optionally fuse RoPE at the start.
     Please refer to attention_tkg_torch.attention_tkg_torch for an equivalent torch implementation.
@@ -381,6 +382,9 @@ def attention_tkg(
     # This is used to set up the debug tensor shapes.
     _update_atp_for_batch_tile(atp, atp.bs_per_nc, TC, cfg)
     bufs = AttnInternalBuffers()
+    # Mistral vendored copy: a caller-built [p_max, bs * folds] u32 gather table (see
+    # _load_prebuilt_active_blk_table) replaces the per-call resize/transpose of active_blocks_table.
+    bufs.prebuilt_blk_table_u32 = active_blocks_table_u32
 
     # Validate cp_softmax_stats_out when return_cp_softmax_stats is enabled
     if cfg.return_cp_softmax_stats:
@@ -1133,6 +1137,10 @@ class AttnInternalBuffers(nl.NKIObject):
 
     active_blocks_sb_u32: nl.NkiTensor = None
     """Pre-cast uint32 copy of active_blocks_sb for DMA transpose path. Avoids per-fold int32→uint32 cast in hot loop."""
+
+    prebuilt_blk_table_u32: nl.NkiTensor = None
+    """Mistral vendored copy: caller-built uint32 gather table in HBM, [p_max, bs * num_folds_per_batch],
+    the exact contents of active_blocks_sb_u32 for all batches (batch-major, spread-filled per NC)."""
 
     active_blocks_sb_u32_fold_major: nl.NkiTensor = None
     """Fold-major uint32 block-index table [TileConstants.p_max, num_folds * bs] for the QK-swap K-load.
@@ -5795,6 +5803,9 @@ def _load_and_reshape_active_blk_table(
     contiguous only in fold-major order (active_blk_table_sb, before the batch-major reorder).
     """
     TC = TileConstants.get_tile_constants()
+    if bufs.prebuilt_blk_table_u32 is not None:
+        _load_prebuilt_active_blk_table(atp, sbm, bufs, btc, fa_ctx, additionally_emit_fold_major, TC)
+        return
     resize_factor = atp.blk_cache_resize_factor
     n_prgs = atp.sprior_n_prgs
     prg_id = atp.sprior_prg_id
@@ -6066,6 +6077,45 @@ def _load_and_reshape_active_blk_table(
             dbg_src,
             name=f"dbg_active_blocks_table_store_fa{fa_ctx.fa_tile_idx}_bt{btc.batch_tile_idx}",
         )
+
+
+def _load_prebuilt_active_blk_table(
+    atp: AttnTileParams,
+    sbm: SbufManager,
+    bufs: AttnInternalBuffers,
+    btc: BatchTileContext,
+    fa_ctx: FATileContext,
+    additionally_emit_fold_major: bool,
+    TC: TileConstants,
+):
+    """Mistral vendored copy: load this NC's slice of a caller-built u32 gather table.
+
+    The table is layer-invariant, so the caller builds it once per decode step instead of every layer
+    re-deriving it from active_blocks_table (load, x resize_factor iota, PE transpose, batch-major
+    reorder, u32 cast, spread fill). Supported for the batch-sharded, single-FA-tile, DMA-transpose,
+    unswapped path only; the contents must equal bufs.active_blocks_sb_u32 of the stock code.
+    """
+    num_folds = atp.s_prior // (atp.block_len * TC.p_max)
+    kernel_assert(fa_ctx.dynamic_tile_offset_sbuf is None, "prebuilt block table: dynamic FA tiles unsupported")
+    kernel_assert(fa_ctx.tile_offset == 0 and fa_ctx.tile_s_prior == atp.s_prior, "prebuilt block table: one FA tile")
+    kernel_assert(atp.sprior_n_prgs == 1, "prebuilt block table: s_prior must not be sharded")
+    kernel_assert(atp.use_dma_transpose and not atp.use_v_dma_skipping, "prebuilt block table: DMA-transpose path only")
+    kernel_assert(not additionally_emit_fold_major, "prebuilt block table: QK-swap path unsupported")
+    kernel_assert(
+        tuple(bufs.prebuilt_blk_table_u32.shape) == (TC.p_max, atp.bs_full * num_folds),
+        f"prebuilt block table must be [{TC.p_max}, {atp.bs_full * num_folds}], got {bufs.prebuilt_blk_table_u32.shape}",
+    )
+    atp.num_folds_per_batch = num_folds
+    n_cols = atp.bs * num_folds
+    col_start = btc.global_batch_offset * num_folds
+    bufs.active_blocks_sb_u32 = sbm.alloc_stack((TC.p_max, n_cols), dtype=nl.uint32, buffer=nl.sbuf)
+    nisa.dma_copy(
+        dst=bufs.active_blocks_sb_u32,
+        src=bufs.prebuilt_blk_table_u32.slice(1, start=col_start, end=col_start + n_cols),
+        name=f"active_blk_table_prebuilt_load_bt{btc.batch_tile_idx}",
+    )
+    # Only read for its shape on the DMA-transpose path.
+    bufs.active_blocks_sb = bufs.active_blocks_sb_u32
 
 
 ### K-Active Stitching Helper

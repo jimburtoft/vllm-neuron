@@ -176,6 +176,8 @@ def attention_block_tkg(
     adapter_ids: Optional[nl.NkiTensor] = None,  # [BxS, 1] int32
     # -- Mistral vendored copy: batch-shard threshold override (AttnTKGConfig.batch_shard_sprior_max)
     batch_shard_sprior_max: int = 0,
+    # -- Mistral vendored copy: caller-built u32 gather table (attention_tkg active_blocks_table_u32)
+    active_blocks_table_u32: Optional[nl.NkiTensor] = None,
 ):
     """
     Fused Attention Block for Token Generation (TKG).
@@ -1007,6 +1009,7 @@ def attention_block_tkg(
                 dtype_mode=dtype_mode,
                 cp_softmax_stats_out=cp_softmax_stats_out,
                 active_mask=active_mask_folded,
+                active_blocks_table_u32=active_blocks_table_u32,
             )
 
     # ========== Context Parallelism: Output Collectives ==========

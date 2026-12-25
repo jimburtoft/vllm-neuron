@@ -31,11 +31,14 @@ def attention_block_tkg_bs(
     kv_cache_update_idx=None,
     W_out=None,
     batch_shard_sprior_max: int = 0,
+    active_blocks_table_u32=None,
 ):
     """Decode attention block (RMSNorm, QKV, RoPE, block-KV attention, cache update, O-proj).
 
     ``batch_shard_sprior_max`` > 0 makes LNC2 shard the folded batch instead of s_prior for
     curr_sprior <= batch_shard_sprior_max. 0 traces the stock nkilib decisions.
+    ``active_blocks_table_u32`` (optional, batch-sharded path only) is the per-step gather table
+    from ``mistral_neuron.attn_tkg_bs.build_kernel_block_table``.
 
     Returns:
         (output [B*S_tkg, H], K_cache, V_cache); the caches are written in place.
@@ -90,4 +93,5 @@ def attention_block_tkg_bs(
         swa_start_pos_ids=None,
         S_ctx=None,
         batch_shard_sprior_max=batch_shard_sprior_max,
+        active_blocks_table_u32=active_blocks_table_u32,
     )
