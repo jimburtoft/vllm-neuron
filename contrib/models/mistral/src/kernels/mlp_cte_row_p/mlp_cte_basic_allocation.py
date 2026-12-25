@@ -155,7 +155,9 @@ def allocate_src_projection_weights(
 
     # Deepen prefetch only for non-quant: quant configs carry extra row/scale SBUF stacks (and often
     # keep weights resident), leaving no idle SBUF to spend — deepening there OOMs the scale stacks.
-    if mlp_params.quant_params.is_quant():
+    # Vendored (R1): the quant config allocates the allocation depth too (8 slots of [128, 2048] fp8 at
+    # this shape, +8 KiB/partition); the planning count used for T sizing stays at 4, so BxS is unchanged.
+    if False:
         src_proj_ring_count = get_src_proj_weights_ring_buffer_count(constants, tile_info.src_proj_weights_int_dma_tile)
     else:
         src_proj_ring_count = get_src_proj_weights_alloc_ring_buffer_count(
@@ -196,7 +198,9 @@ def allocate_down_projection_weights(
         weights_tensor_size *= dim_size
     # Deepen prefetch only for non-quant (see allocate_src_projection_weights): quant configs have no
     # idle SBUF to spend, so deepening the down ring OOMs their scale stacks.
-    if mlp_params.quant_params.is_quant():
+    # Vendored (R2): allocation depth (8) for the quant config as well; the planning count (T sizing and
+    # the down_proj_reserve in allocate_src_projection_weights) stays at 4.
+    if False:
         down_proj_ring_count = get_down_proj_weights_ring_buffer_count(
             constants, tile_info.down_proj_weights_hidden_dma_tile
         )
