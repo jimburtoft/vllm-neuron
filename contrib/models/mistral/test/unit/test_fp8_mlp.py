@@ -218,3 +218,51 @@ def test_row_t8_guard_accepts_only_the_validated_config(T):
 )
 def test_row_t8_guard_rejects_everything_else(change):
     assert not fp8_mlp.use_vendored_row_t8(**{**_ROW_T8, **change})
+
+
+_CTE_ROW_P = dict(
+    enabled=True,
+    use_cte=True,
+    T=384,
+    H=5120,
+    I=8192,
+    lnc=2,
+    has_norm=False,
+    x_dtype=torch.float8_e4m3fn,
+    weight_dtype=torch.float8_e4m3fn,
+    output_dtype=torch.bfloat16,
+)
+
+
+def test_cte_row_p_switch_default_off(monkeypatch):
+    monkeypatch.delenv("MISTRAL_FP8_MLP_CTE_VENDORED", raising=False)
+    assert not fp8_mlp.fp8_mlp_cte_vendored()
+    monkeypatch.setenv("MISTRAL_FP8_MLP_CTE_VENDORED", "1")
+    assert fp8_mlp.fp8_mlp_cte_vendored()
+
+
+@pytest.mark.parametrize("T", fp8_mlp.ROW_P_TOKENS)
+def test_cte_row_p_guard_accepts_only_the_validated_config(T):
+    assert fp8_mlp.use_vendored_cte_row_p(**{**_CTE_ROW_P, "T": T})
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"enabled": False},
+        {"use_cte": False},
+        {"T": 8},
+        {"T": 385},
+        {"T": 4096},
+        {"H": 4096},
+        {"I": 3584},
+        {"I": 16384},
+        {"lnc": 1},
+        {"has_norm": True},
+        {"x_dtype": torch.bfloat16},
+        {"weight_dtype": torch.bfloat16},
+        {"output_dtype": torch.float32},
+    ],
+)
+def test_cte_row_p_guard_rejects_everything_else(change):
+    assert not fp8_mlp.use_vendored_cte_row_p(**{**_CTE_ROW_P, **change})
