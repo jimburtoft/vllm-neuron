@@ -48,11 +48,13 @@ from .mlp_tkg_constants import (
 
 _DGE_MODE_NONE = 3  # Use STATIC DMA mode
 
-# Gate/up weight ring, pinned to what stock nkilib's calculate_gate_up_tiles picks at this config
-# (HTile 512, I shard 2048, 4 slots), so F1 changes only the epilogue layout.
+# Gate/up weight ring (F3). Stock nkilib picks HTile 512 / I shard 2048 / 4 slots here (8 KB per
+# partition). Measured on trn2 at T=8 with 16..32 down prefetch tiles: 4 slots @ 2048 260.1-260.6 us,
+# 6 @ 2048/HTile 1024 253.4, 4 @ 4096/HTile 1024 240.2-240.4, 6 @ 4096 239.6, 8 @ 4096 237.8-238.1
+# (best), 10 @ 4096 241.6. 8 slots x [128, 4, 4096] fp8 = 128 KB per partition.
 ROW_T8_GATE_UP_HTILE = 512
-ROW_T8_GATE_UP_I_SHARD = 2048
-ROW_T8_GATE_UP_NUM_W_TILES = 4
+ROW_T8_GATE_UP_I_SHARD = 4096
+ROW_T8_GATE_UP_NUM_W_TILES = 8
 # F2 prefetch issue point: 0 = after the epilogue sendrecv; 1 = before the last up I shard's matmuls.
 ROW_T8_DOWN_PREFETCH_EARLY = 0
 
