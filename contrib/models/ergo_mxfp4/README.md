@@ -66,6 +66,8 @@ Trn2 has no MX matmul, so the weights are dequantized in SBUF and multiplied as 
   either an fp32 or an H-split bf16 output.
 - `mx_moe_blocks_hs_bf16`: token-grouped expert blocks (prefill).
 - `mx_moe_pairs_hs_f32`: pair-tile decode (cross-expert accumulation in SBUF).
+- `mx_moe_pairs_gd_hs_f32` / `mx_moe_blocks_fp8_hs_bf16` (opt-in, `ERGO_DOWN_FP8=1`): ReLU^2 row skip in the down
+  projection, see below.
 
 The instruction is emitted the way `nki.experimental.dequantize` (nki 0.7 / 0.8) emits it: an inline-asm
 TensorDequantize on GpSimd. **`nki.experimental` is not a stable API**; this was verified on hardware with nki
@@ -199,6 +201,35 @@ vllm serve /nvme/ergo-mx ... --kv-cache-dtype fp8 --max-model-len 2048 --max-num
 71 / 143 / 219. DSpark helps most at low concurrency. At 32 concurrent it gains little over 16, and plain decode on
 the fixed-length benchmark above reaches 296 tok/s at 32 and 620 tok/s at 126 concurrent: for throughput at high
 concurrency, serve without speculative decoding.
+
+### ReLU^2 row skip in the down projection (`ERGO_DOWN_FP8=1`, opt-in)
+
+Ergo's experts apply ReLU^2 before the down projection, so most of its inputs are exactly zero. Measured on chat
+decode (`tools/relu2_sparsity.py`, all 63 MoE layers): 88.8 % zeros, and per expert and TP rank the union of
+nonzero channels over its routes is 11 % of the rows at batch 1, 15 % at 16, 29 % at 126. The idea follows the
+vLLM GPU work on Ergo's activation sparsity (vLLM blog, 2026-12-22).
+
+- Down weights are loaded as float8_e5m2 rows with one power-of-two scale per expert (`repack_down_fp8`; exact
+  for every expert of the release: an MXFP4 value has at most 2 significant bits).
+- Decode (`mx_moe_pairs_gd_hs_f32`): per expert, column sums of h give the active channels
+  (`nonzero_with_count`); 128-row passes gather only those rows of W (and of h^T) with indirect DMA. The pass
+  count is equalized across the two LNC programs (`nki.lnc.core_barrier`): the programs of one core must take the
+  same runtime control flow.
+- Prefill (`mx_moe_blocks_fp8_hs_bf16`): the same fp8 rows, dense.
+- Cost: +2.95 GiB/rank of weights (14.66 vs 11.71 GiB used before KV), so the 126-concurrent / 32768-block
+  throughput config does not fit. It is a mode for up to ~32 concurrent requests.
+
+FP8 KV, 12288 blocks, `--max-num-seqs 32` (same instance as the tables above):
+
+| concurrent | 1 | 2 | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|---|
+| decode step, default (ms) | 29.8 | | 47.3 | 60.8 | 83.7 | 97.2 |
+| decode step, `ERGO_DOWN_FP8=1` (ms) | 31.0 | | 44.6 | 56.7 | **69.9** | 94.8 |
+| 128/512 tok/s, default | 33.2 | 43.3 | 81.8 | 125.5 | 178.0 | 295.6 |
+| 128/512 tok/s, `ERGO_DOWN_FP8=1` | 31.8 | 46.2 | 87.1 | 133.8 | **209.3** | 306.2 |
+
+Accuracy (HF teacher-forced, 8 prompts x 60 tokens): 467 / 480 at batch 1, 461 / 480 with 32 concurrent
+(default: 453 / 480 and 462 / 480).
 
 ## Compatibility
 
