@@ -50,8 +50,22 @@ _FP8_MAX = 240.0
 _SCALE_EPS = 1e-12
 _I_CHUNK = 512  # gate/up moving free size (one fp32 PSUM bank)
 _H_CHUNK = 512  # down moving free size (one fp32 PSUM bank)
+# MUSE_GLIMMER_MLP_DR_DGE: "hwdge" puts the weight / scale DMAs on hardware DGE (the default leaves them on
+# GpSimd software DGE, qGpSimdDynamic, which sets the DMA rate of this weight-streaming kernel).
+_DGE = None
+if (
+    __import__("os").environ.get("MUSE_GLIMMER_MLP_DR_DGE", "").strip().lower()
+    == "hwdge"
+):
+    _DGE = nisa.dge_mode.hwdge
+_DGE_KW = {} if _DGE is None else {"dge_mode": _DGE}
 _WRING = 16  # gate/up weight ring depth (H-pair slices)
 _DRING = 4  # down weight ring depth (H chunks)
+# MUSE_GLIMMER_MLP_DR_DOWN_DMA=<cols>: load the down weights in DMA chunks of <cols> H columns (a multiple of 512 that
+# divides H/2, or H/2 itself) into a 2-deep ring; the 512-column matmuls run over sub-slices of the loaded chunk.
+# Longer contiguous runs per partition (cols bytes) -> fewer, larger DMA descriptors. 0 (default) = one DMA per
+# 512-column matmul chunk.
+_DOWN_DMA = int(__import__("os").environ.get("MUSE_GLIMMER_MLP_DR_DOWN_DMA", "0") or 0)
 # "pad": zero-pad the down K slices to an even count -> all double_row.
 # "plain": double_row on full slice pairs, plain matmul for leftover slices.
 _DOWN_TAIL_MODE = "pad"
@@ -158,6 +172,7 @@ def mlp_tkg_row_dr(
         nisa.dma_copy(
             dst=w_ring[s][0:H0, 0:2, 0:I_local],
             src=gate_w.ap(pattern=gw_pat, offset=s * 2 * H0 * I + i_start),
+            **_DGE_KW,
         )
 
     # ---------------- hidden: load, per-token fp8 quant, transpose ----------------
@@ -201,34 +216,47 @@ def mlp_tkg_row_dr(
     # ---------------- down weight ring (allocated now, prefetched during up) ----------------
     # chunk order: the OTHER core's H half first (it is sent), then my own half.
     Hh = H // 2
-    chunks = []  # (hb, h_sz, is_own)
+    # DMA chunks (dchunks): (hb, width); matmul chunks (chunks): (hb, h_sz, is_own, dma_idx, col_in_dma)
+    DW = _DOWN_DMA if _DOWN_DMA > 0 else _H_CHUNK
+    ring_n = (
+        int(__import__("os").environ.get("MUSE_GLIMMER_MLP_DR_DOWN_RING", "2") or 2)
+        if _DOWN_DMA > 0
+        else _DRING
+    )
+    dchunks = []
+    chunks = []
     for half in (other, prg_id):
-        for hb in range(half * Hh, (half + 1) * Hh, _H_CHUNK):
-            chunks.append((hb, min(_H_CHUNK, (half + 1) * Hh - hb), half == prg_id))
+        for db in range(half * Hh, (half + 1) * Hh, DW):
+            dw_w = min(DW, (half + 1) * Hh - db)
+            di = len(dchunks)
+            dchunks.append((db, dw_w))
+            for hb in range(db, db + dw_w, _H_CHUNK):
+                chunks.append((hb, min(_H_CHUNK, db + dw_w - hb), half == prg_id, di, hb - db))
     n_chunks = len(chunks)
+    n_dchunks = len(dchunks)
     d_ring = []
-    for _d in range(_DRING):
+    for _d in range(ring_n):
         d_ring.append(
-            nl.ndarray((_P_MAX, n_sl_pad, _H_CHUNK), dtype=down_w.dtype, buffer=nl.sbuf)
+            nl.ndarray((_P_MAX, n_sl_pad, DW), dtype=down_w.dtype, buffer=nl.sbuf)
         )
     if _DOWN_TAIL_MODE == "pad":
         # zero the padded K rows once; the per-chunk DMAs never touch them
-        for d in range(_DRING):
+        for d in range(ring_n):
             if k_tail > 0:
                 nisa.memset(
-                    dst=d_ring[d][k_tail:_P_MAX, n_full : n_full + 1, 0:_H_CHUNK],
+                    dst=d_ring[d][k_tail:_P_MAX, n_full : n_full + 1, 0:DW],
                     value=0.0,
                 )
             if n_sl_pad > n_sl:
                 nisa.memset(
-                    dst=d_ring[d][0:_P_MAX, n_sl:n_sl_pad, 0:_H_CHUNK], value=0.0
+                    dst=d_ring[d][0:_P_MAX, n_sl:n_sl_pad, 0:DW], value=0.0
                 )
 
-    DLEAD = _DRING - 1
+    DLEAD = ring_n - 1
 
     def _load_down_chunk(c):
-        hb, h_sz, _own = chunks[c]
-        dw = d_ring[c % _DRING]
+        hb, h_sz = dchunks[c]
+        dw = d_ring[c % ring_n]
         if n_full > 0:
             nisa.dma_copy(
                 dst=dw[0:_P_MAX, 0:n_full, 0:h_sz],
@@ -236,6 +264,7 @@ def mlp_tkg_row_dr(
                     pattern=[[H, _P_MAX], [_P_MAX * H, n_full], [1, h_sz]],
                     offset=i_start * H + hb,
                 ),
+                **_DGE_KW,
             )
         if k_tail > 0:
             nisa.dma_copy(
@@ -244,6 +273,7 @@ def mlp_tkg_row_dr(
                     pattern=[[H, k_tail], [H, 1], [1, h_sz]],
                     offset=(i_start + n_full * _P_MAX) * H + hb,
                 ),
+                **_DGE_KW,
             )
 
     # ---------------- gate / up projections ----------------
@@ -257,9 +287,10 @@ def mlp_tkg_row_dr(
                 nisa.dma_copy(
                     dst=w_ring[s][0:H0, 0:2, 0:I_local],
                     src=w_tensor.ap(pattern=gw_pat, offset=s * 2 * H0 * I + i_start),
+                    **_DGE_KW,
                 )
             # down weights stream behind the up weights
-            for c in range(min(DLEAD, n_chunks)):
+            for c in range(min(DLEAD, n_dchunks)):
                 _load_down_chunk(c)
         # one PSUM tile (bank) per I chunk: each is its own accumulation group
         ps = []
@@ -272,6 +303,7 @@ def mlp_tkg_row_dr(
                 nisa.dma_copy(
                     dst=w_ring[nxt % _WRING][0:H0, 0:2, 0:I_local],
                     src=w_tensor.ap(pattern=gw_pat, offset=nxt * 2 * H0 * I + i_start),
+                    **_DGE_KW,
                 )
             for ic in range(n_ic):
                 ic0 = ic * _I_CHUNK
@@ -381,11 +413,12 @@ def mlp_tkg_row_dr(
     send_buf = nl.ndarray((_P_MAX, Hh), dtype=nl.float32, buffer=nl.sbuf)
     recv_buf = nl.ndarray((_P_MAX, Hh), dtype=nl.float32, buffer=nl.sbuf)
     for c in range(n_chunks):
-        hb, h_sz, own = chunks[c]
-        nxt = c + DLEAD
-        if nxt < n_chunks:
-            _load_down_chunk(nxt)
-        dw = d_ring[c % _DRING]
+        hb, h_sz, own, di, col0 = chunks[c]
+        if col0 == 0:
+            nxt = di + DLEAD
+            if nxt < n_dchunks:
+                _load_down_chunk(nxt)
+        dw = d_ring[di % ring_n].slice(dim=2, start=col0, end=col0 + h_sz)
         dsc = nl.ndarray((_P_MAX, _H_CHUNK), dtype=nl.float32, buffer=nl.sbuf)
         nisa.dma_copy(
             dst=dsc[0:Tp, 0:h_sz],
