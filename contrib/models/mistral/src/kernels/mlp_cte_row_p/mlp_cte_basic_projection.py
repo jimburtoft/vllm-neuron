@@ -315,6 +315,9 @@ def _perform_doublerow_down_projection(
                     pattern=in_load_pattern, offset=in_load_offset, dtype=constants.down_proj_quant_data_type
                 ),
                 dst=weights_sbuf_view.ap(pattern=out_load_pattern, offset=0, dtype=constants.down_proj_quant_data_type),
+                # Vendored (R3): hardware DGE like the gate/up and scale loads; stock leaves the mode unset and
+                # the compiler generates these descriptors in software on GpSimd.
+                dge_mode=nisa.dge_mode.hwdge,
             )
 
             for bxs_subtile in TiledRange(current_bxs_tile, BXS_SUBTILE_SIZE):
