@@ -46,6 +46,7 @@ def perform_down_projection(
     source_dequant_scales_sbuf_list: list[nl.NkiTensor] | None,
     output_tile_sbuf_list: list[nl.NkiTensor],
     sbm: SbufManager,
+    tail: dict | None = None,
 ):
     """
     Perform down projection [BxS, I] -> [BxS, H] with optional dequantization.
@@ -80,8 +81,10 @@ def perform_down_projection(
             source_dequant_scales_sbuf_list,
             output_tile_sbuf_list,
             sbm,
+            tail,
         )
     else:
+        kernel_assert(tail == None, "the overlapped I-shard tail is ROW/STATIC only")
         _perform_standard_down_projection(
             mlp_params,
             tile_info,
@@ -216,9 +219,15 @@ def _perform_doublerow_down_projection(
     source_row_scales_sbuf_list: list[nl.NkiTensor] | None,
     output_tile_sbuf_list: list[nl.NkiTensor],
     sbm: SbufManager,
+    tail: dict | None = None,
 ):
     """
     Perform quantized (ROW/STATIC) down projection with double-row matmul optimization.
+
+    Vendored (R6): with ``tail`` (I-sharded, 2 programs), the stock hidden DMA tiles run in mirrored
+    order on the two cores (each computes the other's half first). After each tile's eviction its peer
+    part is exchanged (sendrecv) and its own part is added to the received partial and stored, so only
+    the last tile's exchange + add + store follows the last matmul.
 
     Uses fp8 inputs with double-row perf mode where possible, applying dequantization
     scales (weight row scales and/or static scales) after accumulation.
@@ -240,13 +249,20 @@ def _perform_doublerow_down_projection(
     bxs_tiles = TiledRange(tensor_bxs_size, bxs_dim_tile.tile_size)
     current_bxs_tile = bxs_tiles[indices.bxs_tile_idx]
 
-    hidden_dma_tiles = TiledRange(mlp_params.hidden_size, H_DMA_TILE_SIZE)
+    if tail == None:
+        hidden_dma_tiles = TiledRange(mlp_params.hidden_size, H_DMA_TILE_SIZE)
+    else:
+        hidden_dma_tiles = _tail_ordered_hidden_dma_tiles(mlp_params, constants, indices, H_DMA_TILE_SIZE)
+        tail["dma_tile_size"] = H_DMA_TILE_SIZE
+        TILES_PER_HALF = 0  # unused by the mirrored tail
+        HALF_H = mlp_params.hidden_size // 2
 
     int_doublerow_tiles = TiledRange(mlp_params.intermediate_size, 2 * I_TILE_SIZE)
 
     if mlp_params.quant_params.is_quant_row():
         scales_shape, scales_dtype = get_down_weights_row_scales_tensor_info(hidden_dma_dim_tile)
-        scales_buffer_count = get_down_proj_weights_row_scales_ring_buffer_count(constants, hidden_dma_dim_tile)
+        # Vendored (R5/R6): one buffer per hidden DMA tile (6 with the H/2 split of the overlapped tail).
+        scales_buffer_count = len(hidden_dma_tiles)
         weight_row_scales_sbuf_list = []
         for scales_buffer_idx in range(scales_buffer_count):
             weight_row_scales_sbuf = sbm.alloc_stack(
@@ -396,6 +412,109 @@ def _perform_doublerow_down_projection(
                             )
                         else:
                             kernel_assert(False, "Unrecognized quantization type")
+
+        if tail != None:
+            _tail_step(
+                mlp_params, constants, indices, current_bxs_tile, BXS_SUBTILE_SIZE, hidden_dma_tile,
+                hidden_dma_tile.index < TILES_PER_HALF, HALF_H, output_tile_sbuf_list, tail,
+            )
+
+
+def _tail_ordered_hidden_dma_tiles(
+    mlp_params: MLPParameters,
+    constants: MLPCTEConstants,
+    indices: MlpBxsIndices,
+    dma_tile_size: int,
+    program_id: int | None = None,
+) -> list:
+    """Stock hidden DMA tiles in mirrored order on the two cores (vendored R6).
+
+    Program 0 keeps H[0, H/2) and runs the tiles high to low; program 1 keeps H[H/2, H) and runs them low
+    to high, so each core computes the other core's half first (when the stock tiling is not
+    mirror-symmetric, each half is tiled alike and the other core's half runs first). ``index`` is the processing position (it
+    keys the weight ring, the scale buffers and the PSUM names).
+    """
+    kernel_assert(constants.total_programs == 2, "the overlapped I-shard tail needs 2 programs")
+    kernel_assert(mlp_params.hidden_size % 2 == 0, "H must be even")
+    pid = indices.program_id if program_id == None else program_id
+    half = mlp_params.hidden_size // 2
+    stock = TiledRange(mlp_params.hidden_size, dma_tile_size)
+    n = len(stock)
+    # Equal-size stock tiles are mirror-symmetric; a smaller trailing tile is not (n > 1).
+    mirror_symmetric = (mlp_params.hidden_size % dma_tile_size == 0) or n == 1
+    tiles = []
+    if mirror_symmetric:
+        for j in range(n):
+            t = stock[n - 1 - j] if pid == 0 else stock[j]
+            tiles.append(TiledRangeIterator(t.size, j, t.start_offset, t.end_offset))
+    else:
+        # Stock tiles not mirror-symmetric (e.g. 2048/2048/1024 at one BxS subtile): tile each half the
+        # same way and run the other core's half first.
+        for base in ((1 - pid) * half, pid * half):
+            for t in TiledRange(half, dma_tile_size):
+                tiles.append(TiledRangeIterator(t.size, len(tiles), base + t.start_offset, base + t.end_offset))
+    return tiles
+
+
+def _tail_step(
+    mlp_params: MLPParameters,
+    constants: MLPCTEConstants,
+    indices: MlpBxsIndices,
+    current_bxs_tile: TiledRangeIterator,
+    bxs_subtile_size: int,
+    hidden_dma_tile: TiledRangeIterator,
+    is_peer_tile: bool,
+    half_h: int,
+    output_tile_sbuf_list: list[nl.NkiTensor],
+    tail: dict,
+):
+    """After tile j's eviction: exchange peer parts, then add + store this core's part (vendored R6).
+
+    At position j this core sends (its tile j) & (peer half) and receives (the other core's tile j) & (own
+    half); by the mirrored order both have the same size, so both cores issue the same sendrecv sequence.
+    The own part of tile j was sent by the other core at the same or an earlier position.
+    """
+    PIPE_ID_INT_SHARD_COLLECT_RESULTS = 1
+    pid = indices.program_id
+    other = 1 - pid
+    recv_sbuf_list = tail["recv_sbuf_list"]
+    output_tensor_hbm = tail["output_tensor_hbm"]
+    H = mlp_params.hidden_size
+    S = output_tensor_hbm.shape[1]
+    own_lo, own_hi = pid * half_h, (pid + 1) * half_h
+    peer_lo, peer_hi = other * half_h, (other + 1) * half_h
+    other_tile = _tail_ordered_hidden_dma_tiles(
+        mlp_params, constants, indices, tail["dma_tile_size"], program_id=other
+    )[hidden_dma_tile.index]
+    s_lo, s_hi = max(hidden_dma_tile.start_offset, peer_lo), min(hidden_dma_tile.end_offset, peer_hi)
+    r_lo, r_hi = max(other_tile.start_offset, own_lo), min(other_tile.end_offset, own_hi)
+    s_hi, r_hi = max(s_hi, s_lo), max(r_hi, r_lo)  # empty overlap -> zero width
+    kernel_assert(s_hi - s_lo == r_hi - r_lo, "mirrored exchange must be symmetric")
+    o_lo, o_hi = max(hidden_dma_tile.start_offset, own_lo), min(hidden_dma_tile.end_offset, own_hi)
+    for bxs_subtile in TiledRange(current_bxs_tile, bxs_subtile_size):
+        out = output_tile_sbuf_list[bxs_subtile.index]
+        recv = recv_sbuf_list[bxs_subtile.index]
+        if s_hi > s_lo:
+            nisa.sendrecv(
+                send_to_rank=other,
+                recv_from_rank=other,
+                src=out[: bxs_subtile.size, nl.ds(s_lo, s_hi - s_lo)],
+                dst=recv[: bxs_subtile.size, nl.ds(r_lo - own_lo, r_hi - r_lo)],
+                pipe_id=PIPE_ID_INT_SHARD_COLLECT_RESULTS,
+            )
+        if o_hi > o_lo:
+            own = out[: bxs_subtile.size, nl.ds(o_lo, o_hi - o_lo)]
+            nisa.tensor_tensor(
+                dst=own,
+                data1=own,
+                data2=recv[: bxs_subtile.size, nl.ds(o_lo - own_lo, o_hi - o_lo)],
+                op=nl.add,
+            )
+            output_offset = indices.batch_idx * H * S + bxs_subtile.start_offset * H + o_lo
+            nisa.dma_copy(
+                dst=output_tensor_hbm.ap([[H, bxs_subtile.size], [1, o_hi - o_lo]], offset=output_offset),
+                src=own,
+            )
 
 
 def sync_down_proj_results_across_int_dim(

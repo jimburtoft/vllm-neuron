@@ -506,6 +506,23 @@ def _mlp_cte_single_shard(
                 intermediate_dequant_scales_sbuf_list = None
                 intermediate_tensor_sbuf_list = src_proj_res_sbuf_list
 
+            # Vendored (R6): the peer's partial sums arrive during the down projection, so the receive
+            # buffers (stock: allocated after it, same size) are allocated before the down weight ring.
+            overlap_tail = constants.sharded_dim == ShardedDim.INTERMEDIATE and mlp_params.quant_params.is_quant()
+            tail = None
+            if overlap_tail:
+                recv_sbuf_list = []
+                for bxs_subtile_idx in range(tile_info.bxs_dim_tile.subtile_dim_info.tile_count):
+                    recv_sbuf_list.append(
+                        sbm.alloc_heap(
+                            (tile_info.bxs_dim_tile.subtile_dim_info.tile_size, mlp_params.hidden_size // 2),
+                            dtype=constants.compute_data_type,
+                            buffer=nl.sbuf,
+                            name=indices.get_tensor_name("other_core_result_tensor_sbuf", f"subbxs{bxs_subtile_idx}"),
+                        )
+                    )
+                tail = {"recv_sbuf_list": recv_sbuf_list, "output_tensor_hbm": output_tensor_hbm}
+
             down_proj_weights_sbuf_list = []
             allocate_down_projection_weights(
                 mlp_params,
@@ -543,6 +560,7 @@ def _mlp_cte_single_shard(
                 intermediate_dequant_scales_sbuf_list,
                 output_tile_sbuf_list,
                 sbm,
+                tail,
             )
 
             # LoRA down delta (intermediate @ down_A) @ down_B, added before the cross-shard sync so
@@ -559,6 +577,9 @@ def _mlp_cte_single_shard(
 
             for weight_buffer_idx in range(len(down_proj_weights_sbuf_list)):
                 sbm.pop_heap()
+            if overlap_tail:
+                for bxs_subtile_idx in range(tile_info.bxs_dim_tile.subtile_dim_info.tile_count):
+                    sbm.pop_heap()  # other_core_result_tensor_sbuf
             if mlp_params.quant_params.is_quant():
                 for bxs_subtile_idx in range(tile_info.bxs_dim_tile.subtile_dim_info.tile_count):
                     sbm.pop_heap()  # intermediate_tensor_sbuf
@@ -569,7 +590,9 @@ def _mlp_cte_single_shard(
             if not mlp_params.quant_params.is_quant():
                 sbm.close_scope()  # intermediate_alive (free src_proj_res_sbuf)
 
-            if constants.sharded_dim == ShardedDim.INTERMEDIATE:
+            if overlap_tail:
+                pass  # exchanged, added and stored per hidden DMA tile inside perform_down_projection
+            elif constants.sharded_dim == ShardedDim.INTERMEDIATE:
                 sync_down_proj_results_across_int_dim(
                     mlp_params,
                     tile_info,
