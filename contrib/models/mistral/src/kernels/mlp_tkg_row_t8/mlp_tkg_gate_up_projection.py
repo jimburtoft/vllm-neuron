@@ -278,9 +278,17 @@ def run_gate_up_projection_ipart(
         )
         for k in range(tiles.num_allocated_w_tile)
     ]
+    # The ring must not overlap the heap scratch the fused RMSNorm used and freed: a ring slot over
+    # that range has a WAR dependency on the norm, so its DMA cannot be issued before the norm runs.
+    norm_heap_low_water = sbm.upper_bound - sbm.max_heap_usage
+    kernel_assert(
+        sbm.get_stack_curr_addr() <= norm_heap_low_water,
+        f"row_t8: gate/up ring top {sbm.get_stack_curr_addr()} overlaps the norm scratch (>= {norm_heap_low_water})",
+    )
     sbm.logger.info(
         f"[row_t8] gate/up scope stack top={sbm.get_stack_curr_addr()} B/partition "
-        f"(HTile={tiles.HTile}, I_shard={tiles.I_shard_size}, ring={tiles.num_allocated_w_tile})"
+        f"(HTile={tiles.HTile}, I_shard={tiles.I_shard_size}, ring={tiles.num_allocated_w_tile}), "
+        f"norm heap low-water={norm_heap_low_water} B"
     )
 
     h_offset = dims.H1_offset * H0

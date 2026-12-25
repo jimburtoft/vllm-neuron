@@ -53,8 +53,9 @@ from nkilib.core.mlp.mlp_tkg.mlp_tkg_utils import (
 
 
 # Upper bound on down-weight tiles prefetched during gate/up (each [128, H_per_shard] fp8). 32 was best with
-# the 4-slot ring (F2); 16 is best with the 8-slot ring (F3, 238 us vs 239.7 us at 8).
-ROW_T8_DOWN_PREFETCH_MAX = 16
+# the 4-slot ring (F2); 16 was best with the 8-slot ring (F3, 238 us vs 239.7 us at 8). 15 keeps the ring
+# below the fused RMSNorm heap scratch (asserted in the gate/up scope); 15 vs 16 is neutral stand-alone.
+ROW_T8_DOWN_PREFETCH_MAX = 15
 
 
 def _mlp_tkg_impl(
