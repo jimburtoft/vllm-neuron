@@ -12,13 +12,26 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Gate and Up projection sub-kernels for MLP TKG with column tiling and LHS/RHS swap modes."""
+"""Gate/Up projection for the vendored FP8 ROW decode MLP (column tiling), I-on-partition epilogue.
+
+Vendored from nkilib ``mlp_tkg_gate_up_projection`` (nki 0.8.0) and changed (F1):
+
+- The matmuls are the stock column-tiling form: stationary hidden [128, 32] (T zero-padded to
+  the 32-column tile), moving fp8 weight [128, 512], fp32 PSUM accumulation over H.
+- Each PSUM bank [4 column tiles x 32 rows, 512 I] is copied to SBUF in fp32 once, PE-transposed
+  (bit-exact on NeuronCore-v3+) to [128 I, 4 x 32], and the 4 column-tile partial sums are reduced
+  on VectorE into an I-on-partition fp32 accumulator [I0=128, I/128, T].
+- Dequant (one ROW scale per partition and I/128 column), the LNC sendrecv + add, SiLU and gate*up
+  run on that layout with 128 lanes, and the product is written as bf16 straight into the
+  down-projection input [I0, I/128, T]: the stock final PE transpose is gone.
+- The fp32 epilogue buffers shrink from 2 x [T, 2I] fp32 (128 KB per partition at I=8192) to
+  2 x [128, 2, I/128, T] fp32 (8 KB per partition at T=8).
+"""
 
 import nki.isa as nisa
 import nki.language as nl
 
-from nkilib.core.utils.allocator import SbufManager
-from nkilib.core.utils.interleave_copy import interleave_copy
+from nkilib.core.utils.allocator import SbufManager, sizeinbytes
 from nkilib.core.utils.kernel_assert import kernel_assert
 from nkilib.core.utils.kernel_helpers import div_ceil, get_nl_act_fn_from_type, resolve_fp8_e4m3_dtype
 from nkilib.core.utils.tiled_range import TiledRange
@@ -27,502 +40,268 @@ from nkilib.core.mlp.mlp_parameters import (
     mlpp_has_gate_projection_bias,
     mlpp_has_up_projection_bias,
 )
+from nkilib.core.mlp.mlp_tkg.mlp_tkg_utils import _load_transposed_tile
 from .mlp_tkg_constants import (
-    MLPTKGConstants,
     MLPTKGConstantsDimensionSizes,
     MLPTKGConstantsGateUpTileCounts,
 )
-from nkilib.core.mlp.mlp_tkg.mlp_tkg_gate_up_projection_lhs_rhs_swap import (
-    run_gate_up_projection_lhs_rhs_swap,
-)
-from nkilib.core.mlp.mlp_tkg.mlp_tkg_utils import (
-    _clamp_lower_upper_limit,
-    adaptive_dge_mode,
-    prepare_gate_up_bias_and_scale,
-)
 
-_DGE_MODE_UNKNOWN = 0  # Compiler decides best DMA mode internally
 _DGE_MODE_NONE = 3  # Use STATIC DMA mode
 
+# Gate/up weight ring, pinned to what stock nkilib's calculate_gate_up_tiles picks at this config
+# (HTile 512, I shard 2048, 4 slots), so F1 changes only the epilogue layout.
+ROW_T8_GATE_UP_HTILE = 512
+ROW_T8_GATE_UP_I_SHARD = 2048
+ROW_T8_GATE_UP_NUM_W_TILES = 4
 
-def gate_up_projection(
-    hidden: nl.NkiTensor,
+
+def row_t8_gate_up_tiles(dims: MLPTKGConstantsDimensionSizes, sbm: SbufManager, w_dtype) -> MLPTKGConstantsGateUpTileCounts:
+    """Fixed gate/up tiling for this config, with stock's ring bookkeeping (last_accessed_addr)."""
+    HTile = min(dims.H_per_shard, ROW_T8_GATE_UP_HTILE)
+    I_shard = min(dims.I, ROW_T8_GATE_UP_I_SHARD)
+    w_tile_sz = I_shard * (HTile // dims._pmax) * sizeinbytes(w_dtype)
+    num_required_w_tile = div_ceil(dims.H_per_shard, HTile)
+    num_allocated_w_tile = ROW_T8_GATE_UP_NUM_W_TILES
+    w_mod = num_required_w_tile % num_allocated_w_tile
+    last_gate_idx = num_allocated_w_tile if w_mod == 0 else w_mod
+    return MLPTKGConstantsGateUpTileCounts(
+        HTile=HTile,
+        num_allocated_w_tile=num_allocated_w_tile,
+        last_accessed_addr=sbm.get_stack_curr_addr() + w_tile_sz * last_gate_idx,
+        up_psum_base_bank=div_ceil(I_shard, dims._psum_fmax),
+        I_shard_size=I_shard,
+    )
+
+
+def gate_up_projection_ipart(
+    hidden_pad: nl.NkiTensor,
     weight: nl.NkiTensor,
-    bias: nl.NkiTensor,
-    dequant_scale: nl.NkiTensor,
-    output_tile: nl.NkiTensor,
+    acc: nl.NkiTensor,
     weight_tiles: list[nl.NkiTensor],
-    bias_tile: nl.NkiTensor,
-    dequant_tile: nl.NkiTensor,
+    stage_tiles: list[nl.NkiTensor],
     dims: MLPTKGConstantsDimensionSizes,
     tiles: MLPTKGConstantsGateUpTileCounts,
-    params: MLPParameters,
     op_name: str,
     sbm: SbufManager,
+    copy_index: int,
 ):
-    """
-    Performs a single Gate or Up projection shard on the H.
-
-    All inputs are pre-sharded NkiTensor instances — callers handle LNC/shard slicing.
-
-    Computes: Hidden[H, T] @ Weight[H, I] + Optional(Bias[1, I]) → [T, I]
-    - Hidden is the stationary tensor, Weight is the moving tensor.
-
-    Tiled computation:
-    H/128 * [ I/512 * (Hidden[128, T] @ Weight[128, 512]) ]
-
-    Tile Load:
-    Weight tiles are loaded [HTile, I] at a time for efficient memory access:
-    H/HTile * [ HTile/128 * [ I/512 * (Hidden[128, T] @ Weight[128, 512]) ] ]
-
-    Column Tiling Optimization:
-    For small T, column tiling improves performance by fully utilizing PE engine space.
-    E.g., if T=32, the hidden tile [128, 32] leaves unused 32:128 column space in PE engine.
-
-    After Column Tiling:
-    ---------------------------
-    | col_tile_1 | col_tile_2 | col_tile_3 | col_tile_4 |
-    | 32 columns | 32 columns | 32 columns | 32 columns |
-    ---------------------------
-    - `column_tiling_dim` = [32, 64, 128], chosen based on T.
-    - `column_tiling_factor` = 128 / column_tiling_dim, with a maximum factor of 4 → up to 4× speedup.
-    - `column_tile` = HTile / column_tiling_factor
-    H/HTile * HTile/column_tiling_factor(parallel execution) * column_tile/128 * [ I/512 * (Hidden[128, T] @ Weight[128, 512]) ]
-
-    Key Points:
-    -----------
-    - Intermediate projection tensors are always fp32 for better numerical accuracy
-    - Bias is applied on one core only to avoid double-counting (sharding along H)
-    - Matrix multiplication is tiled along H and I
-    - Column tiling improves PE utilization for small T
+    """One gate or up projection over one I shard, accumulated as [I0, I_shard/I0, T] fp32 (no dequant).
 
     Args:
-        hidden (NkiTensor): [H0, T, H1_shard] — pre-sharded hidden activations
-        weight (NkiTensor): [H_per_shard, I_shard] — pre-sharded weight matrix
-        bias (NkiTensor): [1, I_shard] or None — pre-sharded bias
-        dequant_scale (NkiTensor): [T, I_shard] or static scale — dequantization scale
-        output_tile (NkiTensor): [T, I_shard] — pre-sharded output buffer in SBUF
-
-    Returns:
-        Output tensor with shape [T, I_shard]
+        hidden_pad: [H0, H1_shard, CT] bf16, T zero-padded to CT = column_tiling_dim.
+        weight: [H_per_shard, I_shard] fp8 HBM view (this core's H half).
+        acc: [I0, I_shard/I0, T] fp32 SBUF destination.
+        stage_tiles: fp32 SBUF [128, 512] PSUM-drain buffers, used round-robin.
+        copy_index: running counter that alternates the PSUM drain between Scalar and Vector.
     """
-
-    # ---------- Configuration and Dimension Setup ----------
     H0 = dims.H0
     T = dims.T
+    CT = dims.column_tiling_dim
+    CF = dims.column_tiling_factor
     H = dims.H_per_shard
     I = weight.shape[1]
     H1_shard = H // H0
     num_allocated_w_tile = tiles.num_allocated_w_tile
     is_up_proj = "up" in op_name
-
-    # Determine hidden layout: [H0, H1_shard, T] or [H0, T, H1_shard]
-    hidden_h1_dim = dims.hidden_layout.get_h1_dim()
-
-    # Sanity checks for sharding
+    kernel_assert(I <= dims.max_I_shard_size, f"{op_name}: I shard {I} > {dims.max_I_shard_size}")
+    kernel_assert(I % dims._psum_fmax == 0, f"{op_name}: I shard {I} must be a multiple of {dims._psum_fmax}")
+    kernel_assert(CT * CF == dims._pmax, "column tiling must cover the 128 PSUM partitions")
     kernel_assert(
-        I <= dims.max_I_shard_size,
-        f"{op_name}_projection supports I <= {dims.max_I_shard_size}",
+        (tiles.HTile // H0) % CF == 0 and (H % tiles.HTile) // H0 % CF == 0,
+        "every H tile must use all column-tile positions (each PSUM row block must be written)",
     )
 
-    # For 'up' projection, offset weight index to avoid anti-dependencies with gate weights.
-    # The kernel shares weight tiles as a ring buffer so up weights load after gate weights.
     weight_base_idx = div_ceil(H, tiles.HTile) % num_allocated_w_tile if is_up_proj else 0
 
-    # ---------- Allocate PSUM buffers ----------
     result_psums = []
     for i_tile in TiledRange(I, dims._psum_fmax):
         psum_idx = (i_tile.index + tiles.up_psum_base_bank) % dims._psum_bmax if is_up_proj else i_tile.index
-        result_psum = nl.ndarray(
-            shape=(dims._pmax, dims._psum_fmax),
-            dtype=nl.float32,
-            name=f"{op_name}_{sbm.get_name_prefix()}_psum_{psum_idx}",
-            buffer=nl.psum,
-            address=None if sbm.is_auto_alloc() else (0, psum_idx * dims._psum_fmax * 4),
-        )
-        result_psums.append(result_psum)
-
-    # ---------- Bias handling ----------
-    # Only apply bias on one core to avoid double-counting (sharding along H)
-    is_bias = bias is not None and dims.shard_id == 0
-    if is_bias:
-        # bias is already pre-sharded [1, I_shard] — broadcast across T dimension
-        bias_hbm_view = bias.broadcast(dim=0, size=T)
-        bias_tile_view = bias_tile.slice(dim=1, start=0, end=I)
-        nisa.dma_copy(
-            dst=bias_tile_view,
-            src=bias_hbm_view,
-            dge_mode=_DGE_MODE_NONE,
+        result_psums.append(
+            nl.ndarray(
+                shape=(dims._pmax, dims._psum_fmax),
+                dtype=nl.float32,
+                name=f"{op_name}_{sbm.get_name_prefix()}_psum_{psum_idx}",
+                buffer=nl.psum,
+                address=None if sbm.is_auto_alloc() else (0, psum_idx * dims._psum_fmax * 4),
+            )
         )
 
-    # ---------- Load dequant scale ----------
-    if params.quant_params.is_quant_row():
-        dequant_scale_view = dequant_scale.slice(dim=0, start=0, end=T).slice(dim=1, start=0, end=I)
-        nisa.dma_copy(
-            dst=dequant_tile.slice(dim=1, start=0, end=I),
-            src=dequant_scale_view,
-            dge_mode=_DGE_MODE_NONE,
-        )
-
-    # ---------- Matrix multiplication ----------
-    used_columns = 0
-
-    # Gate Up Projection
+    # ---------- Matmul: stock column tiling, full 32-row column tiles ----------
     for hidden_tiles in TiledRange(H, tiles.HTile):
-        # Compute start offset
         h_offset = hidden_tiles.index * (tiles.HTile // H0)
         h1_tiles = hidden_tiles.size // H0
-
-        # Load weight tile [HTile, I] → SBUF layout [H0, HTile/H0, I]
         weight_idx = (weight_base_idx + hidden_tiles.index) % num_allocated_w_tile
         weight_view = weight.reshape_dim(dim=0, shape=(H0, H1_shard)).slice(
             dim=1, start=h_offset, end=h_offset + h1_tiles
         )
-        # Slice weight tile
         weight_sb_tile_slice = weight_tiles[weight_idx].slice(dim=1, start=0, end=h1_tiles).slice(dim=2, start=0, end=I)
+        nisa.dma_copy(dst=weight_sb_tile_slice, src=weight_view, dge_mode=_DGE_MODE_NONE)
 
-        nisa.dma_copy(
-            dst=weight_sb_tile_slice,
-            src=weight_view,
-            dge_mode=_DGE_MODE_NONE,
-        )
-
-        # Matmul
         for i_tile in TiledRange(I, dims._psum_fmax):
-            for column_tile in TiledRange(h1_tiles, dims.column_tiling_factor):
+            for column_tile in TiledRange(h1_tiles, CF):
                 for column_idx in range(column_tile.size):
-                    column_tile_offset = dims.column_tiling_factor * column_tile.index + column_idx
+                    column_tile_offset = CF * column_tile.index + column_idx
                     nisa.nc_matmul(
-                        dst=result_psums[i_tile.index][
-                            nl.ds(dims.column_tiling_dim * column_idx, T),
-                            0 : i_tile.size,
-                        ],
-                        stationary=hidden.select(dim=hidden_h1_dim, index=h_offset + column_tile_offset),
+                        dst=result_psums[i_tile.index][nl.ds(CT * column_idx, CT), 0 : i_tile.size],
+                        stationary=hidden_pad.select(dim=1, index=h_offset + column_tile_offset),
                         moving=weight_sb_tile_slice.select(dim=1, index=column_tile_offset).slice(
                             dim=1, start=i_tile.start_offset, end=i_tile.end_offset
                         ),
-                        tile_position=(0, dims.column_tiling_dim * column_idx),
-                        tile_size=(H0, dims.column_tiling_dim),
+                        tile_position=(0, CT * column_idx),
+                        tile_size=(H0, CT),
                     )
-            # Update used column numbers
-            used_columns = max(used_columns, column_tile.size)
 
-    # ---------- Accumulate PSUMs into output ----------
+    # ---------- Drain: PSUM -> SBUF fp32, PE transpose to I-on-partition, reduce column tiles ----------
+    n_sub = dims._psum_fmax // dims.I0  # 128-wide I chunks per PSUM bank (4)
     for i_tile in TiledRange(I, dims._psum_fmax):
-        # Create sliced output view for this I tile
-        sliced_output = output_tile.slice(dim=1, start=i_tile.start_offset, end=i_tile.end_offset)
-        # Copy PSUM to SBUF
-        nisa.activation(
-            dst=sliced_output,
-            data=result_psums[i_tile.index][0:T, 0 : i_tile.size],
-            op=nl.copy,
+        stage = stage_tiles[(copy_index + i_tile.index) % len(stage_tiles)]
+        src = result_psums[i_tile.index]
+        if (copy_index + i_tile.index) % 2 == 0:
+            nisa.activation(dst=stage, data=src, op=nl.copy)
+        else:
+            nisa.tensor_copy(dst=stage, src=src, engine=nisa.vector_engine)
+        # The transpose reuses the PSUM bank just drained (a separate tensor at the same address, so the
+        # compiler does not treat it as an accumulation onto the matmul result).
+        psum_idx = (i_tile.index + tiles.up_psum_base_bank) % dims._psum_bmax if is_up_proj else i_tile.index
+        tp_psum = nl.ndarray(
+            shape=(dims._pmax, dims._psum_fmax),
+            dtype=nl.float32,
+            name=f"{op_name}_{sbm.get_name_prefix()}_tp_psum_{psum_idx}",
+            buffer=nl.psum,
+            address=None if sbm.is_auto_alloc() else (0, psum_idx * dims._psum_fmax * 4),
         )
-
-        # Accumulate PSUMs to SBUF
-        for factor_idx in range(1, used_columns):
-            nisa.tensor_tensor(
-                dst=sliced_output,
-                data1=result_psums[i_tile.index][nl.ds(dims.column_tiling_dim * factor_idx, T), 0 : i_tile.size],
-                data2=sliced_output,
-                op=nl.add,
+        for j in range(n_sub):
+            nisa.nc_transpose(
+                dst=tp_psum[:, j * dims.I0 : (j + 1) * dims.I0],
+                data=stage[:, j * dims.I0 : (j + 1) * dims.I0],
             )
-
-    if params.quant_params.is_quant():
-        dequant_tile_view = dequant_tile
-        if params.quant_params.is_quant_row():
-            dequant_tile_view = dequant_tile_view.slice(dim=1, start=0, end=I)
-
-        interleave_copy(
-            dst=output_tile,
-            src=output_tile,
-            scale=dequant_tile_view,
-            bias=None,
-        )
-
-    # ---------- Apply bias separately from matmul pipeline ----------
-    if is_bias:
-        bias_tile_view = bias_tile.slice(dim=1, start=0, end=I)
-        nisa.tensor_tensor(
-            dst=output_tile,
-            data1=output_tile,
-            data2=bias_tile_view,
+        # tp_psum[p, j*128 + c*CT + t] = partial_c[t, j*128 + p]  ->  sum over c
+        i1 = i_tile.start_offset // dims.I0
+        nisa.tensor_reduce(
+            dst=acc.slice(dim=1, start=i1, end=i1 + n_sub),
             op=nl.add,
+            data=tp_psum.reshape((dims._pmax, n_sub, CF, CT)).slice(dim=3, start=0, end=T).permute((0, 1, 3, 2)),
+            axis=3,
         )
+    return copy_index + div_ceil(I, dims._psum_fmax)
 
 
-def run_gate_up_projection_non_lhs_rhs_swap(
+def run_gate_up_projection_ipart(
     hidden: nl.NkiTensor,
     output: nl.NkiTensor,
     params: MLPParameters,
     dims: MLPTKGConstantsDimensionSizes,
     sbm: SbufManager,
 ):
-    """
-    Runs the Gate/Up projection using the column tiling matmul path.
-
-    This is the `if` branch of `process_gate_up_projection` when
-    `params.use_tkg_gate_up_proj_column_tiling` is True.
-
-    Returns:
-        tiles, gate_sb_view, up_sb_view, gate_up_recv,
-        use_fused_gate_up_sendrecv, gate_up_sb_fp32
-    """
-    gate_w, up_w = params.gate_proj_weights_tensor, params.up_proj_weights_tensor
-    gate_b, up_b, gate_w_scale, up_w_scale = prepare_gate_up_bias_and_scale(params, dims)
-
-    bias_tile = None
-    gate_up_sb_fp32 = None
-
-    use_fused_gate_up_sendrecv = dims.num_shards > 1 and not params.skip_gate_proj
-    tile_shape = (dims.T, dims.I)
-
-    if not params.skip_gate_proj:
-        if use_fused_gate_up_sendrecv:
-            gate_up_tile_shape = (dims.T, 2 * dims.I)
-            gate_up_sb_fp32 = sbm.alloc_stack(
-                gate_up_tile_shape,
-                dtype=nl.float32,
-                name="gate_up_sbuf_fp32",
-                buffer=nl.sbuf,
-                align=4,
-            )
-            gate_sb_view = gate_up_sb_fp32.slice(dim=1, start=0, end=tile_shape[1])
-            up_sb_view = gate_up_sb_fp32.slice(dim=1, start=tile_shape[1], end=2 * tile_shape[1])
-        else:
-            gate_sb_view = sbm.alloc_stack(tile_shape, dtype=nl.float32, name="gate_sbuf_fp32", buffer=nl.sbuf, align=4)
-            up_sb_view = sbm.alloc_stack(tile_shape, dtype=nl.float32, name="up_sbuf_fp32", buffer=nl.sbuf, align=4)
-    else:
-        up_sb_view = sbm.alloc_stack(tile_shape, dtype=nl.float32, name="up_sbuf_fp32", buffer=nl.sbuf, align=4)
-        gate_sb_view = None
-
-    # ---------------- quantization ----------------
-    I_shard_size = min(dims.I, dims.max_I_shard_size)
-    gate_dequant_tile = up_dequant_tile = None
-    if params.quant_params.is_quant_static():
-        par_dim = dims.T
-        gate_dequant_tile = sbm.alloc_stack((par_dim, 1), dtype=gate_w_scale.dtype, name="gate_w_scale_sb", align=4)
-        up_dequant_tile = sbm.alloc_stack((par_dim, 1), dtype=up_w_scale.dtype, name="up_w_scale_sb", align=4)
-        gate_w_scale_view = gate_w_scale.slice(dim=0, start=0, end=par_dim)
-        up_w_scale_view = up_w_scale.slice(dim=0, start=0, end=par_dim)
-        nisa.dma_copy(
-            dst=gate_dequant_tile,
-            src=gate_w_scale_view,
-            dge_mode=adaptive_dge_mode(gate_w_scale_view),
-        )
-        nisa.dma_copy(dst=up_dequant_tile, src=up_w_scale_view, dge_mode=adaptive_dge_mode(up_w_scale_view))
-
-    elif params.quant_params.is_quant_row():
-        row_dequant_shape = (dims.T, I_shard_size)
-        gate_dequant_tile = sbm.alloc_stack(
-            row_dequant_shape, dtype=gate_w_scale.dtype, name="gate_w_scale_sb", align=4
-        )
-        up_dequant_tile = sbm.alloc_stack(row_dequant_shape, dtype=up_w_scale.dtype, name="up_w_scale_sb", align=4)
-
-    # ---------------- bias ----------------
-    if mlpp_has_gate_projection_bias(params) or mlpp_has_up_projection_bias(params):
-        bias_tile = sbm.alloc_stack(
-            (dims.T, I_shard_size),
-            dtype=gate_b.dtype,
-            name="gate_up_broadcasted_bias",
-            buffer=nl.sbuf,
-        )
-
-    # ---------------- Allocate Receive Buffer for LNC > 1 ----------------
-    gate_up_recv = None
-    if dims.num_shards > 1:
-        if use_fused_gate_up_sendrecv:
-            send_recv_buffer_shape = gate_up_sb_fp32.shape
-        else:
-            send_recv_buffer_shape = up_sb_view.shape
-        gate_up_recv = sbm.alloc_stack(
-            send_recv_buffer_shape,
-            dtype=nl.float32,
-            buffer=nl.sbuf,
-            name="gate_up_recv_buffer_fp32",
-        )
-
-    # ---------------- Allocate Weight Tiles ----------------
-    tiles = MLPTKGConstants.calculate_gate_up_tiles(params, dims, sbm)
-
-    _fp8_e4m3_tile_dtype = resolve_fp8_e4m3_dtype(params.dtype_mode)
-
-    weight_tiles = []
-    for w_tile_idx in range(tiles.num_allocated_w_tile):
-        weight_tile = sbm.alloc_stack(
-            (dims.H0, div_ceil(tiles.HTile, dims.H0), tiles.I_shard_size),
-            name=f"gate_up_w_tile_{w_tile_idx}",
-            dtype=_fp8_e4m3_tile_dtype if str(up_w.dtype) == "float8e4" else up_w.dtype,
-        )
-        weight_tiles.append(weight_tile)
-
-    # ---------------- Pre-shard weights on H dimension ----------------
-    h_offset = dims.H1_offset * dims.H0
-    up_w_h_sharded = up_w.slice(dim=0, start=h_offset, end=h_offset + dims.H_per_shard)
-    gate_w_h_sharded = (
-        gate_w.slice(dim=0, start=h_offset, end=h_offset + dims.H_per_shard) if not params.skip_gate_proj else None
+    """Gate/up projection + epilogue with I on partitions. Writes SiLU(gate)*up as bf16 into output [I0, I/I0, T]."""
+    kernel_assert(not params.skip_gate_proj, "row_t8: gate projection required")
+    kernel_assert(dims.num_shards == 2, "row_t8: LNC2 H-sharded path only")
+    kernel_assert(params.quant_params.is_quant_row(), "row_t8: ROW quantization only")
+    kernel_assert(
+        not (mlpp_has_gate_projection_bias(params) or mlpp_has_up_projection_bias(params)),
+        "row_t8: no gate/up bias",
     )
-    is_row_quant = params.quant_params.is_quant_row()
+    kernel_assert(dims.I % dims.I0 == 0, "row_t8: I must be a multiple of 128")
+    H0, T, I0 = dims.H0, dims.T, dims.I0
+    I1 = dims.I // I0
+    CT = dims.column_tiling_dim
 
-    # ---------------- Gate/Up Projection (column tiling) ----------------
-    hidden_view = hidden
+    gate_w, up_w = params.gate_proj_weights_tensor, params.up_proj_weights_tensor
+    gate_w_scale, up_w_scale = params.quant_params.gate_w_scale, params.quant_params.up_w_scale
+
+    # ---------------- SBUF ----------------
+    acc = sbm.alloc_stack((I0, 2, I1, T), dtype=nl.float32, name="gate_up_acc_ipart_fp32", buffer=nl.sbuf, align=4)
+    recv = sbm.alloc_stack((I0, 2, I1, T), dtype=nl.float32, name="gate_up_recv_ipart_fp32", buffer=nl.sbuf, align=4)
+    gate_scale = sbm.alloc_stack((I0, I1), dtype=nl.float32, name="gate_w_scale_ipart", align=32)
+    up_scale = sbm.alloc_stack((I0, I1), dtype=nl.float32, name="up_w_scale_ipart", align=32)
+    hidden_pad = sbm.alloc_stack((H0, dims.H1_shard, CT), dtype=hidden.dtype, name="gate_up_hidden_pad", align=4)
+    stage_tiles = [
+        sbm.alloc_stack((dims._pmax, dims._psum_fmax), dtype=nl.float32, name=f"gate_up_stage_{k}", align=4)
+        for k in range(2)
+    ]
+
+    # ROW scales: scale[i] for i = i1*128 + p goes to [p, i1].
+    _load_transposed_tile(gate_w_scale.select(dim=0, index=0), gate_scale, dims.I, I0, "gate_dq", sbm)
+    _load_transposed_tile(up_w_scale.select(dim=0, index=0), up_scale, dims.I, I0, "up_dq", sbm)
+
+    # Hidden, T zero-padded to the column tile width: [H0, H1_shard, CT].
+    nisa.memset(dst=hidden_pad, value=0.0)
+    h1_dim = dims.hidden_layout.get_h1_dim()
+    hidden_h1_t = hidden if h1_dim == 1 else hidden.permute((0, 2, 1))
+    nisa.tensor_copy(dst=hidden_pad.slice(dim=2, start=0, end=T), src=hidden_h1_t)
+
+    # ---------------- Weight ring ----------------
+    _fp8 = resolve_fp8_e4m3_dtype(params.dtype_mode)
+    w_tile_dtype = _fp8 if str(up_w.dtype) == "float8e4" else up_w.dtype
+    tiles = row_t8_gate_up_tiles(dims, sbm, w_tile_dtype)
+    weight_tiles = [
+        sbm.alloc_stack(
+            (H0, div_ceil(tiles.HTile, H0), tiles.I_shard_size), name=f"gate_up_w_tile_{k}", dtype=w_tile_dtype
+        )
+        for k in range(tiles.num_allocated_w_tile)
+    ]
+    sbm.logger.info(
+        f"[row_t8] gate/up scope stack top={sbm.get_stack_curr_addr()} B/partition "
+        f"(HTile={tiles.HTile}, I_shard={tiles.I_shard_size}, ring={tiles.num_allocated_w_tile})"
+    )
+
+    h_offset = dims.H1_offset * H0
+    up_w_h = up_w.slice(dim=0, start=h_offset, end=h_offset + dims.H_per_shard)
+    gate_w_h = gate_w.slice(dim=0, start=h_offset, end=h_offset + dims.H_per_shard)
+    gate_acc = acc.select(dim=1, index=0)
+    up_acc = acc.select(dim=1, index=1)
+
+    copy_index = 0
     for i_tile in TiledRange(dims.I, tiles.I_shard_size):
-        I_start = i_tile.start_offset
-        I_end = i_tile.end_offset
-
-        up_w_view = up_w_h_sharded.slice(dim=1, start=I_start, end=I_end)
-        up_b_view = up_b.slice(dim=1, start=I_start, end=I_end) if up_b is not None else None
-        up_out_view = up_sb_view.slice(dim=1, start=I_start, end=I_end)
-
-        if not params.skip_gate_proj:
-            gate_w_view = gate_w_h_sharded.slice(dim=1, start=I_start, end=I_end)
-            gate_b_view = gate_b.slice(dim=1, start=I_start, end=I_end) if gate_b is not None else None
-            gate_out_view = gate_sb_view.slice(dim=1, start=I_start, end=I_end)
-            gate_up_projection(
-                hidden=hidden_view,
-                weight=gate_w_view,
-                bias=gate_b_view,
-                dequant_scale=gate_w_scale.slice(dim=1, start=I_start, end=I_end) if is_row_quant else gate_w_scale,
-                output_tile=gate_out_view,
-                weight_tiles=weight_tiles,
-                bias_tile=bias_tile,
-                dequant_tile=gate_dequant_tile,
-                dims=dims,
-                tiles=tiles,
-                params=params,
-                op_name=f"gate_i{i_tile.index}",
-                sbm=sbm,
-            )
-
-        gate_up_projection(
-            hidden=hidden_view,
-            weight=up_w_view,
-            bias=up_b_view,
-            dequant_scale=up_w_scale.slice(dim=1, start=I_start, end=I_end) if is_row_quant else up_w_scale,
-            output_tile=up_out_view,
+        i1s, i1e = i_tile.start_offset // I0, i_tile.end_offset // I0
+        copy_index = gate_up_projection_ipart(
+            hidden_pad=hidden_pad,
+            weight=gate_w_h.slice(dim=1, start=i_tile.start_offset, end=i_tile.end_offset),
+            acc=gate_acc.slice(dim=1, start=i1s, end=i1e),
             weight_tiles=weight_tiles,
-            bias_tile=bias_tile,
-            dequant_tile=up_dequant_tile,
+            stage_tiles=stage_tiles,
             dims=dims,
             tiles=tiles,
-            params=params,
+            op_name=f"gate_i{i_tile.index}",
+            sbm=sbm,
+            copy_index=copy_index,
+        )
+        copy_index = gate_up_projection_ipart(
+            hidden_pad=hidden_pad,
+            weight=up_w_h.slice(dim=1, start=i_tile.start_offset, end=i_tile.end_offset),
+            acc=up_acc.slice(dim=1, start=i1s, end=i1e),
+            weight_tiles=weight_tiles,
+            stage_tiles=stage_tiles,
+            dims=dims,
+            tiles=tiles,
             op_name=f"up_i{i_tile.index}",
             sbm=sbm,
+            copy_index=copy_index,
         )
 
-    return tiles, gate_sb_view, up_sb_view, gate_up_recv, use_fused_gate_up_sendrecv, gate_up_sb_fp32
-
-
-def _post_process_gate_up(
-    output: nl.NkiTensor,
-    params: MLPParameters,
-    dims: MLPTKGConstantsDimensionSizes,
-    sbm: SbufManager,
-    gate_sb_view: nl.NkiTensor | None,
-    up_sb_view: nl.NkiTensor,
-    gate_up_recv: nl.NkiTensor | None,
-    use_fused_gate_up_sendrecv: bool,
-    gate_up_sb_fp32: nl.NkiTensor | None,
-    tiles: MLPTKGConstantsGateUpTileCounts,
-    lora_gate_bias_hbm: nl.NkiTensor | None = None,
-    lora_up_bias_hbm: nl.NkiTensor | None = None,
-):
-    """Post-processing: sendrecv, activation, multiply, transpose."""
-    if params.skip_gate_proj:
-        if dims.num_shards > 1:
-            nisa.sendrecv(
-                src=up_sb_view,
-                dst=gate_up_recv,
-                send_to_rank=(1 - dims.shard_id),
-                recv_from_rank=(1 - dims.shard_id),
-                pipe_id=0,
-            )
-            nisa.tensor_tensor(dst=up_sb_view, data1=up_sb_view, data2=gate_up_recv, op=nl.add)
-
-        _clamp_lower_upper_limit(up_sb_view, params.up_clamp_lower_limit, params.up_clamp_upper_limit)
-
-        nisa.activation(
-            dst=up_sb_view if params.use_tkg_gate_up_proj_column_tiling else output,
-            op=get_nl_act_fn_from_type(params.activation_fn),
-            data=up_sb_view,
-            scale=1.0,
-        )
-    else:
-        if dims.num_shards > 1:
-            if use_fused_gate_up_sendrecv:
-                nisa.sendrecv(
-                    src=gate_up_sb_fp32,
-                    dst=gate_up_recv,
-                    send_to_rank=(1 - dims.shard_id),
-                    recv_from_rank=(1 - dims.shard_id),
-                    pipe_id=0,
-                )
-                nisa.tensor_tensor(dst=gate_up_sb_fp32, data1=gate_up_sb_fp32, data2=gate_up_recv, op=nl.add)
-            else:
-                nisa.sendrecv(
-                    src=gate_sb_view,
-                    dst=gate_up_recv,
-                    send_to_rank=(1 - dims.shard_id),
-                    recv_from_rank=(1 - dims.shard_id),
-                    pipe_id=0,
-                )
-                nisa.tensor_tensor(dst=gate_sb_view, data1=gate_sb_view, data2=gate_up_recv, op=nl.add)
-
-                nisa.sendrecv(
-                    src=up_sb_view,
-                    dst=gate_up_recv,
-                    send_to_rank=(1 - dims.shard_id),
-                    recv_from_rank=(1 - dims.shard_id),
-                    pipe_id=0,
-                )
-                nisa.tensor_tensor(dst=up_sb_view, data1=up_sb_view, data2=gate_up_recv, op=nl.add)
-
-        _clamp_lower_upper_limit(gate_sb_view, params.gate_clamp_lower_limit, params.gate_clamp_upper_limit)
-
-        if lora_gate_bias_hbm != None:
-            gate_bias = nl.ndarray(lora_gate_bias_hbm.shape, dtype=lora_gate_bias_hbm.dtype, buffer=nl.sbuf)
-            nisa.dma_copy(dst=gate_bias, src=lora_gate_bias_hbm)
-            nisa.tensor_tensor(dst=gate_sb_view, data1=gate_sb_view, data2=gate_bias, op=nl.add)
-        if lora_up_bias_hbm != None:
-            up_bias = nl.ndarray(lora_up_bias_hbm.shape, dtype=lora_up_bias_hbm.dtype, buffer=nl.sbuf)
-            nisa.dma_copy(dst=up_bias, src=lora_up_bias_hbm)
-            nisa.tensor_tensor(dst=up_sb_view, data1=up_sb_view, data2=up_bias, op=nl.add)
-
-        nisa.activation(
-            dst=gate_sb_view,
-            op=get_nl_act_fn_from_type(params.activation_fn),
-            data=gate_sb_view,
-            scale=1.0,
-        )
-
-        _clamp_lower_upper_limit(up_sb_view, params.up_clamp_lower_limit, params.up_clamp_upper_limit)
-
-        mul_dst = up_sb_view if params.use_tkg_gate_up_proj_column_tiling else output
-        nisa.tensor_tensor(dst=mul_dst, data1=gate_sb_view, data2=up_sb_view, op=nl.multiply)
-
-    # ---------- Transpose hidden if column tiling is enabled ----------
-    if params.use_tkg_gate_up_proj_column_tiling:
-        for i_tile in TiledRange(dims.I, dims.I0):
-            psum_idx = i_tile.index % dims._psum_bmax
-            tp_psum = nl.ndarray(
-                (i_tile.size, dims.T),
-                dtype=up_sb_view.dtype,
-                buffer=nl.psum,
-                name=f"{sbm.get_name_prefix()}transpose_psum_{i_tile.index}",
-                address=None if sbm.is_auto_alloc() else (0, psum_idx * dims._psum_fmax * 4),
-            )
-            nisa.nc_transpose(
-                dst=tp_psum,
-                data=up_sb_view.slice(dim=0, start=0, end=dims.T).slice(
-                    dim=1, start=i_tile.index * dims.I0, end=i_tile.index * dims.I0 + i_tile.size
-                ),
-            )
-            nisa.tensor_copy(
-                dst=output.slice(dim=0, start=0, end=i_tile.size)
-                .slice(dim=1, start=i_tile.index, end=i_tile.index + 1)
-                .slice(dim=2, start=0, end=dims.T),
-                src=tp_psum,
-            )
-
+    # ---------------- Epilogue on [I0, ..., T] ----------------
+    # Dequant per core before the cross-core add, as stock does.
+    nisa.tensor_tensor(
+        dst=gate_acc, data1=gate_acc, data2=gate_scale.expand_dim(dim=2).broadcast(dim=2, size=T), op=nl.multiply
+    )
+    nisa.tensor_tensor(
+        dst=up_acc, data1=up_acc, data2=up_scale.expand_dim(dim=2).broadcast(dim=2, size=T), op=nl.multiply
+    )
+    nisa.sendrecv(
+        src=acc,
+        dst=recv,
+        send_to_rank=(1 - dims.shard_id),
+        recv_from_rank=(1 - dims.shard_id),
+        pipe_id=0,
+    )
+    nisa.tensor_tensor(dst=acc, data1=acc, data2=recv, op=nl.add)
+    nisa.activation(dst=gate_acc, op=get_nl_act_fn_from_type(params.activation_fn), data=gate_acc, scale=1.0)
+    nisa.tensor_tensor(
+        dst=output.slice(dim=0, start=0, end=I0).slice(dim=2, start=0, end=T),
+        data1=gate_acc,
+        data2=up_acc,
+        op=nl.multiply,
+    )
     return tiles
 
 
@@ -537,53 +316,13 @@ def process_gate_up_projection(
     lora_gate_bias_hbm: nl.NkiTensor | None = None,
     lora_up_bias_hbm: nl.NkiTensor | None = None,
 ):
+    """Gate/Up projection for the vendored config: column tiling, I-on-partition epilogue.
+
+    Writes SiLU(gate) * up as bf16 [I0, I/I0, T] into ``output``; returns the gate/up tile info.
     """
-    Performs the Gate/Up projection for MLP (T = BxS).
-
-    Dispatches to column tiling or LHS/RHS swap path based on
-    `params.use_tkg_gate_up_proj_column_tiling`, then runs shared post-processing.
-
-    Args:
-        lora_gate_bias_hbm (nl.NkiTensor, optional): fp32 [T, I] per-token LoRA gate bias in HBM, added to
-            the gate projection result before the activation. Default: None.
-        lora_up_bias_hbm (nl.NkiTensor, optional): fp32 [T, I] per-token LoRA up bias in HBM, added to the
-            up projection result before the gate * up multiply. Default: None.
-    """
-    if params.use_tkg_gate_up_proj_column_tiling:
-        kernel_assert(not share_memory_scope, "share_memory_scope is not supported with column tiling")
-        tiles, gate_sb_view, up_sb_view, gate_up_recv, use_fused_gate_up_sendrecv, gate_up_sb_fp32 = (
-            run_gate_up_projection_non_lhs_rhs_swap(
-                hidden=hidden,
-                output=output,
-                params=params,
-                dims=dims,
-                sbm=sbm,
-            )
-        )
-    else:
-        tiles, gate_sb_view, up_sb_view, gate_up_recv = run_gate_up_projection_lhs_rhs_swap(
-            hidden=hidden,
-            output=output,
-            params=params,
-            dims=dims,
-            sbm=sbm,
-            T_offset=T_offset,
-            share_memory_scope=share_memory_scope,
-        )
-        use_fused_gate_up_sendrecv = False
-        gate_up_sb_fp32 = None
-
-    return _post_process_gate_up(
-        output=output,
-        params=params,
-        dims=dims,
-        sbm=sbm,
-        gate_sb_view=gate_sb_view,
-        up_sb_view=up_sb_view,
-        gate_up_recv=gate_up_recv,
-        use_fused_gate_up_sendrecv=use_fused_gate_up_sendrecv,
-        lora_gate_bias_hbm=lora_gate_bias_hbm,
-        lora_up_bias_hbm=lora_up_bias_hbm,
-        gate_up_sb_fp32=gate_up_sb_fp32,
-        tiles=tiles,
-    )
+    kernel_assert(params.use_tkg_gate_up_proj_column_tiling, "row_t8: column tiling required")
+    kernel_assert(not share_memory_scope and T_offset == 0, "row_t8: no shared scope / T offset")
+    kernel_assert(lora_gate_bias_hbm is None and lora_up_bias_hbm is None, "row_t8: no LoRA")
+    kernel_assert(params.gate_clamp_lower_limit is None and params.gate_clamp_upper_limit is None, "row_t8: no clamp")
+    kernel_assert(params.up_clamp_lower_limit is None and params.up_clamp_upper_limit is None, "row_t8: no clamp")
+    return run_gate_up_projection_ipart(hidden=hidden, output=output, params=params, dims=dims, sbm=sbm)
