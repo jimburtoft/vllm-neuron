@@ -507,7 +507,7 @@ def calc_peak_footprint(
         ),
     )
 
-    # Vendored (CR 55, fp8_mlp.patch_nkilib_cte_row_scale_footprint): count the ROW gate/up weight
+    # Vendored (fp8_mlp.patch_nkilib_cte_row_scale_footprint): count the ROW gate/up weight
     # scales, which stay resident for the whole compute, so the BxS tile is sized as on the deployed stock path.
     if mlp_params.quant_params.is_logical_quant_row():
         scale_count = 1 if mlp_params.skip_gate_proj else 2
