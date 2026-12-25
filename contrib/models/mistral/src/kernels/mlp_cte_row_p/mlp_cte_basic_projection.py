@@ -256,6 +256,16 @@ def _perform_doublerow_down_projection(
             )
             weight_row_scales_sbuf_list.append(weight_row_scales_sbuf)
 
+        # Vendored (R5): one scale buffer per hidden DMA tile, all loaded before the first down weight DMA.
+        for hidden_dma_tile in hidden_dma_tiles:
+            nisa.dma_copy(
+                src=mlp_params.quant_params.down_w_scale[
+                    nl.ds(0, nl.tile_size.pmax), nl.ds(hidden_dma_tile.start_offset, hidden_dma_tile.size)
+                ],
+                dst=weight_row_scales_sbuf_list[hidden_dma_tile.index][: nl.tile_size.pmax, : hidden_dma_tile.size],
+                dge_mode=nisa.dge_mode.hwdge,
+            )
+
     for hidden_dma_tile in hidden_dma_tiles:
         proj_results_psum_list = []
         for psum_idx in range(NUM_HW_PSUM_BANKS):
@@ -269,14 +279,7 @@ def _perform_doublerow_down_projection(
             proj_results_psum_list.append(psum_tensor)
 
         if mlp_params.quant_params.is_quant_row():
-            scale_buffer_idx = hidden_dma_tile.index % len(weight_row_scales_sbuf_list)
-            nisa.dma_copy(
-                src=mlp_params.quant_params.down_w_scale[
-                    nl.ds(0, nl.tile_size.pmax), nl.ds(hidden_dma_tile.start_offset, hidden_dma_tile.size)
-                ],
-                dst=weight_row_scales_sbuf_list[scale_buffer_idx][: nl.tile_size.pmax, : hidden_dma_tile.size],
-                dge_mode=nisa.dge_mode.hwdge,
-            )
+            scale_buffer_idx = hidden_dma_tile.index
 
         for int_doublerow_tile in int_doublerow_tiles:
             # The intermediate transpose lays each tile out as two equally sized column blocks,

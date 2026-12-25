@@ -137,13 +137,11 @@ def get_down_proj_weights_row_scales_ring_buffer_count(
     constants: MLPCTEConstants,
     down_proj_weights_hidden_dma_tile: TiledDimInfo,
 ) -> int:
-    """Buffer count of the down weight row scales ring, scaled down by how wide each buffer got."""
-    scales_buffer_count = max(
-        constants.min_weights_scales_ring_buffer_count,
-        constants.down_proj_weights_scales_buffer_count
-        // down_proj_weights_hidden_dma_tile.subtile_dim_info.tile_count,
-    )
-    return min(scales_buffer_count, down_proj_weights_hidden_dma_tile.tile_count)
+    """Buffer count of the down weight row scales ring.
+
+    Vendored (R5): one buffer per hidden DMA tile, so no scale load waits on an earlier tile's eviction
+    (stock: min(max(1, 4 // slices), tiles) = 2 at H 5120)."""
+    return down_proj_weights_hidden_dma_tile.tile_count
 
 
 #############################################
