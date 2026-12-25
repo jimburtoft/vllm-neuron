@@ -68,6 +68,9 @@ from .mlp_cte_basic_projection import (
 )
 from .mlp_cte_basic_quantization import perform_intermediate_quantization
 from .mlp_cte_basic_tensor_io import (
+    load_norm_gamma_broadcast,
+    load_norm_quant_hidden_tensor_tile,
+    norm_quant_fused_active,
     load_bias_vector,
     load_hidden_tensor_tile_opt_fused_add,
     load_source_projection_row_scales,
@@ -308,7 +311,15 @@ def _mlp_cte_single_shard(
             down_proj_static_weight_scales_sbuf,
         )
 
-    norm_weights_tensor_sbuf = (
+    # Vendored (F4): with the fused norm + ROW quant, gamma is applied before quantization (broadcast tile), not
+    # in the hidden transpose.
+    nq_fused = norm_quant_fused_active(mlp_params)
+    nq_gamma_sbuf = (
+        load_norm_gamma_broadcast(mlp_params, constants, sbm, f"nq_gamma__shard{shard_idx}__prog{program_id}")
+        if nq_fused
+        else None
+    )
+    norm_weights_tensor_sbuf = None if nq_fused else (
         load_vector_across_partitions(
             mlp_params.norm_params.normalization_weights_tensor,
             constants.norm_weights_bias_data_type,
@@ -354,39 +365,68 @@ def _mlp_cte_single_shard(
 
             hidden_tile_sbuf_list = []
             hidden_tile_scales_sbuf_list = []
-            allocate_hidden_tensor_tile(
-                mlp_params,
-                tile_info,
-                constants,
-                indices,
-                hidden_tile_sbuf_list,
-                hidden_tile_scales_sbuf_list,
-                sbm.alloc_stack,
-                sbm.alloc_stack,
-            )
+            if nq_fused:
+                for bxs_subtile_idx in range(tile_info.bxs_dim_tile.subtile_dim_info.tile_count):
+                    hidden_tile_sbuf_list.append(
+                        sbm.alloc_stack(
+                            (tile_info.bxs_dim_tile.subtile_dim_info.tile_size, mlp_params.hidden_size),
+                            dtype=constants.src_proj_quant_data_type,
+                            buffer=nl.sbuf,
+                            name=indices.get_tensor_name("hidden_tensor", f"subbxs{bxs_subtile_idx}"),
+                        )
+                    )
+                    hidden_tile_scales_sbuf_list.append(
+                        sbm.alloc_stack(
+                            (tile_info.bxs_dim_tile.subtile_dim_info.tile_size, 1),
+                            dtype=nl.float32,
+                            buffer=nl.sbuf,
+                            name=indices.get_tensor_name("hidden_scale_tensor", f"subbxs{bxs_subtile_idx}"),
+                        )
+                    )
+                load_norm_quant_hidden_tensor_tile(
+                    mlp_params,
+                    tile_info,
+                    constants,
+                    indices,
+                    hidden_tile_sbuf_list,
+                    hidden_tile_scales_sbuf_list,
+                    nq_gamma_sbuf,
+                    sbm,
+                )
+            else:
+                allocate_hidden_tensor_tile(
+                    mlp_params,
+                    tile_info,
+                    constants,
+                    indices,
+                    hidden_tile_sbuf_list,
+                    hidden_tile_scales_sbuf_list,
+                    sbm.alloc_stack,
+                    sbm.alloc_stack,
+                )
 
-            load_hidden_tensor_tile_opt_fused_add(
-                mlp_params,
-                tile_info,
-                constants,
-                indices,
-                hidden_tile_sbuf_list,
-                hidden_tile_scales_sbuf_list,
-                output_stored_add_tensor_hbm,
-            )
+                load_hidden_tensor_tile_opt_fused_add(
+                    mlp_params,
+                    tile_info,
+                    constants,
+                    indices,
+                    hidden_tile_sbuf_list,
+                    hidden_tile_scales_sbuf_list,
+                    output_stored_add_tensor_hbm,
+                )
 
-            apply_normalization_if_necessary(
-                mlp_params,
-                tile_info,
-                constants,
-                indices,
-                hidden_tile_sbuf_list,
-                hidden_tile_sbuf_list,
-                sbm.alloc_heap,
-            )
+                apply_normalization_if_necessary(
+                    mlp_params,
+                    tile_info,
+                    constants,
+                    indices,
+                    hidden_tile_sbuf_list,
+                    hidden_tile_sbuf_list,
+                    sbm.alloc_heap,
+                )
 
-            if mlpp_has_normalization(mlp_params):
-                cleanup_heap_for_normalization(mlp_params, tile_info, sbm)
+                if mlpp_has_normalization(mlp_params):
+                    cleanup_heap_for_normalization(mlp_params, tile_info, sbm)
 
             src_proj_weights_sbuf_list = []
             allocate_src_projection_weights(
@@ -635,7 +675,7 @@ def _mlp_cte_single_shard(
     if mlpp_has_normalization_bias(mlp_params):
         sbm.pop_heap()  # norm_bias_tensor_sbuf
     if mlpp_has_normalization_weights(mlp_params):
-        sbm.pop_heap()  # norm_weights_tensor_sbuf
+        sbm.pop_heap()  # norm_weights_tensor_sbuf (F4: nq_gamma_sbuf)
     if mlp_params.quant_params.is_logical_quant_row():
         sbm.pop_heap()  # gate_proj_row_weight_scales_sbuf
         sbm.pop_heap()  # up_proj_row_weight_scales_sbuf

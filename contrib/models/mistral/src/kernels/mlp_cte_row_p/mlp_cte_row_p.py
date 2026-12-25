@@ -14,11 +14,12 @@
 
 """Vendored copy of nkilib.core.mlp.mlp (nki 0.8.0) for ONE prefill config.
 
-Mistral-Small-3.2-24B, TP4, LNC2, FP8 ROW W8A8 prefill: the ROW-quantized
-[1, T, H + 4] input from rmsnorm_quant, H 5120, I/rank 8192 (I-sharded across the
-two physical cores), NO_NORM, SiLU. The caller in ``fp8_mlp.py`` guards the config;
-this entry asserts it and always runs the vendored CTE path (``mlp_cte_basic`` in
-this package). Everything else uses stock nkilib.
+Mistral-Small-3.2-24B, TP4, LNC2, FP8 ROW W8A8 prefill: the bf16 residual
+[1, T, H] and the pre-MLP RMSNorm weight (RMS_NORM; the kernel runs rmsnorm_quant's
+RMSNorm + ROW activation quantization itself), H 5120, I/rank 8192 (I-sharded
+across the two physical cores), SiLU. The caller in ``fp8_mlp.py`` guards the
+config; this entry asserts it and always runs the vendored CTE path
+(``mlp_cte_basic`` in this package). Everything else uses stock nkilib.
 """
 
 import nki
@@ -45,7 +46,9 @@ from nkilib.core.mlp.mlp_parameters import (
     mlpp_store_fused_add,
     validate_mlp_arguments,
 )
+from nkilib.core.mlp.mlp_parameters import mlpp_input_has_packed_scale
 from .mlp_cte_basic import mlp_cte_basic
+from .mlp_cte_basic_tensor_io import norm_quant_fused_active
 
 #
 # **********************
@@ -403,5 +406,9 @@ def mlp_cte_row_p(
     kernel_assert(not is_mlp_tkg(mlp_params), "mlp_cte_row_p is the prefill (CTE) path only")
     kernel_assert(not mlp_params.quant_params.is_dtype_mx(), "mlp_cte_row_p does not support MX")
     kernel_assert(mlp_params.quant_params.is_logical_quant_row(), "mlp_cte_row_p is ROW quantization only")
+    kernel_assert(
+        norm_quant_fused_active(mlp_params) or mlpp_input_has_packed_scale(mlp_params),
+        "mlp_cte_row_p takes the bf16 residual + RMS_NORM (fused norm/quant) or the packed rmsnorm_quant output",
+    )
     mlp_cte_basic(mlp_params, out, fused_add_out)
     return output_tensors
