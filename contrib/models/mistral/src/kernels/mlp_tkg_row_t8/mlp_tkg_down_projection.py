@@ -37,6 +37,13 @@ from nkilib.core.mlp.mlp_tkg.mlp_tkg_utils import adaptive_dge_mode, prepare_dow
 _DGE_MODE_UNKNOWN = 0  # Compiler decides best DMA mode internally
 _DGE_MODE_NONE = 3  # Use STATIC DMA mode
 
+# Down-weight tiles not prefetched during gate/up: I0 row blocks per DMA, and allocation order
+# (1 = last-needed group at the lowest address; see process_down_projection_prefetched). Measured on
+# trn2 at T=8 (group, reversed): (1, 0) 237.6 us, (8, 0) 237.2, (1, 1) 237.5, (6, 1) 223.0,
+# (8, 1) 221.8, (10, 1) 223.1, (12, 1) 221.1, (16, 1) 222.3, (24, 1) 234.9, (49, 1) 256.2.
+ROW_T8_DOWN_DMA_GROUP = 12
+ROW_T8_DOWN_ALLOC_REVERSED = 1
+
 
 def down_projection(
     hidden: nl.NkiTensor,
@@ -402,8 +409,15 @@ def process_down_projection_prefetched(
     """Down projection (column tiling, ROW quant, no bias) with the first len(pre_tiles) weight tiles preloaded.
 
     One weight tile per I0 row block ([I0, H_per_shard], single H tile), so no slot is reused and
-    tile k always holds rows k*I0.. . The remaining tiles are allocated here (they may alias the
-    closed gate/up scope; their DMAs then wait for the epilogue, as in stock).
+    tile k always holds rows k*I0.. . The remaining tiles are allocated here, over the closed gate/up
+    scope, and loaded here ROW_T8_DOWN_DMA_GROUP row blocks per DMA; down_projection then issues no
+    weight DMA of its own.
+
+    With ROW_T8_DOWN_ALLOC_REVERSED the groups are allocated last-needed first. The bottom of the
+    freed scope holds the epilogue buffers (partial sums, received sums, scales), which are read
+    until the SiLU * up product is written; the gate/up ring above them is free as soon as the last
+    up matmul has read it. So the first-needed groups land over the ring and their DMAs can start
+    during the epilogue instead of after it.
     """
     kernel_assert(params.use_tkg_down_proj_column_tiling, "row_t8: down column tiling required")
     kernel_assert(not mlpp_has_down_projection_bias(params), "row_t8: no down bias")
@@ -413,13 +427,31 @@ def process_down_projection_prefetched(
     num_pre = len(pre_tiles)
     kernel_assert(num_pre <= num_I_tiles, "row_t8: too many prefetched down tiles")
     w_dtype = row_t8_down_tile_dtype(params)
+    down_w_view = row_t8_down_weight_view(params, dims)
+    I0 = dims.I0
+    groups = []
+    for k in range(num_pre, num_I_tiles, ROW_T8_DOWN_DMA_GROUP):
+        groups.append((k, min(ROW_T8_DOWN_DMA_GROUP, num_I_tiles - k)))
+    alloc_order = list(reversed(groups)) if ROW_T8_DOWN_ALLOC_REVERSED else groups
+    group_bufs = {}
+    for k, g in alloc_order:
+        group_bufs[k] = sbm.alloc_stack((I0, g, HTile), name=f"down_w_group_{k}", dtype=w_dtype, buffer=nl.sbuf)
     weight_tiles = list(pre_tiles)
-    for k in range(num_pre, num_I_tiles):
-        weight_tiles.append(sbm.alloc_stack((dims.I0, HTile), name=f"down_w_tile_{k}", dtype=w_dtype, buffer=nl.sbuf))
+    for k, g in groups:
+        buf = group_bufs[k]
+        nisa.dma_copy(
+            dst=buf,
+            src=down_w_view.slice(dim=0, start=k * I0, end=(k + g) * I0)
+            .reshape_dim(dim=0, shape=[g, I0])
+            .permute(dims=[1, 0, 2]),
+            dge_mode=_DGE_MODE_NONE,
+        )
+        for j in range(g):
+            weight_tiles.append(buf.select(dim=1, index=j))
     tiles = MLPTKGConstantsDownTileCounts(HTile=HTile, num_allocated_w_tile=num_I_tiles, weight_base_idx=0)
     down_projection(
         hidden=hidden,
-        weight=row_t8_down_weight_view(params, dims),
+        weight=down_w_view,
         output_tile=output,
         weight_tiles=weight_tiles,
         bias_tile=None,
@@ -428,5 +460,5 @@ def process_down_projection_prefetched(
         tiles=tiles,
         params=params,
         sbm=sbm,
-        num_prefetched=num_pre,
+        num_prefetched=num_I_tiles,  # every tile is loaded above
     )
