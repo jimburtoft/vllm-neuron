@@ -178,6 +178,8 @@ def attention_block_tkg(
     batch_shard_sprior_max: int = 0,
     # -- Mistral vendored copy: caller-built u32 gather table (attention_tkg active_blocks_table_u32)
     active_blocks_table_u32: Optional[nl.NkiTensor] = None,
+    # -- Mistral vendored copy: keep the folded V_tkg in SBUF for kv_heads > 1 (no HBM round trip)
+    keep_v_sbuf: bool = False,
 ):
     """
     Fused Attention Block for Token Generation (TKG).
@@ -755,6 +757,11 @@ def attention_block_tkg(
         v_scale=v_scale,
         io_dtype=X.dtype,
         sbm=sbm,
+        keep_v_sbuf=keep_v_sbuf,
+    )
+    kernel_assert(
+        not keep_v_sbuf or (V_tkg_sb is not None and not is_KVDP and not is_CP and update_cache),
+        "keep_v_sbuf needs a single B*S tile, update_cache, and no KVDP/CP",
     )
 
     # ========== KV Data Parallelism: Input Collectives ==========
@@ -869,7 +876,7 @@ def attention_block_tkg(
             Q_folded = Q_tkg_sb.reshape((d_head, B_folded * q_per_group * S_tkg))
             K_folded = K_tkg_sb.reshape((d_head, B_folded * S_tkg))
 
-        V_folded = V_tkg_hbm.reshape((B_folded, 1, S_tkg, d_head))
+        V_folded = V_tkg_sb if keep_v_sbuf else V_tkg_hbm.reshape((B_folded, 1, S_tkg, d_head))
         mask_folded = None
         active_mask_folded = None
         if not use_seq_packed_attention:
@@ -1955,6 +1962,7 @@ def _QKV_processing(
     v_scale: Optional[nl.NkiTensor],
     io_dtype,
     sbm: SbufManager,
+    keep_v_sbuf: bool = False,
 ) -> Tuple[nl.NkiTensor, nl.NkiTensor, nl.NkiTensor, Optional[nl.NkiTensor]]:
     """
     Unified Q/K/V processing with tiling. For each tile:
@@ -2153,15 +2161,29 @@ def _QKV_processing(
             nisa.tensor_copy(v_all_sb, qkv_sb[:, nl.ds(d_head * (q_heads + kv_heads), kv_heads * d_head)])
             if kv_quant:
                 v_all_sb = _quantize_to_fp8(v_all_sb, v_scale, sbm, kv_quant_dtype)
-            V_hbm_flat = V_hbm.reshape((B * kv_heads * S_tkg, d_head))
-            for batch_idx in range(tile_B):
-                src_start = batch_idx * S_tkg
-                flat_dst = (tile_b_start + batch_idx) * kv_heads * S_tkg
-                for kv_head_idx in range(kv_heads):
-                    nisa.dma_copy(
-                        V_hbm_flat[nl.ds(flat_dst + kv_head_idx * S_tkg, S_tkg), :],
-                        v_all_sb[nl.ds(src_start, S_tkg), nl.ds(kv_head_idx * d_head, d_head)],
-                    )
+            if keep_v_sbuf:
+                # Mistral vendored copy: fold V to [B*kv_heads*S_tkg, d_head] (row (b*kv + h)*S + s)
+                # in SBUF; attention_tkg's v_active and the KV cache update both read it there.
+                kernel_assert(n_bxs_tiles == 1, "keep_v_sbuf needs a single B*S tile")
+                V_fold_sb = sbm.alloc_stack((B * kv_heads * S_tkg, d_head), dtype=v_all_sb.dtype, buffer=nl.sbuf)
+                for batch_idx in range(tile_B):
+                    src_start = batch_idx * S_tkg
+                    flat_dst = (tile_b_start + batch_idx) * kv_heads * S_tkg
+                    for kv_head_idx in range(kv_heads):
+                        nisa.dma_copy(
+                            V_fold_sb[nl.ds(flat_dst + kv_head_idx * S_tkg, S_tkg), :],
+                            v_all_sb[nl.ds(src_start, S_tkg), nl.ds(kv_head_idx * d_head, d_head)],
+                        )
+            else:
+                V_hbm_flat = V_hbm.reshape((B * kv_heads * S_tkg, d_head))
+                for batch_idx in range(tile_B):
+                    src_start = batch_idx * S_tkg
+                    flat_dst = (tile_b_start + batch_idx) * kv_heads * S_tkg
+                    for kv_head_idx in range(kv_heads):
+                        nisa.dma_copy(
+                            V_hbm_flat[nl.ds(flat_dst + kv_head_idx * S_tkg, S_tkg), :],
+                            v_all_sb[nl.ds(src_start, S_tkg), nl.ds(kv_head_idx * d_head, d_head)],
+                        )
 
     # Quantize K to FP8 for attention when kv_quant=True
     if kv_quant:
@@ -2169,6 +2191,8 @@ def _QKV_processing(
 
     # For small batch (single tile), keep V in SBUF for KV cache update.
     V_sb = V_tile_sb if kv_heads == 1 and n_bxs_tiles == 1 else None
+    if keep_v_sbuf and kv_heads > 1:
+        V_sb = V_fold_sb
 
     return Q_sb, K_sb, V_hbm, V_sb
 

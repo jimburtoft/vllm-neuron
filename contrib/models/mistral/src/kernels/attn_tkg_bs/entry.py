@@ -32,6 +32,7 @@ def attention_block_tkg_bs(
     W_out=None,
     batch_shard_sprior_max: int = 0,
     active_blocks_table_u32=None,
+    keep_v_sbuf: bool = False,
 ):
     """Decode attention block (RMSNorm, QKV, RoPE, block-KV attention, cache update, O-proj).
 
@@ -94,4 +95,5 @@ def attention_block_tkg_bs(
         S_ctx=None,
         batch_shard_sprior_max=batch_shard_sprior_max,
         active_blocks_table_u32=active_blocks_table_u32,
+        keep_v_sbuf=keep_v_sbuf,
     )

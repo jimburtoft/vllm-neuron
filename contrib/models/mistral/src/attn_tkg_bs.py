@@ -23,7 +23,8 @@ within BF16 rounding of stock, not bitwise.
 
 The K/V gather table (block table resized 4x, transposed onto partitions, padding spread) is the
 same in every layer, so :func:`build_kernel_block_table` builds it once per decode step and the
-kernel loads it instead of re-deriving it in each of the 40 layers.
+kernel loads it instead of re-deriving it in each of the 40 layers. The new V token of the 2 KV
+heads also stays in SBUF (``keep_v_sbuf``), where nkilib round-trips it through HBM for kv_heads > 1.
 """
 
 from __future__ import annotations
@@ -260,5 +261,6 @@ def attention_decode(
         W_out=W_out,
         batch_shard_sprior_max=BS_S_CTX,
         active_blocks_table_u32=kernel_block_table,
+        keep_v_sbuf=True,
     )
     return out[0]
