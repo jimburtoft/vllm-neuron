@@ -33,11 +33,13 @@ the default model is the unchanged BF16 path.
     of nkilib's CTE MLP (``kernels/mlp_cte_row_p``: hardware DGE for the down
     weights, all down row scales loaded up front, 8-deep gate/up and down weight
     rings, and at 384-768 tokens the I-shard exchange + add + store per hidden
-    tile) instead of stock nkilib. The config is Mistral-Small-24B at TP=4,
-    LNC=2: ROW-quantized input (``rmsnorm_quant``) of T tokens in
+    tile) instead of stock nkilib. At 128-384 tokens it also runs the pre-MLP
+    RMSNorm + ROW activation quantization itself (the ``rmsnorm_quant``
+    instruction sequence), so the separate ``rmsnorm_quant`` kernel is skipped. The config is
+    Mistral-Small-24B at TP=4, LNC=2: BF16 residual of T tokens in
     :data:`ROW_P_TOKENS` (the prefill buckets), H 5,120, I per rank 8,192,
-    NO_NORM, SiLU, BF16 out. It is bitwise identical to stock at those shapes on
-    trn2. See :func:`use_vendored_cte_row_p`.
+    SiLU, BF16 out. It is bitwise identical to stock ``rmsnorm_quant`` + MLP at
+    those shapes on trn2. See :func:`use_vendored_cte_row_p`.
 
 Decode MLP column tiling is turned off above 7,168 intermediate per rank (TP=1
 at Mistral-7B), where nkilib's TKG kernel with column tiling fails validation
@@ -267,6 +269,9 @@ def use_vendored_row_t8(
 
 # The one prefill config the vendored CTE kernel was validated at (bitwise vs stock nkilib on trn2).
 ROW_P_TOKENS = (128, 256, 384, 512, 768, 1024, 1536, 2048)
+# Token counts at which the vendored kernel also runs the pre-MLP RMSNorm + ROW quantization (measured
+# faster than rmsnorm_quant + the vendored kernel only here; above, rmsnorm_quant stays a separate kernel).
+ROW_P_FUSED_NORM_TOKENS = (128, 256, 384)
 ROW_P_HIDDEN = 5120
 ROW_P_INTERMEDIATE_PER_RANK = 8192
 ROW_P_LNC = 2
@@ -287,7 +292,9 @@ def use_vendored_cte_row_p(
 ) -> bool:
     """Exact-config guard for the vendored prefill MLP. Every other config goes to stock nkilib.
 
-    ``x_dtype`` is the dtype of the kernel input (the packed ``rmsnorm_quant`` ROW output).
+    ``x_dtype`` is the dtype of the raw residual and ``has_norm`` whether the pre-MLP RMSNorm
+    weight is given. At :data:`ROW_P_FUSED_NORM_TOKENS` the vendored kernel takes both and runs
+    RMSNorm + ROW quantization itself; at the other tokens it takes the ``rmsnorm_quant`` output.
     """
     return (
         enabled
@@ -296,8 +303,8 @@ def use_vendored_cte_row_p(
         and H == ROW_P_HIDDEN
         and I == ROW_P_INTERMEDIATE_PER_RANK
         and lnc == ROW_P_LNC
-        and not has_norm
-        and x_dtype == torch.float8_e4m3fn
+        and has_norm
+        and x_dtype == torch.bfloat16
         and weight_dtype == torch.float8_e4m3fn
         and output_dtype == torch.bfloat16
     )
@@ -382,13 +389,32 @@ def fp8_row_mlp(
             dequantize(down_w, down_s, x.dtype),
         )
 
+    lnc = get_logical_nc_config()
+    # At ROW_P_FUSED_NORM_TOKENS the vendored prefill kernel runs the RMSNorm + ROW quantization itself
+    # (the rmsnorm_quant instruction sequence): it takes the raw residual and ln_w, rmsnorm_quant is skipped.
+    vendored_cte = use_vendored_cte_row_p(
+        enabled=fp8_mlp_cte_vendored(),
+        use_cte=use_cte,
+        T=T,
+        H=H,
+        I=gate_w.shape[1],
+        lnc=lnc,
+        has_norm=ln_w is not None,
+        x_dtype=x.dtype,
+        weight_dtype=gate_w.dtype,
+        output_dtype=output_dtype,
+    )
     if use_cte:
         if ln_w is None:
             raise ValueError("FP8 MLP prefill needs the raw residual and ln_w")
-        hidden = NF.rmsnorm_quant(
-            x, ln_w.view(1, -1), None, eps=eps, quantization_type=QuantizationType.ROW
-        )
-        norm_type, norm_w, mode = NormType.NO_NORM, None, ComputationMode.AUTO
+        if vendored_cte and T in ROW_P_FUSED_NORM_TOKENS:
+            hidden = x
+            norm_type, norm_w, mode = NormType.RMS_NORM, ln_w.view(1, -1), ComputationMode.AUTO
+        else:
+            hidden = NF.rmsnorm_quant(
+                x, ln_w.view(1, -1), None, eps=eps, quantization_type=QuantizationType.ROW
+            )
+            norm_type, norm_w, mode = NormType.NO_NORM, None, ComputationMode.AUTO
         column_tiling = True
     else:
         hidden = x
@@ -399,7 +425,6 @@ def fp8_row_mlp(
         )
         column_tiling = decode_column_tiling(gate_w.shape[1], fp8=True) is None
 
-    lnc = get_logical_nc_config()
     vendored = use_vendored_row_t8(
         enabled=fp8_mlp_t8_vendored(),
         is_decode=not use_cte and mode == ComputationMode.DECODE,
@@ -410,18 +435,6 @@ def fp8_row_mlp(
         column_tiling=column_tiling,
         has_norm=norm_type == NormType.RMS_NORM and norm_w is not None,
         x_dtype=x.dtype,
-        weight_dtype=gate_w.dtype,
-        output_dtype=output_dtype,
-    )
-    vendored_cte = use_vendored_cte_row_p(
-        enabled=fp8_mlp_cte_vendored(),
-        use_cte=use_cte and mode == ComputationMode.AUTO,
-        T=T,
-        H=H,
-        I=gate_w.shape[1],
-        lnc=lnc,
-        has_norm=norm_type != NormType.NO_NORM or norm_w is not None,
-        x_dtype=hidden.dtype,
         weight_dtype=gate_w.dtype,
         output_dtype=output_dtype,
     )
