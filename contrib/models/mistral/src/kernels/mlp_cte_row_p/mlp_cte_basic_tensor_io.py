@@ -455,6 +455,8 @@ def load_norm_quant_hidden_tensor_tile(
     what the deployed rmsnorm_quant -> CTE path loads: sum of squares (ACT activation_reduce), rsqrt(. / H + eps), x *
     inv_rms * gamma (rounded to bf16), |x| max, / FP8 max, max(., 1e-6), reciprocal, multiply (DVE) to fp8.
     The norm scratch is on the heap (disjoint from the weight rings on the stack) and freed before returning.
+    Each subtile has its own input buffer, so subtile k+1's load and norm do not wait for subtile k's quantization
+    (the sum-of-squares and abs-max elementwise scratch is shared; only its reductions are used).
     """
     bxs_dim_tile = tile_info.bxs_dim_tile
     SUB = bxs_dim_tile.subtile_dim_info.tile_size
@@ -467,7 +469,7 @@ def load_norm_quant_hidden_tensor_tile(
     hidden_hbm_view = _reshape_io_tensor(constants, mlp_params.hidden_tensor)
     S = hidden_hbm_view.shape[1]
     tensor_bxs_offset = constants.get_bxs_offset()
-    NBUF = min(COUNT, 2)
+    NBUF = COUNT
 
     squared = sbm.alloc_heap((SUB, H), dtype=nl.float32, buffer=nl.sbuf, name=indices.get_tensor_name("nq_squared", "all"))
     abs_scratch = sbm.alloc_heap(
