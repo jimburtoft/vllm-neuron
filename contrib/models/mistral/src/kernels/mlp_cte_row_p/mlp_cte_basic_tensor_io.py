@@ -328,6 +328,7 @@ def load_source_projection_row_scales(
         src=src_proj_scales_hbm[
             nl.ds(0, nl.tile_size.pmax), nl.ds(constants.get_intermediate_offset(), mlp_params.intermediate_size)
         ],
+        dge_mode=_nq_setup_dge_mode(mlp_params, tile_info),
     )
     return src_proj_scales_sbuf
 
@@ -417,6 +418,14 @@ def _load_and_multiply_static_weight_scales(
     )
 
 
+def _nq_setup_dge_mode(mlp_params: MLPParameters, tile_info: MLPCTEBasicTileInfo):
+    """Vendored (F3): with the fused norm, the gamma and gate/up ROW scale loads use hardware DGE above one BxS
+    subtile (measured faster there, slower at one subtile); else the compiler picks (stock)."""
+    if norm_quant_fused_active(mlp_params) and tile_info.bxs_dim_tile.subtile_dim_info.tile_count > 1:
+        return nisa.dge_mode.hwdge
+    return nisa.dge_mode.unknown
+
+
 def norm_quant_fused_active(mlp_params: MLPParameters) -> bool:
     """Vendored (F4): bf16 residual in, RMS norm + ROW quantization in the kernel (rmsnorm_quant's math)."""
     return (
@@ -427,7 +436,9 @@ def norm_quant_fused_active(mlp_params: MLPParameters) -> bool:
     )
 
 
-def load_norm_gamma_broadcast(mlp_params: MLPParameters, constants: MLPCTEConstants, sbm: SbufManager, name: str):
+def load_norm_gamma_broadcast(
+    mlp_params: MLPParameters, constants: MLPCTEConstants, sbm: SbufManager, name: str, tile_info: MLPCTEBasicTileInfo
+):
     """Vendored (F4): ln_w [1, H] broadcast to all partitions in SBUF (exact bf16 values), loaded once."""
     H = mlp_params.hidden_size
     gamma_hbm = mlp_params.norm_params.normalization_weights_tensor
@@ -435,6 +446,7 @@ def load_norm_gamma_broadcast(mlp_params: MLPParameters, constants: MLPCTEConsta
     nisa.dma_copy(
         dst=gamma_sbuf[0 : nl.tile_size.pmax, 0:H],
         src=gamma_hbm.ap([[0, nl.tile_size.pmax], [1, H]], offset=0),
+        dge_mode=_nq_setup_dge_mode(mlp_params, tile_info),
     )
     return gamma_sbuf
 
@@ -539,6 +551,7 @@ def norm_quant_subtile(
         nisa.dma_copy(
             dst=x[0:p, 0:H],
             src=hidden_hbm_view.ap([[H, p], [1, H]], offset=indices.batch_idx * S * H + start * H),
+            dge_mode=nisa.dge_mode.hwdge,
         )
         nisa.activation_reduce(
             dst=abs_scratch[0:p, 0:H],

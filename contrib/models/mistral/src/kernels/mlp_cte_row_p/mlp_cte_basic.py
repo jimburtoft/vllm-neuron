@@ -577,7 +577,9 @@ def _mlp_cte_single_shard(
     # in the hidden transpose.
     nq_fused = norm_quant_fused_active(mlp_params)
     nq_gamma_sbuf = (
-        load_norm_gamma_broadcast(mlp_params, constants, sbm, f"nq_gamma__shard{shard_idx}__prog{program_id}")
+        load_norm_gamma_broadcast(
+            mlp_params, constants, sbm, f"nq_gamma__shard{shard_idx}__prog{program_id}", tile_info
+        )
         if nq_fused
         else None
     )
