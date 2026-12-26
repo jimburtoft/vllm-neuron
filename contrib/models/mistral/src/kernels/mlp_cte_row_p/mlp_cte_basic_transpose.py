@@ -141,7 +141,11 @@ def transpose_intermediate_tensor_tile(
     int_tile_sbuf_list: list[nl.NkiTensor],
     output_tile_sbuf_list: list[nl.NkiTensor],
     sbm: SbufManager,
+    bxs_subtile_indices: list[int] | None = None,
+    name_suffix: str = "",
+    psum_banks: list[int] | None = None,
 ):
+    """Transpose the intermediate subtiles (all, or the ``bxs_subtile_indices`` group) in place."""
     bxs_dim_tile = tile_info.bxs_dim_tile
     int_dim_tile = tile_info.xpose_intermediate_dim_tile
     BXS_SUBTILE_COUNT = bxs_dim_tile.subtile_dim_info.tile_count
@@ -166,7 +170,7 @@ def transpose_intermediate_tensor_tile(
             dtype=constants.xpose_data_type,
             buffer=nl.psum,
             address=(0, bank * PSUM_BANK_SIZE) if sbm else None,
-            name=indices.get_tensor_name("int_transpose_res_psum", f"bank{bank}"),
+            name=indices.get_tensor_name("int_transpose_res_psum", f"bank{bank}{name_suffix}"),
         )
         res_psum_list.append(psum_tensor)
 
@@ -174,12 +178,17 @@ def transpose_intermediate_tensor_tile(
         bxs_start = bxs_dim_tile.get_subtile_start(indices.bxs_tile_idx, bxs_subtile_idx)
         bxs_subtile_rest = tensor_bxs_size - bxs_start
 
+        if bxs_subtile_indices != None and bxs_subtile_idx not in bxs_subtile_indices:
+            continue
+
         if bxs_subtile_rest > 0:
             for int_tile_idx in range(int_dim_tile.tile_count):
                 int_tile_rest = mlp_params.intermediate_size - (int_tile_idx * int_dim_tile.tile_size)
 
                 if int_tile_rest > 0:  # pragma: no branch - tile index < tile_count implies remainder>0, false arc dead
                     psum_bank = (bxs_subtile_idx * int_dim_tile.tile_count + int_tile_idx) % NUM_HW_PSUM_BANKS
+                    if psum_banks != None:
+                        psum_bank = psum_banks[(bxs_subtile_idx * int_dim_tile.tile_count + int_tile_idx) % len(psum_banks)]
 
                     _perform_intermediate_transpose(
                         mlp_params,

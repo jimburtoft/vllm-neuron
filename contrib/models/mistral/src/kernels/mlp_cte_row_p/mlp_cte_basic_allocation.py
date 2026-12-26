@@ -188,6 +188,7 @@ def allocate_down_projection_weights(
     down_proj_weights_sbuf: list,
     alloc: Callable,
     sbm: SbufManager,
+    ring_count: int | None = None,
 ):
     weights_tensor_shape, weights_tensor_dtype = get_down_weights_tensor_info(
         mlp_params,
@@ -211,6 +212,8 @@ def allocate_down_projection_weights(
         down_proj_ring_count = get_down_proj_weights_alloc_ring_buffer_count(
             constants, tile_info.down_proj_weights_hidden_dma_tile
         )
+    if ring_count != None:
+        down_proj_ring_count = ring_count
     actual_down_proj_weights_buffer_count = min(
         sbm.get_free_space() // weights_tensor_size,
         down_proj_ring_count,

@@ -68,10 +68,17 @@ from nkilib.core.mlp.mlp_cte.basic.mlp_cte_basic_norm import (
 )
 from .mlp_cte_basic_projection import (
     _perform_gate_up_projection,
+    down_hidden_dma_tiles,
+    load_down_row_scales,
     perform_down_projection,
     sync_down_proj_results_across_int_dim,
 )
-from .mlp_cte_basic_quantization import perform_intermediate_quantization
+from .mlp_cte_basic_quantization import (
+    begin_intermediate_row_quantization,
+    end_intermediate_row_quantization,
+    intermediate_row_quantize_subtile,
+    perform_intermediate_quantization,
+)
 from .mlp_cte_basic_tensor_io import (
     begin_norm_quant,
     end_norm_quant,
@@ -89,6 +96,7 @@ from .mlp_cte_basic_tensor_io import (
 )
 from .mlp_cte_basic_tile_info import (
     MLPCTEBasicTileInfo,
+    get_down_proj_weights_alloc_ring_buffer_count,
     build_mlp_cte_basic_tile_info,
 )
 from .mlp_cte_basic_transpose import (
@@ -257,6 +265,153 @@ def _norm_quant_gate_first(
         "matmul": True,
         "evict": True,
     }
+
+
+def _quant_down_first(
+    mlp_params: MLPParameters,
+    tile_info: MLPCTEBasicTileInfo,
+    constants: MLPCTEConstants,
+    indices: MlpBxsIndices,
+    program_id: int,
+    src_proj_res_sbuf_list: list,
+    output_tile_sbuf_list: list,
+    output_tensor_hbm: nl.NkiTensor,
+    sbm: SbufManager,
+    down_proj_weights_sbuf_list: list,
+):
+    """Vendored (F4): ROW act-quant + intermediate transpose + first down hidden DMA tile per BxS subtile.
+
+    Allocates (heap, in this order, as the stock flow) the dequant scales, the fp8 intermediate, the R6 receive
+    buffers and the down weight ring, sized to hold every I tile of one hidden DMA tile so its weights are
+    loaded once. Per subtile: ROW quant (same ops), intermediate transpose (PSUM banks other than the previous
+    subtile's down banks), the down matmuls + eviction of the first hidden DMA tile. Then the rest of the down
+    projection as stock. Closes the 'intermediate_alive' scope. Same accumulation order and ops: bitwise.
+    Returns the R6 tail dict (None when the tail is not overlapped).
+    """
+    bxs_dim_tile = tile_info.bxs_dim_tile
+    COUNT = bxs_dim_tile.subtile_dim_info.tile_count
+    SUB = bxs_dim_tile.subtile_dim_info.tile_size
+    HIDDEN_TILES_PER_DMA = tile_info.down_proj_weights_hidden_dma_tile.subtile_dim_info.tile_count
+    INT_DR_TILES = get_ceil_quotient(mlp_params.intermediate_size, 2 * tile_info.down_proj_intermediate_dim_tile.tile_size)
+
+    intermediate_dequant_scales_sbuf_list = []
+    for bxs_subtile_idx in range(COUNT):
+        intermediate_dequant_scales_sbuf_list.append(
+            sbm.alloc_heap(
+                (SUB, 1),
+                dtype=nl.float32,
+                name=indices.get_tensor_name('intermediate_scale_tensor', f'subbxs{bxs_subtile_idx}'),
+            )
+        )
+    intermediate_tensor_sbuf_list = []
+    allocate_intermediate_tensor_tile(
+        mlp_params,
+        tile_info,
+        constants,
+        indices,
+        'intermediate_tensor',
+        constants.down_proj_quant_data_type,
+        intermediate_tensor_sbuf_list,
+        sbm.alloc_heap,
+    )
+    tail = None
+    if (
+        constants.sharded_dim == ShardedDim.INTERMEDIATE
+        and mlp_params.batch_size * mlp_params.sequence_len in R6_OVERLAP_TAIL_TOKENS
+    ):
+        recv_sbuf_list = []
+        for bxs_subtile_idx in range(COUNT):
+            recv_sbuf_list.append(
+                sbm.alloc_heap(
+                    (SUB, mlp_params.hidden_size // 2),
+                    dtype=constants.compute_data_type,
+                    buffer=nl.sbuf,
+                    name=indices.get_tensor_name("other_core_result_tensor_sbuf", f"subbxs{bxs_subtile_idx}"),
+                )
+            )
+        tail = {"recv_sbuf_list": recv_sbuf_list, "output_tensor_hbm": output_tensor_hbm}
+    allocate_down_projection_weights(
+        mlp_params,
+        tile_info,
+        constants,
+        indices,
+        down_proj_weights_sbuf_list,
+        sbm.alloc_heap,
+        sbm,
+        ring_count=max(INT_DR_TILES, get_down_proj_weights_alloc_ring_buffer_count(
+            constants, tile_info.down_proj_weights_hidden_dma_tile
+        )),
+    )
+    resident = len(down_proj_weights_sbuf_list) >= INT_DR_TILES
+    row_scales = load_down_row_scales(mlp_params, tile_info, constants, indices, tail, sbm)
+    n_hidden_dma = len(down_hidden_dma_tiles(mlp_params, tile_info, constants, indices, tail))
+    down_bias = None
+
+    def down(hidden_dma_tiles, bxs_subtiles, load, matmul, evict, tail_step, name_suffix):
+        perform_down_projection(
+            mlp_params,
+            tile_info,
+            constants,
+            indices,
+            intermediate_tensor_sbuf_list,
+            mlp_params.down_proj_weights_tensor,
+            down_proj_weights_sbuf_list,
+            down_bias,
+            None,
+            intermediate_dequant_scales_sbuf_list,
+            output_tile_sbuf_list,
+            sbm,
+            tail,
+            schedule={
+                "hidden_dma_tiles": hidden_dma_tiles,
+                "int_tiles": None,
+                "bxs_subtiles": bxs_subtiles,
+                "load": load,
+                "matmul": matmul,
+                "evict": evict,
+                "tail_step": tail_step,
+                "row_scales": row_scales,
+                "psum": None,
+                "name_suffix": name_suffix,
+            },
+        )
+
+    rq_state = begin_intermediate_row_quantization(mlp_params, tile_info, constants, indices, sbm)
+    for i in range(COUNT):
+        intermediate_row_quantize_subtile(
+            mlp_params,
+            tile_info,
+            constants,
+            indices.bxs_tile_idx,
+            i,
+            rq_state,
+            src_proj_res_sbuf_list,
+            intermediate_tensor_sbuf_list,
+            intermediate_dequant_scales_sbuf_list,
+        )
+        transpose_intermediate_tensor_tile(
+            mlp_params,
+            tile_info,
+            constants,
+            indices,
+            intermediate_tensor_sbuf_list,
+            intermediate_tensor_sbuf_list,
+            sbm,
+            bxs_subtile_indices=[i],
+            name_suffix=f"__sub{i}",
+            psum_banks=[b for b in range(NUM_HW_PSUM_BANKS) if b // HIDDEN_TILES_PER_DMA != i - 1],
+        )
+        down([0], [i], (i == 0) or not resident, True, True, False, f"__dfirst{i}")
+    end_intermediate_row_quantization(sbm)
+    sbm.close_scope()  # intermediate_alive (free src_proj_res_sbuf)
+
+    if tail != None:
+        down([0], None, False, False, False, True, "__dtail0")
+    if n_hidden_dma > 1:
+        down([t for t in range(1, n_hidden_dma)], None, True, True, True, True, "")
+    for _ in range(len(row_scales)):
+        sbm.pop_heap()  # down_weight_scale
+    return tail
 
 
 def _execute_on_shard(
@@ -637,105 +792,128 @@ def _mlp_cte_single_shard(
                 sbm.alloc_heap,
             )
 
-            if mlp_params.quant_params.is_quant():
-                intermediate_dequant_scales_sbuf_list = []
-                for bxs_subtile_idx in range(tile_info.bxs_dim_tile.subtile_dim_info.tile_count):
-                    if mlp_params.quant_params.is_quant_row():
-                        intermediate_dequant_scales_sbuf = sbm.alloc_heap(
-                            (tile_info.bxs_dim_tile.subtile_dim_info.tile_size, 1),
-                            dtype=nl.float32,
-                            name=indices.get_tensor_name('intermediate_scale_tensor', f'subbxs{bxs_subtile_idx}'),
-                        )
-                        intermediate_dequant_scales_sbuf_list.append(intermediate_dequant_scales_sbuf)
-                intermediate_tensor_sbuf_list = []
-                allocate_intermediate_tensor_tile(
+            # Vendored (F4): ROW quant, intermediate transpose and the first hidden DMA tile of the down projection
+            # per BxS subtile, so the down matmuls start after subtile 0's act-quant instead of after all of them.
+            down_proj_weights_sbuf_list = []
+            down_first = (
+                mlp_params.quant_params.is_quant_row()
+                and tile_info.bxs_dim_tile.subtile_dim_info.tile_count > 1
+                and not lora.has("down")
+            )
+            if down_first:
+                tail = _quant_down_first(
                     mlp_params,
                     tile_info,
                     constants,
                     indices,
-                    'intermediate_tensor',
-                    constants.down_proj_quant_data_type,
-                    intermediate_tensor_sbuf_list,
-                    sbm.alloc_heap,
-                )
-                perform_intermediate_quantization(
-                    mlp_params,
-                    tile_info,
-                    constants,
-                    indices,
-                    bxs_tile_idx,
+                    program_id,
                     src_proj_res_sbuf_list,
-                    intermediate_tensor_sbuf_list,
-                    intermediate_dequant_scales_sbuf_list,
-                    down_proj_static_input_scales_sbuf,
+                    output_tile_sbuf_list,
+                    output_tensor_hbm,
+                    sbm,
+                    down_proj_weights_sbuf_list,
+                )
+                overlap_tail = tail != None
+            else:
+                if mlp_params.quant_params.is_quant():
+                    intermediate_dequant_scales_sbuf_list = []
+                    for bxs_subtile_idx in range(tile_info.bxs_dim_tile.subtile_dim_info.tile_count):
+                        if mlp_params.quant_params.is_quant_row():
+                            intermediate_dequant_scales_sbuf = sbm.alloc_heap(
+                                (tile_info.bxs_dim_tile.subtile_dim_info.tile_size, 1),
+                                dtype=nl.float32,
+                                name=indices.get_tensor_name('intermediate_scale_tensor', f'subbxs{bxs_subtile_idx}'),
+                            )
+                            intermediate_dequant_scales_sbuf_list.append(intermediate_dequant_scales_sbuf)
+                    intermediate_tensor_sbuf_list = []
+                    allocate_intermediate_tensor_tile(
+                        mlp_params,
+                        tile_info,
+                        constants,
+                        indices,
+                        'intermediate_tensor',
+                        constants.down_proj_quant_data_type,
+                        intermediate_tensor_sbuf_list,
+                        sbm.alloc_heap,
+                    )
+                    perform_intermediate_quantization(
+                        mlp_params,
+                        tile_info,
+                        constants,
+                        indices,
+                        bxs_tile_idx,
+                        src_proj_res_sbuf_list,
+                        intermediate_tensor_sbuf_list,
+                        intermediate_dequant_scales_sbuf_list,
+                        down_proj_static_input_scales_sbuf,
+                        sbm,
+                    )
+                    sbm.close_scope()  # intermediate_alive (free src_proj_res_sbuf)
+                else:
+                    intermediate_dequant_scales_sbuf_list = None
+                    intermediate_tensor_sbuf_list = src_proj_res_sbuf_list
+
+                # Vendored (R6): the peer's partial sums arrive during the down projection, so the receive
+                # buffers (stock: allocated after it, same size) are allocated before the down weight ring.
+                # Measured on trn2 (bitwise either way): faster at these token counts only; slower at 128 and >= 1024.
+                overlap_tail = (
+                    constants.sharded_dim == ShardedDim.INTERMEDIATE
+                    and mlp_params.quant_params.is_quant()
+                    and mlp_params.batch_size * mlp_params.sequence_len in R6_OVERLAP_TAIL_TOKENS
+                )
+                tail = None
+                if overlap_tail:
+                    recv_sbuf_list = []
+                    for bxs_subtile_idx in range(tile_info.bxs_dim_tile.subtile_dim_info.tile_count):
+                        recv_sbuf_list.append(
+                            sbm.alloc_heap(
+                                (tile_info.bxs_dim_tile.subtile_dim_info.tile_size, mlp_params.hidden_size // 2),
+                                dtype=constants.compute_data_type,
+                                buffer=nl.sbuf,
+                                name=indices.get_tensor_name("other_core_result_tensor_sbuf", f"subbxs{bxs_subtile_idx}"),
+                            )
+                        )
+                    tail = {"recv_sbuf_list": recv_sbuf_list, "output_tensor_hbm": output_tensor_hbm}
+
+                down_proj_weights_sbuf_list = []
+                allocate_down_projection_weights(
+                    mlp_params,
+                    tile_info,
+                    constants,
+                    indices,
+                    down_proj_weights_sbuf_list,
+                    sbm.alloc_heap,
                     sbm,
                 )
-                sbm.close_scope()  # intermediate_alive (free src_proj_res_sbuf)
-            else:
-                intermediate_dequant_scales_sbuf_list = None
-                intermediate_tensor_sbuf_list = src_proj_res_sbuf_list
 
-            # Vendored (R6): the peer's partial sums arrive during the down projection, so the receive
-            # buffers (stock: allocated after it, same size) are allocated before the down weight ring.
-            # Measured on trn2 (bitwise either way): faster at these token counts only; slower at 128 and >= 1024.
-            overlap_tail = (
-                constants.sharded_dim == ShardedDim.INTERMEDIATE
-                and mlp_params.quant_params.is_quant()
-                and mlp_params.batch_size * mlp_params.sequence_len in R6_OVERLAP_TAIL_TOKENS
-            )
-            tail = None
-            if overlap_tail:
-                recv_sbuf_list = []
-                for bxs_subtile_idx in range(tile_info.bxs_dim_tile.subtile_dim_info.tile_count):
-                    recv_sbuf_list.append(
-                        sbm.alloc_heap(
-                            (tile_info.bxs_dim_tile.subtile_dim_info.tile_size, mlp_params.hidden_size // 2),
-                            dtype=constants.compute_data_type,
-                            buffer=nl.sbuf,
-                            name=indices.get_tensor_name("other_core_result_tensor_sbuf", f"subbxs{bxs_subtile_idx}"),
-                        )
-                    )
-                tail = {"recv_sbuf_list": recv_sbuf_list, "output_tensor_hbm": output_tensor_hbm}
+                transpose_intermediate_tensor_tile(
+                    mlp_params,
+                    tile_info,
+                    constants,
+                    indices,
+                    intermediate_tensor_sbuf_list,
+                    intermediate_tensor_sbuf_list,
+                    sbm,
+                )
 
-            down_proj_weights_sbuf_list = []
-            allocate_down_projection_weights(
-                mlp_params,
-                tile_info,
-                constants,
-                indices,
-                down_proj_weights_sbuf_list,
-                sbm.alloc_heap,
-                sbm,
-            )
-
-            transpose_intermediate_tensor_tile(
-                mlp_params,
-                tile_info,
-                constants,
-                indices,
-                intermediate_tensor_sbuf_list,
-                intermediate_tensor_sbuf_list,
-                sbm,
-            )
-
-            perform_down_projection(
-                mlp_params,
-                tile_info,
-                constants,
-                indices,
-                intermediate_tensor_sbuf_list,
-                mlp_params.down_proj_weights_tensor,
-                down_proj_weights_sbuf_list,
-                # Sharded on I, the cores' partial sums are added together, so only program 0 adds the bias.
-                None
-                if constants.sharded_dim == ShardedDim.INTERMEDIATE and program_id != 0
-                else down_proj_bias_tensor_sbuf,
-                down_proj_static_weight_scales_sbuf,
-                intermediate_dequant_scales_sbuf_list,
-                output_tile_sbuf_list,
-                sbm,
-                tail,
-            )
+                perform_down_projection(
+                    mlp_params,
+                    tile_info,
+                    constants,
+                    indices,
+                    intermediate_tensor_sbuf_list,
+                    mlp_params.down_proj_weights_tensor,
+                    down_proj_weights_sbuf_list,
+                    # Sharded on I, the cores' partial sums are added together, so only program 0 adds the bias.
+                    None
+                    if constants.sharded_dim == ShardedDim.INTERMEDIATE and program_id != 0
+                    else down_proj_bias_tensor_sbuf,
+                    down_proj_static_weight_scales_sbuf,
+                    intermediate_dequant_scales_sbuf_list,
+                    output_tile_sbuf_list,
+                    sbm,
+                    tail,
+                )
 
             # LoRA down delta (intermediate @ down_A) @ down_B, added before the cross-shard sync so
             # INTERMEDIATE-sharded partials are summed correctly.

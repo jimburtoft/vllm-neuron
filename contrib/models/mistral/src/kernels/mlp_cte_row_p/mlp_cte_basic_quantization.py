@@ -224,3 +224,92 @@ def _perform_intermediate_row_quantization(
 
     if sbm != None:  # pragma: no branch - sbm always non-None, sbm-None arc dead
         sbm.close_scope()  # row_quantization
+
+
+def begin_intermediate_row_quantization(
+    mlp_params: MLPParameters,
+    tile_info: MLPCTEBasicTileInfo,
+    constants: MLPCTEConstants,
+    indices: MlpBxsIndices,
+    sbm: SbufManager,
+) -> dict:
+    """Vendored (F4): the scratch of _perform_intermediate_row_quantization, for per-subtile calls."""
+    BXS_SUBTILE_COUNT = tile_info.bxs_dim_tile.subtile_dim_info.tile_count
+    sbm.open_scope("row_quantization")
+    quant_scales_sbuf_list = []
+    for bxs_subtile_idx in range(BXS_SUBTILE_COUNT):
+        quant_scales_sbuf_list.append(
+            sbm.alloc_stack(
+                (tile_info.bxs_dim_tile.subtile_dim_info.tile_size, 1),
+                dtype=nl.float32,
+                name=indices.get_tensor_name('intermediate_quant_scale_tensor', f'subbxs{bxs_subtile_idx}'),
+            )
+        )
+    return {"scales": quant_scales_sbuf_list}
+
+
+def end_intermediate_row_quantization(sbm: SbufManager):
+    sbm.close_scope()  # row_quantization
+
+
+def intermediate_row_quantize_subtile(
+    mlp_params: MLPParameters,
+    tile_info: MLPCTEBasicTileInfo,
+    constants: MLPCTEConstants,
+    bxs_tile_idx: int,
+    bxs_subtile_idx: int,
+    state: dict,
+    src_proj_res_sbuf_list: list[nl.NkiTensor],
+    quantized_output_sbuf_list: list[nl.NkiTensor],
+    row_dequant_scales_sbuf_list: list[nl.NkiTensor],
+):
+    """The ops of _perform_intermediate_row_quantization for one BxS subtile (same instructions)."""
+    bxs_dim_tile = tile_info.bxs_dim_tile
+    int_dim_tile = tile_info.src_proj_intermediate_dim_tile
+    bias_vector = constants.bxs_dim_subtile_zero_bias_vector_sbuf
+    max_pos_val = get_max_positive_value_for_dtype(constants.down_proj_quant_data_type)
+    rounded_intermediate_dim = int_dim_tile.tile_count * int_dim_tile.tile_size
+    SUB = bxs_dim_tile.subtile_dim_info.tile_size
+    I = mlp_params.intermediate_size
+
+    p = bxs_dim_tile.get_subtile_bound(bxs_tile_idx, bxs_subtile_idx)
+    if p > 0:
+        src = src_proj_res_sbuf_list[bxs_subtile_idx].reshape((SUB, rounded_intermediate_dim))
+        dst = quantized_output_sbuf_list[bxs_subtile_idx].reshape((SUB, rounded_intermediate_dim))
+        dq = row_dequant_scales_sbuf_list[bxs_subtile_idx]
+        qs = state["scales"][bxs_subtile_idx]
+        if mlp_params.quant_params.has_clipping_bound():
+            nisa.tensor_scalar(
+                dst=src[:p, :I],
+                data=src[:p, :I],
+                op0=nl.minimum,
+                operand0=mlp_params.quant_params.clipping_bound,
+                op1=nl.maximum,
+                operand1=-mlp_params.quant_params.clipping_bound,
+            )
+        # Only the abs-max reduction is used; the elementwise output goes to this subtile's fp8 tile, which the
+        # quantization below overwrites (no scratch).
+        nisa.tensor_scalar_reduce(
+            dst=dst[:p, :I],
+            data=src[:p, :I],
+            op0=nl.abs,
+            operand0=0.0,
+            reduce_op=nl.maximum,
+            reduce_res=dq[:p, 0:1],
+        )
+        nisa.tensor_scalar(
+            dst=dq[:p, 0:1],
+            data=dq[:p, 0:1],
+            op0=nl.multiply,
+            operand0=1.0 / max_pos_val,
+            op1=nl.maximum,
+            operand1=_MINVAL,
+        )
+        nisa.reciprocal(dst=qs[:p, 0:1], data=dq[:p, 0:1])
+        nisa.activation(
+            dst=dst[:p, :I],
+            data=src[:p, :I],
+            op=nl.copy,
+            scale=qs[:p, 0:1],
+            bias=bias_vector[:p, 0:1],
+        )

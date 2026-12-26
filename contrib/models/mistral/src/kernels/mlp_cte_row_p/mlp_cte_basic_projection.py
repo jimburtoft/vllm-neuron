@@ -47,9 +47,16 @@ def perform_down_projection(
     output_tile_sbuf_list: list[nl.NkiTensor],
     sbm: SbufManager,
     tail: dict | None = None,
+    schedule: dict | None = None,
 ):
     """
     Perform down projection [BxS, I] -> [BxS, H] with optional dequantization.
+
+    ``schedule`` (ROW only, vendored F4): ``{"hidden_dma_tiles": [...] | None, "int_tiles": [...] | None,
+    "bxs_subtiles": [...] | None, "load", "matmul", "evict", "tail_step": bool, "row_scales": list,
+    "psum": list | None, "name_suffix": str}`` runs only those hidden DMA tiles (processing positions) x
+    double-row I tiles x BxS subtiles and the selected parts. ``row_scales`` are the down weight row scales
+    loaded by load_down_row_scales; ``psum`` is the PSUM list of an accumulation group split over calls.
 
     Routes to standard or quantized implementation based on quantization type.
 
@@ -82,9 +89,11 @@ def perform_down_projection(
             output_tile_sbuf_list,
             sbm,
             tail,
+            schedule,
         )
     else:
         kernel_assert(tail == None, "the overlapped I-shard tail is ROW/STATIC only")
+        kernel_assert(schedule == None, "a split down schedule is ROW/STATIC only")
         _perform_standard_down_projection(
             mlp_params,
             tile_info,
@@ -220,6 +229,7 @@ def _perform_doublerow_down_projection(
     output_tile_sbuf_list: list[nl.NkiTensor],
     sbm: SbufManager,
     tail: dict | None = None,
+    schedule: dict | None = None,
 ):
     """
     Perform quantized (ROW/STATIC) down projection with double-row matmul optimization.
@@ -258,8 +268,19 @@ def _perform_doublerow_down_projection(
         HALF_H = mlp_params.hidden_size // 2
 
     int_doublerow_tiles = TiledRange(mlp_params.intermediate_size, 2 * I_TILE_SIZE)
+    sel_hidden_dma_tiles = None if schedule == None else schedule["hidden_dma_tiles"]
+    sel_bxs_subtiles = None if schedule == None else schedule["bxs_subtiles"]
+    do_load = True if schedule == None else schedule["load"]
+    do_matmul = True if schedule == None else schedule["matmul"]
+    do_evict = True if schedule == None else schedule["evict"]
+    do_tail_step = True if schedule == None else schedule["tail_step"]
+    name_suffix = "" if schedule == None else schedule["name_suffix"]
+    sel_int_tiles = None if schedule == None else schedule["int_tiles"]
+    ext_psum = None if schedule == None else schedule["psum"]
 
-    if mlp_params.quant_params.is_quant_row():
+    if schedule != None and schedule["row_scales"] != None and mlp_params.quant_params.is_quant_row():
+        weight_row_scales_sbuf_list = schedule["row_scales"]
+    elif mlp_params.quant_params.is_quant_row():
         scales_shape, scales_dtype = get_down_weights_row_scales_tensor_info(hidden_dma_dim_tile)
         # Vendored (R5/R6): one buffer per hidden DMA tile (6 with the H/2 split of the overlapped tail).
         scales_buffer_count = len(hidden_dma_tiles)
@@ -283,21 +304,20 @@ def _perform_doublerow_down_projection(
             )
 
     for hidden_dma_tile in hidden_dma_tiles:
-        proj_results_psum_list = []
-        for psum_idx in range(NUM_HW_PSUM_BANKS):
-            psum_tensor = nl.ndarray(
-                (nl.tile_size.pmax, nl.tile_size.psum_fmax),
-                dtype=nl.float32,
-                buffer=nl.psum,
-                address=(0, psum_idx * PSUM_BANK_SIZE) if sbm else None,
-                name=indices.get_tensor_name('down_psum_tensor', f'hiddendma{hidden_dma_tile.index}__bank{psum_idx}'),
-            )
-            proj_results_psum_list.append(psum_tensor)
+        if sel_hidden_dma_tiles != None and hidden_dma_tile.index not in sel_hidden_dma_tiles:
+            continue
+        if ext_psum != None:
+            # One accumulation group split over several calls: the same PSUM tensors throughout.
+            proj_results_psum_list = ext_psum
+        else:
+            proj_results_psum_list = make_down_psum_list(indices, hidden_dma_tile.index, name_suffix)
 
         if mlp_params.quant_params.is_quant_row():
             scale_buffer_idx = hidden_dma_tile.index
 
         for int_doublerow_tile in int_doublerow_tiles:
+            if sel_int_tiles != None and int_doublerow_tile.index not in sel_int_tiles:
+                continue
             # The intermediate transpose lays each tile out as two equally sized column blocks,
             # except a trailing tile of at most I_TILE_SIZE rows which stays a single block. As
             # double_row needs two equally sized row groups, it applies exactly when the tile spans
@@ -329,17 +349,22 @@ def _perform_doublerow_down_projection(
                 [1, hidden_dma_tile.size],
             ]
 
-            nisa.dma_copy(
-                src=weights_tensor_hbm.ap(
-                    pattern=in_load_pattern, offset=in_load_offset, dtype=constants.down_proj_quant_data_type
-                ),
-                dst=weights_sbuf_view.ap(pattern=out_load_pattern, offset=0, dtype=constants.down_proj_quant_data_type),
-                # Vendored (R3): hardware DGE like the gate/up and scale loads; stock leaves the mode unset and
-                # the compiler generates these descriptors in software on GpSimd.
-                dge_mode=nisa.dge_mode.hwdge,
-            )
+            if do_load:
+                nisa.dma_copy(
+                    src=weights_tensor_hbm.ap(
+                        pattern=in_load_pattern, offset=in_load_offset, dtype=constants.down_proj_quant_data_type
+                    ),
+                    dst=weights_sbuf_view.ap(
+                        pattern=out_load_pattern, offset=0, dtype=constants.down_proj_quant_data_type
+                    ),
+                    # Vendored (R3): hardware DGE like the gate/up and scale loads; stock leaves the mode unset and
+                    # the compiler generates these descriptors in software on GpSimd.
+                    dge_mode=nisa.dge_mode.hwdge,
+                )
 
             for bxs_subtile in TiledRange(current_bxs_tile, BXS_SUBTILE_SIZE):
+                if sel_bxs_subtiles != None and bxs_subtile.index not in sel_bxs_subtiles:
+                    continue
                 source_tile_sbuf_view = source_tile_sbuf_list[bxs_subtile.index].reshape(
                     (
                         BXS_SUBTILE_SIZE,
@@ -371,14 +396,15 @@ def _perform_doublerow_down_projection(
                     )
                     weights_mm_in = weights_sbuf_view.ap(pattern=mv_pattern, offset=hidden_tile.index * H_TILE_SIZE)
 
-                    nisa.nc_matmul(
-                        dst=dst_tile,
-                        stationary=intermediate_mm_in,
-                        moving=weights_mm_in,
-                        perf_mode=('double_row' if perform_doublerow_matmul else 'none'),
-                    )
+                    if do_matmul:
+                        nisa.nc_matmul(
+                            dst=dst_tile,
+                            stationary=intermediate_mm_in,
+                            moving=weights_mm_in,
+                            perf_mode=('double_row' if perform_doublerow_matmul else 'none'),
+                        )
 
-                    if int_doublerow_tile.index == len(int_doublerow_tiles) - 1:
+                    if do_evict and int_doublerow_tile.index == len(int_doublerow_tiles) - 1:
                         output_tile = output_tile_sbuf_list[bxs_subtile.index][
                             : bxs_subtile.size,
                             nl.ds(hidden_tile.start_offset, hidden_tile.size),
@@ -413,11 +439,71 @@ def _perform_doublerow_down_projection(
                         else:
                             kernel_assert(False, "Unrecognized quantization type")
 
-        if tail != None:
+        if tail != None and do_tail_step:
             _tail_step(
                 mlp_params, constants, indices, current_bxs_tile, BXS_SUBTILE_SIZE, hidden_dma_tile,
                 hidden_dma_tile.index < TILES_PER_HALF, HALF_H, output_tile_sbuf_list, tail,
             )
+
+
+def make_down_psum_list(indices: MlpBxsIndices, hidden_dma_tile_idx: int, name_suffix: str = "") -> list:
+    """The PSUM banks of one hidden DMA tile of the quantized down projection."""
+    proj_results_psum_list = []
+    for psum_idx in range(NUM_HW_PSUM_BANKS):
+        proj_results_psum_list.append(
+            nl.ndarray(
+                (nl.tile_size.pmax, nl.tile_size.psum_fmax),
+                dtype=nl.float32,
+                buffer=nl.psum,
+                address=(0, psum_idx * PSUM_BANK_SIZE),
+                name=indices.get_tensor_name(
+                    'down_psum_tensor', f'hiddendma{hidden_dma_tile_idx}__bank{psum_idx}{name_suffix}'
+                ),
+            )
+        )
+    return proj_results_psum_list
+
+
+def down_hidden_dma_tiles(
+    mlp_params: MLPParameters, tile_info: MLPCTEBasicTileInfo, constants: MLPCTEConstants, indices: MlpBxsIndices,
+    tail: dict | None,
+) -> list:
+    """Processing order of the down projection's hidden DMA tiles (see _perform_doublerow_down_projection)."""
+    H_DMA_TILE_SIZE = tile_info.down_proj_weights_hidden_dma_tile.tile_size
+    if tail == None:
+        return TiledRange(mlp_params.hidden_size, H_DMA_TILE_SIZE)
+    return _tail_ordered_hidden_dma_tiles(mlp_params, constants, indices, H_DMA_TILE_SIZE)
+
+
+def load_down_row_scales(
+    mlp_params: MLPParameters,
+    tile_info: MLPCTEBasicTileInfo,
+    constants: MLPCTEConstants,
+    indices: MlpBxsIndices,
+    tail: dict | None,
+    sbm: SbufManager,
+) -> list:
+    """Vendored (F4): the down weight row scales (one heap buffer per hidden DMA tile), loaded up front."""
+    hidden_dma_tiles = down_hidden_dma_tiles(mlp_params, tile_info, constants, indices, tail)
+    scales_shape, scales_dtype = get_down_weights_row_scales_tensor_info(tile_info.down_proj_weights_hidden_dma_tile)
+    scales_list = []
+    for hidden_dma_tile in hidden_dma_tiles:
+        scales_list.append(
+            sbm.alloc_heap(
+                scales_shape,
+                dtype=scales_dtype,
+                name=indices.get_tensor_name('down_weight_scale', f'buffer{hidden_dma_tile.index}'),
+            )
+        )
+    for hidden_dma_tile in hidden_dma_tiles:
+        nisa.dma_copy(
+            src=mlp_params.quant_params.down_w_scale[
+                nl.ds(0, nl.tile_size.pmax), nl.ds(hidden_dma_tile.start_offset, hidden_dma_tile.size)
+            ],
+            dst=scales_list[hidden_dma_tile.index][: nl.tile_size.pmax, : hidden_dma_tile.size],
+            dge_mode=nisa.dge_mode.hwdge,
+        )
+    return scales_list
 
 
 def _tail_ordered_hidden_dma_tiles(
