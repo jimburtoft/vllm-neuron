@@ -24,6 +24,7 @@ from nkilib.core.utils.tile_info import TiledDimInfo
 from nkilib.core.utils.tiled_range import TiledRange
 from nkilib.core.mlp.mlp_parameters import MLPParameters, mlpp_has_quantized_weights
 from nkilib.core.mlp.mlp_cte.mlp_cte_constants import MlpBxsIndices, MLPCTEConstants
+from .mlp_cte_basic_tensor_io import norm_quant_fused_active
 from .mlp_cte_basic_tile_info import MLPCTEBasicTileInfo
 
 
@@ -130,6 +131,7 @@ def transpose_source_tensor_tile(
                     output_tile_sbuf_list[bxs_subtile_idx],
                     scale_sbuf,
                     bias_sbuf,
+                    norm_quant_fused_active(mlp_params),
                 )
 
 
@@ -213,6 +215,7 @@ def transpose_intermediate_tensor_tile(
                         psum_step_size,
                         res_psum_list[psum_bank],
                         output_tile_sbuf_list[bxs_subtile_idx],
+                        norm_quant_fused_active(mlp_params),
                     )
 
 
@@ -273,6 +276,7 @@ def _apply_scale_bias_if_necessary(
     output_tile_sbuf: nl.NkiTensor,
     scale_sbuf: nl.NkiTensor | None,
     bias_sbuf: nl.NkiTensor | None,
+    fused_norm: bool = False,
 ):
     bxs_dim_tile = tile_info.bxs_dim_tile
     hidden_dim_tile = tile_info.xpose_hidden_dim_tile
@@ -318,6 +322,8 @@ def _apply_scale_bias_if_necessary(
         hidden_subtile_bound = min(hidden_tile_rest, hidden_dim_tile.tile_size)
         res_psum_view = res_psum_tensor.reshape((nl.tile_size.pmax, nl.tile_size.psum_fmax, psum_step_size))
 
+        # Vendored (F5): with the fused norm and more than 2 BxS subtiles the DVE runs the other subtiles'
+        # norms while these copies are due, so they all go to ACT; else DVE and ACT alternate (stock).
         nisa.tensor_copy(
             dst=output_tile_sbuf.ap(
                 [
@@ -327,7 +333,12 @@ def _apply_scale_bias_if_necessary(
                 offset=hidden_tile_idx * hidden_dim_tile.tile_size,
             ),
             src=res_psum_view[:BXS_SUBTILE_SIZE, :hidden_subtile_bound, 0],
-            engine=nisa.vector_engine if hidden_tile_idx % 2 == 0 else nisa.scalar_engine,
+            engine=(
+                nisa.scalar_engine
+                if hidden_tile_idx % 2 == 1
+                or (fused_norm and bxs_dim_tile.subtile_dim_info.tile_count > 2)
+                else nisa.vector_engine
+            ),
         )
 
 
@@ -399,6 +410,7 @@ def _copy_intermediate_transpose_result(
     psum_step_size: int,
     res_psum_tensor: nl.NkiTensor,
     output_tile_sbuf: nl.NkiTensor,
+    fused_norm: bool = False,
 ):
     bxs_dim_tile = tile_info.bxs_dim_tile
     int_dim_tile = tile_info.xpose_intermediate_dim_tile
@@ -433,5 +445,7 @@ def _copy_intermediate_transpose_result(
             ],
             offset=0,
         ),
-        engine=nisa.vector_engine,
+        # Vendored (F5): with the fused norm on ACT (stock: DVE), so the DVE runs the next subtile's act-quant
+        # abs-max meanwhile (measured slower behind a separate rmsnorm_quant).
+        engine=nisa.scalar_engine if fused_norm else nisa.vector_engine,
     )
