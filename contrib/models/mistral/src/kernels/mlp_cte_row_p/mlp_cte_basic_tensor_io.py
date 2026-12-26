@@ -456,29 +456,35 @@ def load_norm_quant_hidden_tensor_tile(
     inv_rms * gamma (rounded to bf16), |x| max, / FP8 max, max(., 1e-6), reciprocal, multiply (DVE) to fp8.
     The norm scratch is on the heap (disjoint from the weight rings on the stack) and freed before returning.
     Each subtile has its own input buffer, so subtile k+1's load and norm do not wait for subtile k's quantization
-    (the sum-of-squares and abs-max elementwise scratch is shared; only its reductions are used).
+    (the sum-of-squares and abs-max elementwise outputs share one scratch; only their reductions are used).
     """
+    state = begin_norm_quant(mlp_params, tile_info, constants, indices, sbm)
+    for i in range(tile_info.bxs_dim_tile.subtile_dim_info.tile_count):
+        norm_quant_subtile(
+            mlp_params, tile_info, constants, indices, state, i, quant_tile_sbuf_list, dequant_scales_sbuf_list, gamma_sbuf
+        )
+    end_norm_quant(state, sbm)
+
+
+def begin_norm_quant(
+    mlp_params: MLPParameters,
+    tile_info: MLPCTEBasicTileInfo,
+    constants: MLPCTEConstants,
+    indices: MlpBxsIndices,
+    sbm: SbufManager,
+) -> dict:
+    """Allocate the fused norm's heap scratch (one input buffer per BxS subtile); see load_norm_quant_hidden_tensor_tile."""
     bxs_dim_tile = tile_info.bxs_dim_tile
     SUB = bxs_dim_tile.subtile_dim_info.tile_size
     COUNT = bxs_dim_tile.subtile_dim_info.tile_count
     H = mlp_params.hidden_size
-    zero = constants.bxs_dim_subtile_zero_bias_vector_sbuf
-    eps = constants.epsilon_bias_vector_sbuf
-    qmax = get_max_positive_value_for_dtype(constants.src_proj_quant_data_type)
-    CHUNK = nl.tile_size.gemm_moving_fmax
-    hidden_hbm_view = _reshape_io_tensor(constants, mlp_params.hidden_tensor)
-    S = hidden_hbm_view.shape[1]
-    tensor_bxs_offset = constants.get_bxs_offset()
-    NBUF = COUNT
-
-    squared = sbm.alloc_heap((SUB, H), dtype=nl.float32, buffer=nl.sbuf, name=indices.get_tensor_name("nq_squared", "all"))
     abs_scratch = sbm.alloc_heap(
         (SUB, H), dtype=constants.compute_data_type, buffer=nl.sbuf, name=indices.get_tensor_name("nq_abs", "all")
     )
     in_list = []
     inv_list = []
     qs_list = []
-    for b in range(NBUF):
+    for b in range(COUNT):
         in_list.append(
             sbm.alloc_heap(
                 (SUB, H), dtype=constants.compute_data_type, buffer=nl.sbuf, name=indices.get_tensor_name("nq_in", f"buf{b}")
@@ -490,58 +496,85 @@ def load_norm_quant_hidden_tensor_tile(
         qs_list.append(
             sbm.alloc_heap((SUB, 1), dtype=nl.float32, buffer=nl.sbuf, name=indices.get_tensor_name("nq_qs", f"buf{b}"))
         )
+    return {"abs": abs_scratch, "in": in_list, "inv": inv_list, "qs": qs_list, "count": COUNT}
 
-    for i in range(COUNT):
-        p = bxs_dim_tile.get_subtile_bound(indices.bxs_tile_idx, i)
-        if p > 0:
-            b = i % NBUF
-            x = in_list[b]
-            inv = inv_list[b]
-            qs = qs_list[b]
-            dq = dequant_scales_sbuf_list[i]
-            start = bxs_dim_tile.get_subtile_start(indices.bxs_tile_idx, i) + tensor_bxs_offset
-            nisa.dma_copy(
-                dst=x[0:p, 0:H],
-                src=hidden_hbm_view.ap([[H, p], [1, H]], offset=indices.batch_idx * S * H + start * H),
-            )
-            nisa.activation_reduce(
-                dst=squared[0:p, 0:H],
-                op=nl.square,
-                data=x[0:p, 0:H],
-                reduce_op=nl.add,
-                reduce_res=inv[0:p, 0:1],
-                bias=zero[0:p, 0:1],
-                scale=1.0,
-            )
-            nisa.activation(dst=inv[0:p, 0:1], op=nl.rsqrt, data=inv[0:p, 0:1], bias=eps[0:p, 0:1], scale=1 / H)
-            for c in TiledRange(H, CHUNK):
-                nisa.scalar_tensor_tensor(
-                    dst=x[0:p, nl.ds(c.start_offset, c.size)],
-                    data=x[0:p, nl.ds(c.start_offset, c.size)],
-                    op0=nl.multiply,
-                    operand0=inv[0:p, 0:1],
-                    op1=nl.multiply,
-                    operand1=gamma_sbuf[0:p, nl.ds(c.start_offset, c.size)],
-                )
-            nisa.tensor_scalar_reduce(
-                dst=abs_scratch[0:p, 0:H],
-                data=x[0:p, 0:H],
-                op0=nl.abs,
-                operand0=0.0,
-                reduce_op=nl.maximum,
-                reduce_res=dq[0:p, 0:1],
-            )
-            nisa.activation(dst=dq[0:p, 0:1], op=nl.copy, data=dq[0:p, 0:1], scale=1 / qmax, bias=zero[0:p, 0:1])
-            nisa.tensor_scalar(dst=dq[0:p, 0:1], data=dq[0:p, 0:1], op0=nl.maximum, operand0=_NQ_MIN_DEQUANT_SCALE)
-            nisa.reciprocal(dst=qs[0:p, 0:1], data=dq[0:p, 0:1])
-            # On ACT (rmsnorm_quant uses DVE): the norm is DVE-bound, ACT has slack.
-            nisa.activation(
-                dst=quant_tile_sbuf_list[i][0:p, 0:H],
-                op=nl.copy,
-                data=x[0:p, 0:H],
-                scale=qs[0:p, 0:1],
-                bias=zero[0:p, 0:1],
-            )
 
-    for _ in range(3 * NBUF + 2):
+def end_norm_quant(state: dict, sbm: SbufManager):
+    """Free the scratch of begin_norm_quant."""
+    for _ in range(3 * state["count"] + 1):
         sbm.pop_heap()
+
+
+def norm_quant_subtile(
+    mlp_params: MLPParameters,
+    tile_info: MLPCTEBasicTileInfo,
+    constants: MLPCTEConstants,
+    indices: MlpBxsIndices,
+    state: dict,
+    i: int,
+    quant_tile_sbuf_list: list[nl.NkiTensor],
+    dequant_scales_sbuf_list: list[nl.NkiTensor],
+    gamma_sbuf: nl.NkiTensor,
+):
+    """RMS norm + ROW quantization of BxS subtile ``i`` into its fp8 tile and fp32 dequant scale."""
+    bxs_dim_tile = tile_info.bxs_dim_tile
+    H = mlp_params.hidden_size
+    zero = constants.bxs_dim_subtile_zero_bias_vector_sbuf
+    eps = constants.epsilon_bias_vector_sbuf
+    qmax = get_max_positive_value_for_dtype(constants.src_proj_quant_data_type)
+    CHUNK = nl.tile_size.gemm_moving_fmax
+    hidden_hbm_view = _reshape_io_tensor(constants, mlp_params.hidden_tensor)
+    S = hidden_hbm_view.shape[1]
+    tensor_bxs_offset = constants.get_bxs_offset()
+    # Only the reductions of the sum of squares and the abs-max are used; both elementwise outputs go to one scratch.
+    abs_scratch = state["abs"]
+
+    p = bxs_dim_tile.get_subtile_bound(indices.bxs_tile_idx, i)
+    if p > 0:
+        x = state["in"][i]
+        inv = state["inv"][i]
+        qs = state["qs"][i]
+        dq = dequant_scales_sbuf_list[i]
+        start = bxs_dim_tile.get_subtile_start(indices.bxs_tile_idx, i) + tensor_bxs_offset
+        nisa.dma_copy(
+            dst=x[0:p, 0:H],
+            src=hidden_hbm_view.ap([[H, p], [1, H]], offset=indices.batch_idx * S * H + start * H),
+        )
+        nisa.activation_reduce(
+            dst=abs_scratch[0:p, 0:H],
+            op=nl.square,
+            data=x[0:p, 0:H],
+            reduce_op=nl.add,
+            reduce_res=inv[0:p, 0:1],
+            bias=zero[0:p, 0:1],
+            scale=1.0,
+        )
+        nisa.activation(dst=inv[0:p, 0:1], op=nl.rsqrt, data=inv[0:p, 0:1], bias=eps[0:p, 0:1], scale=1 / H)
+        for c in TiledRange(H, CHUNK):
+            nisa.scalar_tensor_tensor(
+                dst=x[0:p, nl.ds(c.start_offset, c.size)],
+                data=x[0:p, nl.ds(c.start_offset, c.size)],
+                op0=nl.multiply,
+                operand0=inv[0:p, 0:1],
+                op1=nl.multiply,
+                operand1=gamma_sbuf[0:p, nl.ds(c.start_offset, c.size)],
+            )
+        nisa.tensor_scalar_reduce(
+            dst=abs_scratch[0:p, 0:H],
+            data=x[0:p, 0:H],
+            op0=nl.abs,
+            operand0=0.0,
+            reduce_op=nl.maximum,
+            reduce_res=dq[0:p, 0:1],
+        )
+        nisa.activation(dst=dq[0:p, 0:1], op=nl.copy, data=dq[0:p, 0:1], scale=1 / qmax, bias=zero[0:p, 0:1])
+        nisa.tensor_scalar(dst=dq[0:p, 0:1], data=dq[0:p, 0:1], op0=nl.maximum, operand0=_NQ_MIN_DEQUANT_SCALE)
+        nisa.reciprocal(dst=qs[0:p, 0:1], data=dq[0:p, 0:1])
+        # On ACT (rmsnorm_quant uses DVE): the norm is DVE-bound, ACT has slack.
+        nisa.activation(
+            dst=quant_tile_sbuf_list[i][0:p, 0:H],
+            op=nl.copy,
+            data=x[0:p, 0:H],
+            scale=qs[0:p, 0:1],
+            bias=zero[0:p, 0:1],
+        )

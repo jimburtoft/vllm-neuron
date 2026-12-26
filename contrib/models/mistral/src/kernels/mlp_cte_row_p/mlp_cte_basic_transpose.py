@@ -37,7 +37,11 @@ def transpose_source_tensor_tile(
     bias_sbuf: nl.NkiTensor | None,
     output_tile_sbuf_list: list[nl.NkiTensor],
     sbm: SbufManager | None = None,
+    bxs_subtile_indices: list[int] | None = None,
+    name_suffix: str = "",
+    psum_banks: list[int] | None = None,
 ):
+    """Transpose the hidden subtiles (all, or the ``bxs_subtile_indices`` group) in place."""
     apply_scale = scale_sbuf != None
     apply_bias = bias_sbuf != None
 
@@ -78,7 +82,7 @@ def transpose_source_tensor_tile(
                 dtype=constants.xpose_data_type,
                 buffer=nl.psum,
                 address=(0, bank * PSUM_BANK_SIZE) if sbm else None,
-                name=indices.get_tensor_name("src_transpose_res_psum", f"bank{bank}"),
+                name=indices.get_tensor_name("src_transpose_res_psum", f"bank{bank}{name_suffix}"),
             )
         )
 
@@ -88,11 +92,15 @@ def transpose_source_tensor_tile(
 
         if bxs_subtile_rest <= 0:
             continue
+        if bxs_subtile_indices != None and bxs_subtile_idx not in bxs_subtile_indices:
+            continue
 
         for hidden_tile_idx in range(hidden_dim_tile.tile_count):
             hidden_tile_rest = mlp_params.hidden_size - (hidden_tile_idx * hidden_dim_tile.tile_size)
             if hidden_tile_rest > 0:  # pragma: no branch - tile index < tile_count implies remainder>0, false arc dead
                 psum_bank = (bxs_subtile_idx * hidden_dim_tile.tile_count + hidden_tile_idx) % NUM_HW_PSUM_BANKS
+                if psum_banks != None:
+                    psum_bank = psum_banks[(bxs_subtile_idx * hidden_dim_tile.tile_count + hidden_tile_idx) % len(psum_banks)]
 
                 _perform_hidden_transpose(
                     mlp_params,

@@ -126,6 +126,7 @@ def allocate_src_projection_weights(
     src_proj_weights_sbuf_list: list,
     alloc: Callable,
     sbm: SbufManager,
+    ring_count: int | None = None,
 ):
     weights_tensor_shape, weights_tensor_dtype = get_gate_up_weights_tensor_info(
         mlp_params,
@@ -163,6 +164,8 @@ def allocate_src_projection_weights(
         src_proj_ring_count = get_src_proj_weights_alloc_ring_buffer_count(
             constants, tile_info.src_proj_weights_int_dma_tile
         )
+    if ring_count != None:
+        src_proj_ring_count = ring_count
     actual_src_proj_weights_buffer_count = min(
         available_free_space // weights_tensor_size,
         src_proj_ring_count,

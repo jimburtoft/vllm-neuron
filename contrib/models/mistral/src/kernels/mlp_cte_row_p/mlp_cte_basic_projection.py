@@ -681,9 +681,15 @@ def _perform_gate_up_projection(
     proj_results_sbuf_list: list[nl.NkiTensor],
     sbm: SbufManager,
     lora_delta: dict | None = None,
+    schedule: dict | None = None,
 ):
     """
     Perform a single gate or up source projection [BxS, H] -> [BxS, I] with activation and elementwise multiply.
+
+    ``schedule`` (quantized path only, vendored): ``{"int_dma_tiles": [...] | None, "bxs_subtiles": [...] | None,
+    "ring_offset": int, "name_suffix": str, "load": bool, "matmul": bool, "evict": bool}`` runs only those I DMA
+    tiles x BxS subtiles, with the weight ring position shifted by ``ring_offset``, and only the selected parts
+    (weight loads, matmuls, PSUM evictions), so one projection can be issued in several pieces.
 
     Routes to standard (non-quantized) or double-row (quantized fp8) implementation. For the gate
     pass, applies activation and stores in proj_results_sbuf_list. For the up pass, multiplies
@@ -709,8 +715,10 @@ def _perform_gate_up_projection(
             hidden_scales_sbuf_list,
             proj_results_sbuf_list,
             sbm,
+            schedule,
         )
     else:
+        kernel_assert(schedule == None, "a split gate/up schedule is only supported on the quantized path")
         _perform_standard_gate_up_projection(
             mlp_params,
             tile_info,
@@ -879,6 +887,7 @@ def _perform_doublerow_gate_up_projection(
     hidden_scales_sbuf_list: list[nl.NkiTensor] | None,
     proj_results_sbuf_list: list[nl.NkiTensor],
     sbm: SbufManager,
+    schedule: dict | None = None,
 ):
     """
     Perform quantized (ROW/STATIC) gate or up projection with double-row matmul optimization.
@@ -921,8 +930,17 @@ def _perform_doublerow_gate_up_projection(
     current_bxs_tile = bxs_tiles[indices.bxs_tile_idx]
 
     hidden_doublerow_tiles = TiledRange(mlp_params.hidden_size, 2 * H_TILE_SIZE)
+    sel_int_dma_tiles = None if schedule == None else schedule["int_dma_tiles"]
+    sel_bxs_subtiles = None if schedule == None else schedule["bxs_subtiles"]
+    ring_offset = 0 if schedule == None else schedule["ring_offset"]
+    name_suffix = "" if schedule == None else schedule["name_suffix"]
+    do_load = True if schedule == None else schedule["load"]
+    do_matmul = True if schedule == None else schedule["matmul"]
+    do_evict = True if schedule == None else schedule["evict"]
 
     for int_dma_tile in TiledRange(mlp_params.intermediate_size, I_DMA_TILE_SIZE):  # up to 4 x 512 in I
+        if sel_int_dma_tiles != None and int_dma_tile.index not in sel_int_dma_tiles:
+            continue
         psum_list = []
         for psum_idx in range(NUM_HW_PSUM_BANKS):
             psum_name_prefix = f"{'gate' if gate_or_up == GateUpDim.GATE else 'up'}_proj_psum"
@@ -932,27 +950,32 @@ def _perform_doublerow_gate_up_projection(
                     dtype=constants.psum_accumulation_data_type,
                     buffer=nl.psum,
                     address=(0, psum_idx * PSUM_BANK_SIZE) if sbm else None,
-                    name=indices.get_tensor_name(psum_name_prefix, f"intdma{int_dma_tile.index}__bank{psum_idx}"),
+                    name=indices.get_tensor_name(
+                        psum_name_prefix, f"intdma{int_dma_tile.index}__bank{psum_idx}{name_suffix}"
+                    ),
                 )
             )
 
         for hidden_doublerow_tile in hidden_doublerow_tiles:  # 256 in H (double-row)
             perform_doublerow_matmul = hidden_doublerow_tile.size == 2 * H_TILE_SIZE
-            weights_buffer_idx = _get_src_proj_weights_buffer_idx(
-                int_dma_tile, hidden_doublerow_tile, len(hidden_doublerow_tiles), len(weights_sbuf_list)
-            )
+            weights_buffer_idx = (
+                ring_offset + int_dma_tile.index * len(hidden_doublerow_tiles) + hidden_doublerow_tile.index
+            ) % len(weights_sbuf_list)
 
-            _load_doublerow_src_proj_weights_tile(
-                constants,
-                weights_tensor_hbm,
-                weights_sbuf_list[weights_buffer_idx],
-                hidden_doublerow_tile,
-                int_dma_tile,
-                H_TILE_SIZE,
-                I_DMA_TILE_SIZE,
-            )
+            if do_load:
+                _load_doublerow_src_proj_weights_tile(
+                    constants,
+                    weights_tensor_hbm,
+                    weights_sbuf_list[weights_buffer_idx],
+                    hidden_doublerow_tile,
+                    int_dma_tile,
+                    H_TILE_SIZE,
+                    I_DMA_TILE_SIZE,
+                )
 
             for bxs_subtile in TiledRange(current_bxs_tile, BXS_SUBTILE_SIZE):  # 128 in BxS
+                if sel_bxs_subtiles != None and bxs_subtile.index not in sel_bxs_subtiles:
+                    continue
                 st_pattern = (
                     [[mlp_params.hidden_size, H_TILE_SIZE], [BXS_SUBTILE_SIZE, 2], [1, bxs_subtile.size]]
                     if perform_doublerow_matmul
@@ -973,14 +996,15 @@ def _perform_doublerow_gate_up_projection(
                         pattern=mv_pattern, offset=int_tile.index * I_TILE_SIZE
                     )
 
-                    nisa.nc_matmul(
-                        dst=psum_list[psum_bank_idx][: bxs_subtile.size, : int_tile.size],
-                        stationary=hidden_mm_in,
-                        moving=weights_mm_in,
-                        perf_mode=('double_row' if perform_doublerow_matmul else 'none'),
-                    )
+                    if do_matmul:
+                        nisa.nc_matmul(
+                            dst=psum_list[psum_bank_idx][: bxs_subtile.size, : int_tile.size],
+                            stationary=hidden_mm_in,
+                            moving=weights_mm_in,
+                            perf_mode=('double_row' if perform_doublerow_matmul else 'none'),
+                        )
 
-                    if hidden_doublerow_tile.index == len(hidden_doublerow_tiles) - 1:
+                    if do_evict and hidden_doublerow_tile.index == len(hidden_doublerow_tiles) - 1:
                         if gate_or_up == GateUpDim.GATE or (gate_or_up == GateUpDim.UP and mlp_params.skip_gate_proj):
                             _evict_gate_res_tile(
                                 mlp_params,

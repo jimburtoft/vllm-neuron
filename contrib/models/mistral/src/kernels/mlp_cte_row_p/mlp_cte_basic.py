@@ -19,7 +19,12 @@ import nki.language as nl
 from nkilib.core.utils.allocator import SbufManager
 from nkilib.core.utils.common_types import GateUpDim
 from nkilib.core.utils.kernel_assert import kernel_assert
-from nkilib.core.utils.kernel_helpers import get_program_sharding_info, is_launched_as_spmd
+from nkilib.core.utils.kernel_helpers import (
+    NUM_HW_PSUM_BANKS,
+    get_ceil_quotient,
+    get_program_sharding_info,
+    is_launched_as_spmd,
+)
 from nkilib.core.utils.logging import get_logger
 from nkilib.core.mlp.mlp_parameters import (
     MLPParameters,
@@ -68,6 +73,9 @@ from .mlp_cte_basic_projection import (
 )
 from .mlp_cte_basic_quantization import perform_intermediate_quantization
 from .mlp_cte_basic_tensor_io import (
+    begin_norm_quant,
+    end_norm_quant,
+    norm_quant_subtile,
     load_norm_gamma_broadcast,
     load_norm_quant_hidden_tensor_tile,
     norm_quant_fused_active,
@@ -87,6 +95,9 @@ from .mlp_cte_basic_transpose import (
     transpose_intermediate_tensor_tile,
     transpose_source_tensor_tile,
 )
+
+# Gate I DMA tiles computed per BxS subtile right after that subtile's fused norm (F1).
+GATE_FIRST_INT_DMA_TILES = 1
 
 # Token counts (B x S) at which the overlapped I-shard tail (R6) is used.
 R6_OVERLAP_TAIL_TOKENS = (384, 512, 768)
@@ -150,6 +161,102 @@ def mlp_cte_basic(
         )
 
     sbm.close_scope()  # mlp_cte_basic
+
+
+def _norm_quant_gate_first(
+    mlp_params: MLPParameters,
+    tile_info: MLPCTEBasicTileInfo,
+    constants: MLPCTEConstants,
+    indices: MlpBxsIndices,
+    hidden_tile_sbuf_list: list,
+    hidden_tile_scales_sbuf_list: list,
+    gamma_sbuf: nl.NkiTensor,
+    gate_proj_row_weight_scales_sbuf: nl.NkiTensor,
+    src_proj_res_sbuf_list: list,
+    sbm: SbufManager,
+    src_proj_weights_sbuf_list: list,
+):
+    """Vendored (F1): fused norm + ROW quant in subtile-outer order with the first gate I DMA tile.
+
+    Per BxS subtile: norm + quant, hidden transpose (into the PSUM banks that subtile's gate matmuls use later),
+    then that subtile's gate matmuls + evictions of the first gate I DMA tile. The gate weight ring is allocated
+    before the norm; when it holds every H tile of that I DMA tile, the weights are loaded once (with subtile 0),
+    else they are reloaded per subtile. Matmul accumulation order and the eviction ops are unchanged, so the
+    output is bitwise identical. Returns the schedule of the remaining gate projection (False if not applied).
+    """
+    bxs_dim_tile = tile_info.bxs_dim_tile
+    COUNT = bxs_dim_tile.subtile_dim_info.tile_count
+    H_DR_TILES = get_ceil_quotient(mlp_params.hidden_size, 2 * tile_info.src_proj_hidden_dim_tile.tile_size)
+    FIRST = min(GATE_FIRST_INT_DMA_TILES, tile_info.src_proj_weights_int_dma_tile.tile_count)
+    INT_TILES_PER_DMA = tile_info.src_proj_weights_int_dma_tile.subtile_dim_info.tile_count
+    INT_DMA_TILES = tile_info.src_proj_weights_int_dma_tile.tile_count
+
+    state = begin_norm_quant(mlp_params, tile_info, constants, indices, sbm)
+    allocate_src_projection_weights(
+        mlp_params,
+        tile_info,
+        constants,
+        indices,
+        src_proj_weights_sbuf_list,
+        sbm.alloc_stack,
+        sbm,
+        ring_count=FIRST * H_DR_TILES,
+    )
+    resident = len(src_proj_weights_sbuf_list) >= FIRST * H_DR_TILES
+    for i in range(COUNT):
+        norm_quant_subtile(
+            mlp_params, tile_info, constants, indices, state, i, hidden_tile_sbuf_list, hidden_tile_scales_sbuf_list,
+            gamma_sbuf,
+        )
+        transpose_source_tensor_tile(
+            mlp_params,
+            tile_info,
+            constants,
+            indices,
+            hidden_tile_sbuf_list,
+            None,
+            None,
+            hidden_tile_sbuf_list,
+            sbm,
+            bxs_subtile_indices=[i],
+            name_suffix=f"__sub{i}",
+            # Banks of this subtile's gate matmuls and of the later subtiles: free of earlier subtiles' gate work.
+            psum_banks=[b for b in range(i * INT_TILES_PER_DMA, NUM_HW_PSUM_BANKS)],
+        )
+        _perform_gate_up_projection(
+            mlp_params,
+            tile_info,
+            constants,
+            indices,
+            GateUpDim.GATE,
+            hidden_tile_sbuf_list,
+            src_proj_weights_sbuf_list,
+            None,
+            None,
+            gate_proj_row_weight_scales_sbuf,
+            hidden_tile_scales_sbuf_list,
+            src_proj_res_sbuf_list,
+            sbm,
+            schedule={
+                "int_dma_tiles": [t for t in range(FIRST)],
+                "bxs_subtiles": [i],
+                "ring_offset": 0 if resident else i * FIRST * H_DR_TILES,
+                "name_suffix": f"__first{i}",
+                "load": (i == 0) or not resident,
+                "matmul": True,
+                "evict": True,
+            },
+        )
+    end_norm_quant(state, sbm)
+    return {
+        "int_dma_tiles": [t for t in range(FIRST, INT_DMA_TILES)],
+        "bxs_subtiles": None,
+        "ring_offset": 0 if resident else (COUNT - 1) * FIRST * H_DR_TILES,
+        "name_suffix": "",
+        "load": True,
+        "matmul": True,
+        "evict": True,
+    }
 
 
 def _execute_on_shard(
@@ -365,6 +472,9 @@ def _mlp_cte_single_shard(
 
             hidden_tile_sbuf_list = []
             hidden_tile_scales_sbuf_list = []
+            src_proj_weights_sbuf_list = []
+            gate_first_done = False
+            gate_first = nq_fused and tile_info.bxs_dim_tile.subtile_dim_info.tile_count > 1
             if nq_fused:
                 for bxs_subtile_idx in range(tile_info.bxs_dim_tile.subtile_dim_info.tile_count):
                     hidden_tile_sbuf_list.append(
@@ -383,16 +493,31 @@ def _mlp_cte_single_shard(
                             name=indices.get_tensor_name("hidden_scale_tensor", f"subbxs{bxs_subtile_idx}"),
                         )
                     )
-                load_norm_quant_hidden_tensor_tile(
-                    mlp_params,
-                    tile_info,
-                    constants,
-                    indices,
-                    hidden_tile_sbuf_list,
-                    hidden_tile_scales_sbuf_list,
-                    nq_gamma_sbuf,
-                    sbm,
-                )
+                if gate_first:
+                    gate_first_done = _norm_quant_gate_first(
+                        mlp_params,
+                        tile_info,
+                        constants,
+                        indices,
+                        hidden_tile_sbuf_list,
+                        hidden_tile_scales_sbuf_list,
+                        nq_gamma_sbuf,
+                        gate_proj_row_weight_scales_sbuf,
+                        src_proj_res_sbuf_list,
+                        sbm,
+                        src_proj_weights_sbuf_list,
+                    )
+                else:
+                    load_norm_quant_hidden_tensor_tile(
+                        mlp_params,
+                        tile_info,
+                        constants,
+                        indices,
+                        hidden_tile_sbuf_list,
+                        hidden_tile_scales_sbuf_list,
+                        nq_gamma_sbuf,
+                        sbm,
+                    )
             else:
                 allocate_hidden_tensor_tile(
                     mlp_params,
@@ -428,20 +553,20 @@ def _mlp_cte_single_shard(
                 if mlpp_has_normalization(mlp_params):
                     cleanup_heap_for_normalization(mlp_params, tile_info, sbm)
 
-            src_proj_weights_sbuf_list = []
-            allocate_src_projection_weights(
-                mlp_params,
-                tile_info,
-                constants,
-                indices,
-                src_proj_weights_sbuf_list,
-                sbm.alloc_stack,
-                sbm,
-            )
+            if not gate_first:
+                allocate_src_projection_weights(
+                    mlp_params,
+                    tile_info,
+                    constants,
+                    indices,
+                    src_proj_weights_sbuf_list,
+                    sbm.alloc_stack,
+                    sbm,
+                )
             gate_proj_weights_sbuf_list = src_proj_weights_sbuf_list
             up_proj_weights_sbuf_list = src_proj_weights_sbuf_list
 
-            if not mlpp_has_dma_xpose(mlp_params):
+            if not mlpp_has_dma_xpose(mlp_params) and not gate_first:
                 transpose_source_tensor_tile(
                     mlp_params,
                     tile_info,
@@ -478,6 +603,7 @@ def _mlp_cte_single_shard(
                     src_proj_res_sbuf_list,
                     sbm,
                     lora_delta=lora_gate_delta,
+                    schedule=gate_first_done if gate_first_done else None,
                 )
 
             _perform_gate_up_projection(
