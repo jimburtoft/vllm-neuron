@@ -117,6 +117,40 @@ def _quant_scale_rows(src, s_out, n_rows, n_cols, n_chunk):
 def mlp_tkg_row_dr(
     hidden, gate_w, up_w, down_w, gate_w_scale, up_w_scale, down_w_scale
 ):
+    """@nki.jit entry: see ``mlp_tkg_row_dr_body``."""
+    return mlp_tkg_row_dr_body(
+        hidden, gate_w, up_w, down_w, gate_w_scale, up_w_scale, down_w_scale
+    )
+
+
+def mlp_tkg_row_dr_prefetch(gate_w, I: int, H: int, n_pre: int = _WRING - 1):
+    """Allocate the gate/up weight ring and issue the first ``_WRING - 1`` gate slices.
+
+    Called by a fused kernel BEFORE its attention part so the gate weights stream while attention
+    runs; pass the result to ``mlp_tkg_row_dr_body(..., ring=...)``.
+    """
+    _, n_prgs, prg_id = get_program_sharding_info()
+    H0 = _P_MAX
+    I_local = I // n_prgs
+    i_start = prg_id * I_local
+    n_pair_h = (H // H0) // 2
+    gw_pat = [[I, H0], [H0 * I, 2], [1, I_local]]
+    w_ring = []
+    for _s in range(_WRING):
+        w_ring.append(nl.ndarray((H0, 2, I_local), dtype=gate_w.dtype, buffer=nl.sbuf))
+    n_pre = min(n_pre, _WRING - 1, n_pair_h)
+    for s in range(n_pre):
+        nisa.dma_copy(
+            dst=w_ring[s][0:H0, 0:2, 0:I_local],
+            src=gate_w.ap(pattern=gw_pat, offset=s * 2 * H0 * I + i_start),
+            **_DGE_KW,
+        )
+    return w_ring, n_pre
+
+
+def mlp_tkg_row_dr_body(
+    hidden, gate_w, up_w, down_w, gate_w_scale, up_w_scale, down_w_scale, ring=None
+):
     """ROW-FP8 double_row decode MLP: out = (silu(x Wg) * (x Wu)) Wd, LNC=2 I-shard.
 
     Args:
@@ -165,15 +199,28 @@ def mlp_tkg_row_dr(
     # ---------------- gate weight ring: kick off prefetch first ----------------
     gw_pat = [[I, H0], [H0 * I, 2], [1, I_local]]
     WLEAD = _WRING - 1  # strictly < ring depth (see template note)
-    w_ring = []
-    for _s in range(_WRING):
-        w_ring.append(nl.ndarray((H0, 2, I_local), dtype=gate_w.dtype, buffer=nl.sbuf))
-    for s in range(min(WLEAD, n_pair_h)):
-        nisa.dma_copy(
-            dst=w_ring[s][0:H0, 0:2, 0:I_local],
-            src=gate_w.ap(pattern=gw_pat, offset=s * 2 * H0 * I + i_start),
-            **_DGE_KW,
+    if ring is not None:
+        w_ring, n_done = (
+            ring  # first n_done gate slices already issued (mlp_tkg_row_dr_prefetch)
         )
+        for s in range(n_done, min(WLEAD, n_pair_h)):
+            nisa.dma_copy(
+                dst=w_ring[s][0:H0, 0:2, 0:I_local],
+                src=gate_w.ap(pattern=gw_pat, offset=s * 2 * H0 * I + i_start),
+                **_DGE_KW,
+            )
+    else:
+        w_ring = []
+        for _s in range(_WRING):
+            w_ring.append(
+                nl.ndarray((H0, 2, I_local), dtype=gate_w.dtype, buffer=nl.sbuf)
+            )
+        for s in range(min(WLEAD, n_pair_h)):
+            nisa.dma_copy(
+                dst=w_ring[s][0:H0, 0:2, 0:I_local],
+                src=gate_w.ap(pattern=gw_pat, offset=s * 2 * H0 * I + i_start),
+                **_DGE_KW,
+            )
 
     # ---------------- hidden: load, per-token fp8 quant, transpose ----------------
     ht = nl.ndarray((_P_MAX, H), dtype=nl.bfloat16, buffer=nl.sbuf)
@@ -231,7 +278,9 @@ def mlp_tkg_row_dr(
             di = len(dchunks)
             dchunks.append((db, dw_w))
             for hb in range(db, db + dw_w, _H_CHUNK):
-                chunks.append((hb, min(_H_CHUNK, db + dw_w - hb), half == prg_id, di, hb - db))
+                chunks.append(
+                    (hb, min(_H_CHUNK, db + dw_w - hb), half == prg_id, di, hb - db)
+                )
     n_chunks = len(chunks)
     n_dchunks = len(dchunks)
     d_ring = []
@@ -248,9 +297,7 @@ def mlp_tkg_row_dr(
                     value=0.0,
                 )
             if n_sl_pad > n_sl:
-                nisa.memset(
-                    dst=d_ring[d][0:_P_MAX, n_sl:n_sl_pad, 0:DW], value=0.0
-                )
+                nisa.memset(dst=d_ring[d][0:_P_MAX, n_sl:n_sl_pad, 0:DW], value=0.0)
 
     DLEAD = ring_n - 1
 
