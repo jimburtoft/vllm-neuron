@@ -1218,8 +1218,7 @@ class MistralMLP(nn.Module):
             hidden_states = self.mlp_tp_group.all_gather(hidden_states, dim=0)
 
         if self.fp8:
-            if fused_add_tensor is not None:
-                raise ValueError("The FP8 MLP does not support a fused residual add")
+            # MISTRAL_DECODE_FUSED_ADD: fp8_row_mlp returns (output, hidden + fused_add_tensor).
             result = fp8_mlp.fp8_row_mlp(
                 hidden_states,
                 (self.gate_proj_weight, self.up_proj_weight, self.down_proj_weight),
@@ -1228,6 +1227,7 @@ class MistralMLP(nn.Module):
                 ln_w=ln_w,
                 eps=eps,
                 output_dtype=self.output_dtype,
+                fused_add_tensor=fused_add_tensor,
             )
         else:
             result = NF.mlp(
@@ -1358,6 +1358,15 @@ class MistralDecoderLayer(nn.Module):
         self.attn_dp_group = get_neuron_attention_dp_group()
         self.mlp_dp_group = get_neuron_mlp_dp_group()
 
+        # MISTRAL_DECODE_FUSED_ADD needs the FP8 MLP with the vendored decode kernel, and
+        # no DP transition between the post-attention add and the MLP.
+        self._decode_fused_add = (
+            fp8_mlp.decode_fused_add()
+            and self.mlp.fp8
+            and fp8_mlp.fp8_mlp_t8_vendored()
+            and self.attn_dp == self.mlp_dp
+        )
+
     def _is_decode(self, attn_metadata) -> bool:
         layer_name = f"layers.{self.layer_idx}.self_attn"
         max_query_len = attn_metadata[layer_name]["max_query_len"]
@@ -1370,13 +1379,23 @@ class MistralDecoderLayer(nn.Module):
         positions: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attn_metadata: object | None = None,
-    ) -> torch.Tensor:
+        residual: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Decode returns the layer output. Prefill with
+        ``MISTRAL_PREFILL_RMSNORM_RESIDUAL`` returns ``(mlp_out, residual)``, whose sum
+        is the layer output, and takes the previous layer's ``residual``."""
         is_decode = self._is_decode(attn_metadata)
 
         if not is_decode:
+            if fp8_mlp.prefill_rmsnorm_residual():
+                return self._forward_prefill_fused_residual(
+                    hidden_states, positions, position_embeddings, attn_metadata, residual
+                )
             return self._forward_prefill(
                 hidden_states, positions, position_embeddings, attn_metadata
             )
+        if residual is not None:
+            raise ValueError("Decode takes no deferred residual")
 
         # ── Decode: batch state transitions between modules ──
         # Input arrives at mlp_dp (from previous layer's MLP or embedding transition).
@@ -1409,6 +1428,18 @@ class MistralDecoderLayer(nn.Module):
                 attn_metadata=attn_metadata,
             )
         # Attention outputs at attn_dp (supergroup all-reduce, stays gathered)
+
+        if self._decode_fused_add:
+            # MISTRAL_DECODE_FUSED_ADD: the MLP kernel adds the residual to the attention
+            # output, normalizes the sum and returns it as the next residual.
+            hidden_states, residual = self.mlp(
+                hidden_states,
+                is_prefill=False,
+                ln_w=self.post_attention_layernorm.weight,
+                eps=self.rms_norm_eps,
+                fused_add_tensor=residual,
+            )
+            return residual + hidden_states
 
         # Residual add at attn_dp, then transition once to mlp_dp
         hidden_states = residual + hidden_states
@@ -1470,6 +1501,64 @@ class MistralDecoderLayer(nn.Module):
         hidden_states = residual + hidden_states
 
         return hidden_states
+
+    def _forward_prefill_fused_residual(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        attn_metadata: object | None,
+        residual: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """MISTRAL_PREFILL_RMSNORM_RESIDUAL prefill on the SP shard. Returns
+        ``(mlp_out, residual)``.
+
+        ``residual`` is the previous layer's residual: the pre-attention norm kernel adds it
+        to ``hidden_states`` (the previous MLP output) and returns the sum, which is this
+        layer's residual. Layer 0 passes None and gets a plain RMSNorm. The caller adds the
+        two return values, or gives them to the next layer.
+        """
+        if residual is None:
+            # Layer 0: nothing to add yet; the layer input is the residual.
+            residual = hidden_states
+            hidden_states, _ = NF.rmsnorm_residual_prefill(
+                hidden_states,
+                gamma=self.input_layernorm.weight,
+                residual=None,
+                eps=self.input_layernorm.variance_epsilon,
+            )
+        else:
+            # The previous layer's post-MLP add runs in this norm's load; the kernel
+            # returns the sum, which is this layer's residual.
+            hidden_states, residual = NF.rmsnorm_residual_prefill(
+                hidden_states,
+                gamma=self.input_layernorm.weight,
+                residual=residual,
+                eps=self.input_layernorm.variance_epsilon,
+            )
+        hidden_states = self.self_attn(
+            hidden_states=hidden_states,
+            positions=positions,
+            position_embeddings=position_embeddings,
+            attn_metadata=attn_metadata,
+        )
+        # The FP8 MLP gathers the raw sum and runs the pre-MLP norm itself, so this add
+        # stays in torch on the shard.
+        hidden_states = residual + hidden_states
+
+        residual = hidden_states
+        if self.mlp.fp8:
+            hidden_states = self.mlp(
+                hidden_states,
+                is_prefill=True,
+                ln_w=self.post_attention_layernorm.weight,
+                eps=self.rms_norm_eps,
+            )
+        else:
+            hidden_states = self.post_attention_layernorm(hidden_states)
+            hidden_states = self.mlp(hidden_states, is_prefill=True)
+        # Post-MLP add deferred to the next layer's norm (or the final norm).
+        return hidden_states, residual
 
 
 # =============================================================================
@@ -1614,17 +1703,38 @@ class MistralModel(nn.Module):
         )
 
         aux_hidden_states = []
+        # MISTRAL_PREFILL_RMSNORM_RESIDUAL: prefill defers each layer's post-MLP add to the
+        # next layer's norm, so the residual travels between layers. Otherwise it stays None.
+        fused_residual = is_prefill and fp8_mlp.prefill_rmsnorm_residual()
+        residual = None
         for idx, decoder_layer in enumerate(self.layers):
             if idx in self.aux_hidden_state_layers:
-                aux_hidden_states.append(hidden_states)
-            hidden_states = decoder_layer(
+                # Rebuild the residual-stream point, because the add is deferred.
+                aux_hidden_states.append(
+                    hidden_states if residual is None else hidden_states + residual
+                )
+            layer_out = decoder_layer(
                 hidden_states,
                 positions=positions,
                 position_embeddings=position_embeddings,
                 attn_metadata=attn_metadata,
+                residual=residual,
             )
+            if fused_residual:
+                hidden_states, residual = layer_out
+            else:
+                hidden_states = layer_out
 
-        hidden_states = self.norm(hidden_states)
+        if residual is not None:
+            # The last layer's add has no next layer, so it runs in the final norm.
+            hidden_states, _ = NF.rmsnorm_residual_prefill(
+                hidden_states,
+                gamma=self.norm.weight,
+                residual=residual,
+                eps=self.norm.variance_epsilon,
+            )
+        else:
+            hidden_states = self.norm(hidden_states)
 
         # >>> PARALLELISM: SP - all-gather to reconstruct full sequence <<<
         if is_prefill and self.world_size > 1:

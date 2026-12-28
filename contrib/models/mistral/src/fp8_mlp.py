@@ -41,6 +41,22 @@ the default model is the unchanged BF16 path.
     SiLU, BF16 out. It is bitwise identical to stock ``rmsnorm_quant`` + MLP at
     those shapes on trn2. See :func:`use_vendored_cte_row_p`.
 
+``MISTRAL_PREFILL_RMSNORM_RESIDUAL=1``
+    Prefill runs each pre-attention RMSNorm as nkilib's
+    ``rmsnorm_residual_prefill`` kernel on the sequence-parallel shard, and
+    folds the previous layer's post-MLP residual add into that kernel (the
+    add runs in the DMA engines during the load). The last layer's add is
+    folded into the final norm the same way. The post-attention add stays a
+    torch add, because the FP8 MLP takes the raw sum and runs the pre-MLP norm
+    itself after the gather.
+
+``MISTRAL_DECODE_FUSED_ADD=1``
+    With ``MISTRAL_FP8_MLP_T8_VENDORED=1``, decode passes the residual to the
+    vendored MLP kernel as ``fused_add_tensor``: the kernel adds it to the
+    attention output, stores the sum (the next residual) and normalizes the
+    sum, so the torch post-attention add is gone. Any decode shape the vendored
+    kernel does not take keeps the torch add (in :func:`fp8_row_mlp`).
+
 Decode MLP column tiling is turned off above 7,168 intermediate per rank (TP=1
 at Mistral-7B), where nkilib's TKG kernel with column tiling fails validation
 (``NCC_INKI016 Stack out of memory``). The FP8 ROW decode MLP keeps it up to
@@ -103,6 +119,16 @@ def fp8_mlp_t8_vendored() -> bool:
 def fp8_mlp_cte_vendored() -> bool:
     """``MISTRAL_FP8_MLP_CTE_VENDORED=1``: the vendored prefill MLP for its one config (default off)."""
     return os.environ.get("MISTRAL_FP8_MLP_CTE_VENDORED") == "1"
+
+
+def prefill_rmsnorm_residual() -> bool:
+    """``MISTRAL_PREFILL_RMSNORM_RESIDUAL=1``: the prefill pre-attention norm fuses the previous add (default off)."""
+    return os.environ.get("MISTRAL_PREFILL_RMSNORM_RESIDUAL") == "1"
+
+
+def decode_fused_add() -> bool:
+    """``MISTRAL_DECODE_FUSED_ADD=1``: the vendored decode MLP runs the post-attention add (default off)."""
+    return os.environ.get("MISTRAL_DECODE_FUSED_ADD") == "1"
 
 
 def fp8_mlp_cte() -> bool:
@@ -345,8 +371,14 @@ def fp8_row_mlp(
     ln_w: torch.Tensor | None,
     eps: float,
     output_dtype: torch.dtype,
-) -> torch.Tensor:
+    fused_add_tensor: torch.Tensor | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """FP8 ROW MLP on the (gathered) ``[T, H]`` activation.
+
+    With ``fused_add_tensor`` (decode only, ``MISTRAL_DECODE_FUSED_ADD``) the MLP
+    input is ``x + fused_add_tensor`` and the call returns ``(output, sum)``. The
+    vendored decode kernel runs the add and stores the sum; every other path
+    adds in torch first.
 
     ``x`` is the raw residual and ``ln_w`` the pre-MLP RMSNorm weight (the norm
     runs in the kernel), or ``x`` is already normalized and ``ln_w`` is None.
@@ -376,18 +408,31 @@ def fp8_row_mlp(
     gate_w, up_w, down_w = weights
     gate_s, up_s, down_s = scales
     T, H = x.shape
+    if fused_add_tensor is not None:
+        if is_prefill:
+            raise ValueError("The FP8 MLP fused residual add is decode only")
+        if fused_add_tensor.shape != x.shape:
+            raise ValueError(
+                f"fused_add_tensor {tuple(fused_add_tensor.shape)} must match x {tuple(x.shape)}"
+            )
     use_cte = is_prefill and T > FP8_MLP_TKG_MAX_T
     if not can_run_kernel(x) or (use_cte and not fp8_mlp_cte()):
+        if fused_add_tensor is not None:
+            x = x + fused_add_tensor
+            summed = x
         if ln_w is not None:
             xf = x.to(torch.float32)
             xf = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)
             x = (xf * ln_w.view(1, -1).to(torch.float32)).to(x.dtype)
-        return NF.mlp(
+        out = NF.mlp(
             x,
             dequantize(gate_w, gate_s, x.dtype),
             dequantize(up_w, up_s, x.dtype),
             dequantize(down_w, down_s, x.dtype),
         )
+        if fused_add_tensor is not None:
+            return out, summed
+        return out
 
     lnc = get_logical_nc_config()
     # At ROW_P_FUSED_NORM_TOKENS the vendored prefill kernel runs the RMSNorm + ROW quantization itself
@@ -438,6 +483,16 @@ def fp8_row_mlp(
         weight_dtype=gate_w.dtype,
         output_dtype=output_dtype,
     )
+    # Only the vendored decode kernel takes the fused add here. Any other kernel gets the
+    # torch sum, so a shape outside the vendored config keeps today's numerics.
+    kernel_fused_add = None
+    summed = None
+    if fused_add_tensor is not None:
+        if vendored:
+            kernel_fused_add = fused_add_tensor.unsqueeze(0)
+        else:
+            hidden = hidden + fused_add_tensor
+            summed = hidden
     if vendored:
         kernel = _wrapped_row_t8_mlp(lnc)
     elif vendored_cte:
@@ -466,7 +521,17 @@ def fp8_row_mlp(
         mode=mode,
         force_cte_mode=False,
         dtype_mode=DtypeMode.AUTO,
+        **(
+            {"fused_add_tensor": kernel_fused_add, "store_fused_add_result": True}
+            if kernel_fused_add is not None
+            else {}
+        ),
     )
+    if kernel_fused_add is not None:
+        # The kernel returns [mlp_out, hidden + fused_add_tensor].
+        return out[0].squeeze(0), out[1].squeeze(0)
     if isinstance(out, (tuple, list)):
         out = out[0]
+    if fused_add_tensor is not None:
+        return out.squeeze(0), summed
     return out.squeeze(0)

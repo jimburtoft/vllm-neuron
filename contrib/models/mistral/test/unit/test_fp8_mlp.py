@@ -267,3 +267,74 @@ def test_cte_row_p_guard_accepts_only_the_validated_config(T):
 )
 def test_cte_row_p_guard_rejects_everything_else(change):
     assert not fp8_mlp.use_vendored_cte_row_p(**{**_CTE_ROW_P, **change})
+
+
+def test_port1_switches_default_off(monkeypatch):
+    for name in ("MISTRAL_PREFILL_RMSNORM_RESIDUAL", "MISTRAL_DECODE_FUSED_ADD"):
+        monkeypatch.delenv(name, raising=False)
+    assert not fp8_mlp.prefill_rmsnorm_residual()
+    assert not fp8_mlp.decode_fused_add()
+    monkeypatch.setenv("MISTRAL_PREFILL_RMSNORM_RESIDUAL", "1")
+    monkeypatch.setenv("MISTRAL_DECODE_FUSED_ADD", "1")
+    assert fp8_mlp.prefill_rmsnorm_residual() and fp8_mlp.decode_fused_add()
+
+
+def _fp8_mlp_case(hidden_size=256, inter=384, tokens=8):
+    torch.manual_seed(3)
+    ws = (
+        torch.randn(hidden_size, inter) / hidden_size**0.5,
+        torch.randn(hidden_size, inter) / hidden_size**0.5,
+        torch.randn(inter, hidden_size) / inter**0.5,
+    )
+    qs = [fp8_mlp.quantize_per_output_channel(w) for w in ws]
+    x = torch.randn(tokens, hidden_size, dtype=torch.bfloat16)
+    r = torch.randn(tokens, hidden_size, dtype=torch.bfloat16)
+    ln_w = (torch.rand(hidden_size) + 0.5).to(torch.bfloat16)
+    return tuple(q for q, _ in qs), tuple(s for _, s in qs), x, r, ln_w
+
+
+def test_fp8_row_mlp_fused_add_matches_torch_add(monkeypatch):
+    """MISTRAL_DECODE_FUSED_ADD: (out, sum) equals the MLP of the torch sum, and sum is x + r."""
+    monkeypatch.setenv("VLLM_NEURON_CPU_MODE", "1")
+    w, s, x, r, ln_w = _fp8_mlp_case()
+    kw = dict(is_prefill=False, ln_w=ln_w, eps=1e-5, output_dtype=torch.bfloat16)
+    ref = fp8_mlp.fp8_row_mlp(x + r, w, s, **kw)
+    out, summed = fp8_mlp.fp8_row_mlp(x, w, s, fused_add_tensor=r, **kw)
+    assert torch.equal(summed, x + r)
+    assert torch.equal(out, ref)
+
+
+def test_fp8_row_mlp_fused_add_rejects_prefill_and_bad_shape(monkeypatch):
+    monkeypatch.setenv("VLLM_NEURON_CPU_MODE", "1")
+    w, s, x, r, ln_w = _fp8_mlp_case()
+    kw = dict(ln_w=ln_w, eps=1e-5, output_dtype=torch.bfloat16)
+    with pytest.raises(ValueError):
+        fp8_mlp.fp8_row_mlp(x, w, s, is_prefill=True, fused_add_tensor=r, **kw)
+    with pytest.raises(ValueError):
+        fp8_mlp.fp8_row_mlp(x, w, s, is_prefill=False, fused_add_tensor=r[:4], **kw)
+
+
+def test_prefill_rmsnorm_residual_fallback_matches_torch_norm(monkeypatch):
+    """MISTRAL_PREFILL_RMSNORM_RESIDUAL: NF.rmsnorm_residual_prefill (CPU fallback) gives the
+    same normed output as MistralRMSNorm on the torch sum, and the same bf16 sum."""
+    monkeypatch.setenv("VLLM_NEURON_CPU_MODE", "1")
+    import vllm_neuron.functional as NF
+    from mistral_neuron.model import MistralRMSNorm
+
+    torch.manual_seed(4)
+    H, eps = 5120, 1e-5
+    norm = MistralRMSNorm(H, eps, torch.bfloat16)
+    with torch.no_grad():
+        norm.weight.copy_((torch.rand(H) + 0.5).to(torch.bfloat16))
+    h = torch.randn(96, H, dtype=torch.bfloat16) * 4
+    r = torch.randn(96, H, dtype=torch.bfloat16) * 4
+    out, summed = NF.rmsnorm_residual_prefill(
+        h, gamma=norm.weight, residual=r, eps=norm.variance_epsilon
+    )
+    assert torch.equal(summed, r + h)
+    torch.testing.assert_close(out, norm(r + h), rtol=0, atol=0)
+    out0, none = NF.rmsnorm_residual_prefill(
+        h, gamma=norm.weight, residual=None, eps=norm.variance_epsilon
+    )
+    assert none is None
+    torch.testing.assert_close(out0, norm(h), rtol=0, atol=0)
