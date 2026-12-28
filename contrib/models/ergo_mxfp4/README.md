@@ -148,6 +148,19 @@ Every mismatch is in a free-text reasoning preamble (where near-ties are common)
 (counting, code, a pangram) match exactly with both caches. Chat answers checked with both caches ("17 x 23" -> 391,
 "capital of France" -> Paris).
 
+### Long context (max-model-len 8192)
+
+BF16 KV (an unpacked FP8 KV cache needs single-step prefill, and the 8192-token prefill graph does not fit HBM),
+`--max-num-batched-tokens 2048` (segmented prefill), prefill buckets `[512, 2048]`, 16384 blocks (24576 blocks run
+out of HBM at ~35 running). vLLM reports 23 concurrent 8k sequences. Chat prompts (long code excerpts), 1024
+output tokens:
+
+| total context (in / out) | c=1 tok/s (TTFT / TPOT) | c=4 | c=8 | c=16 | peak (23 running) |
+|---|---|---|---|---|---|
+| 2k (1000 / 1024) | 30.8 (1.96 s / 30.6 ms) | 72.8 | 104.8 | 141.4 | 161.8 |
+| 4k (3000 / 1024) | 29.1 (3.88 s / 30.6 ms) | 64.2 | 87.9 | 112.2 | 124.4 |
+| 8k (7000 / 1024) | 26.2 (7.73 s / 30.6 ms) | 51.8 | 66.2 | 79.2 | 85.0 |
+
 ### FP8 KV cache
 
 ```bash
@@ -217,7 +230,8 @@ vLLM GPU work on Ergo's activation sparsity (vLLM blog, 2026-12-22).
   same runtime control flow.
 - Prefill (`mx_moe_blocks_fp8_hs_bf16`): the same fp8 rows, dense.
 - Cost: +2.95 GiB/rank of weights (14.66 vs 11.71 GiB used before KV), so the 126-concurrent / 32768-block
-  throughput config does not fit. It is a mode for up to ~32 concurrent requests.
+  throughput config does not fit. It is a mode for up to ~32 concurrent requests at 2K context. At 8K context it
+  halves the KV cache (11 instead of 23 concurrent) and lowers peak throughput 20-27 %.
 
 FP8 KV, 12288 blocks, `--max-num-seqs 32` (same instance as the tables above):
 
@@ -230,6 +244,18 @@ FP8 KV, 12288 blocks, `--max-num-seqs 32` (same instance as the tables above):
 
 Accuracy (HF teacher-forced, 8 prompts x 60 tokens): 467 / 480 at batch 1, 461 / 480 with 32 concurrent
 (default: 453 / 480 and 462 / 480).
+
+DSpark at max-model-len 8192 (BF16 KV, hybrid KV manager, `--max-num-batched-tokens 2048`, 8192 blocks,
+`--max-num-seqs 8`), same chat prompts as the long-context table:
+
+| total context | c=1 tok/s (TPOT) | c=2 | c=4 | c=8 (peak) | no spec: c=1 / peak |
+|---|---|---|---|---|---|
+| 2k | 56.3 (16.0 ms) | 75.8 | 121.2 | 171.5 | 30.8 / 161.8 |
+| 4k | 57.9 (14.1 ms) | 81.2 | 117.1 | 144.6 | 29.1 / 124.4 |
+| 8k | 47.4 (13.6 ms) | 51.4 | 74.6 | 87.5 | 26.2 / 85.0 |
+
+Above 8 running the runtime runs out of HBM (the largest graph's scratchpad is 5.25 GB), so keep
+`--max-num-seqs 8` at 8k context.
 
 ## Compatibility
 
