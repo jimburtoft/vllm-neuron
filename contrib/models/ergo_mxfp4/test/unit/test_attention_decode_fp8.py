@@ -71,4 +71,5 @@ def test_body_matches_core():
         "qkv = hidden @ W_qkv  # [B, S_tkg, I]",
         "K_blocks = K_cache_read.to(X.dtype)[flat_idx]",
         "V_blocks = V_cache.to(X.dtype)[flat_idx]",
+        "K_cache_read = _unswizzle_packed_k(K_cache) if fp8_packed else K_cache",  # packed K: un-swizzle gathered
     }

@@ -663,7 +663,7 @@ class Gemma3Attention(nn.Module):
         # so its write is a pure output and may be deferred + coalesced like
         # decode. The segmented path DOES read the active segment back from the
         # cache, so it keeps writing inline.
-        if kv_writeback is not None and not kv_segment_size:
+        if kv_writeback is not None and not kv_segment_size and self.k_cache.dim() != 5:
             self._defer_paged_kv_write(k, v, slot_mapping, block_size, kv_writeback)
         else:
             self._write_paged_kv_cache(k, v, slot_mapping, block_size)
@@ -686,6 +686,7 @@ class Gemma3Attention(nn.Module):
                 sliding_window=self.sliding_window,
                 tp_q=True,
                 tp_out=True,
+                **({"fp8_packed": True} if self.k_cache.dim() == 5 else {}),
             )  # [Nh, Dh, T]
         else:
             # Full (single-chunk) prefill: flash attention over the raw K/V.
@@ -815,7 +816,7 @@ class Gemma3Attention(nn.Module):
         position_indices_for_put = position_indices.repeat(nkh)
         index = (block_indices_for_put, head_indices_for_put, position_indices_for_put)
 
-        self.k_cache.index_put_(index, k_flat)
+        _put_k_rows(self.k_cache, index, k_flat)
         self.v_cache.index_put_(index, v_flat)
 
     # ── Decode path ───────────────────────────────────────────────────────
@@ -854,6 +855,8 @@ class Gemma3Attention(nn.Module):
             _use_stock = _B >= 2
         else:
             _use_stock = _sd == "1"
+        if self.k_cache is not None and self.k_cache.dim() == 5:
+            _use_stock = False  # packed FP8 K: the torch decode path (gathers, then un-swizzles touched blocks)
         if os.environ.get("GEMMA3_DECODE_TORCH", "0") == "1" or not _use_stock:
             return self._forward_decode_torch_baseline(
                 hidden_states,
@@ -973,6 +976,7 @@ class Gemma3Attention(nn.Module):
             sin=sin_kernel,
             rope_contiguous_layout=True,
             active_blocks_table=active_blocks_table,
+            fp8_packed=self.k_cache.dim() == 5,
             K_cache=self.k_cache,
             V_cache=self.v_cache,
             attention_mask=attn_mask,
@@ -1075,7 +1079,7 @@ class Gemma3Attention(nn.Module):
                 head_indices_for_put,
                 position_indices_for_put,
             )
-            self.k_cache.index_put_(index, _to_cache_dtype(k_new_flat, self.k_cache.dtype))
+            _put_k(self.k_cache, index, _to_cache_dtype(k_new_flat, self.k_cache.dtype))
             self.v_cache.index_put_(index, _to_cache_dtype(v_new_flat, self.v_cache.dtype))
 
         # >>> PARALLELISM: TP all-reduce <<<
@@ -1863,6 +1867,36 @@ def _resolve_kv_ptr_groups(layers) -> list[int] | None:
         return None
 
 
+def _put_k(k_cache, index, k_vals):
+    """K cache write for the unpacked [nb, h, block, d] or the packed FP8 [nb, h, block//2, d, 2] layout (vLLM-Neuron
+    ``fp8_packed_kv``: lane 0 = token 2i, lane 1 = token 2i+1). Packed: read-merge-write of the token's pair, so a
+    single token (decode) or any row order works; rows hitting the same pair in one call must be avoided (the
+    callers write one token per (block, head, pair) per call, or whole pairs via scatter_packed_k)."""
+    if k_cache.dim() == 5:
+        b, h, pos = index
+        outer = pos // 2
+        lane = (pos % 2).view(-1, 1, 1)  # [n, 1, 1]
+        pair = k_cache[(b, h, outer)]  # [n, d, 2]
+        new = k_vals.unsqueeze(-1).expand(-1, -1, 2)
+        lanes = torch.arange(2, device=pos.device).view(1, 1, 2)
+        merged = torch.where(lanes == lane, new.to(pair.dtype), pair)
+        k_cache.index_put_((b, h, outer), merged)
+    else:
+        k_cache.index_put_(index, k_vals)
+
+
+def _put_k_rows(k_cache, index, k_vals):
+    """Prefill write: whole token pairs into a packed cache (scatter_packed_k; rows pair-aligned and even, padding in
+    null block 0), else plain index_put_."""
+    if k_cache.dim() == 5:
+        from vllm_neuron.functional.attention.attention_decode import scatter_packed_k
+
+        b, h, pos = index
+        scatter_packed_k(k_cache, k_vals, b, h, pos)
+    else:
+        k_cache.index_put_(index, k_vals)
+
+
 def _coalesce_kv_writes(writeback: list, group_of: list | None = None) -> None:
     """Issue the deferred KV ``index_put_`` calls after the layer loop, grouped by
     PHYSICAL cache tensor so each storage is scattered exactly ONCE.
@@ -1970,6 +2004,10 @@ def _coalesce_kv_writes(writeback: list, group_of: list | None = None) -> None:
         return [[by_gid[gid][0], by_gid[gid][1]] for gid in order]
 
     for cache, items in _group(2, 0) + _group(3, 1):
+        if cache.dim() == 5:  # packed FP8 K: single-lane read-merge-write per layer
+            for vals, b, h, p in items:
+                _put_k(cache, (b, h, p), vals)
+            continue
         if len(items) == 1:
             vals, b, h, p = items[0]
             cache.index_put_((b, h, p), vals)
