@@ -48,14 +48,19 @@ the default model is the unchanged BF16 path.
     add runs in the DMA engines during the load). The last layer's add is
     folded into the final norm the same way. The post-attention add stays a
     torch add, because the FP8 MLP takes the raw sum and runs the pre-MLP norm
-    itself after the gather.
+    itself after the gather. Measured at Mistral-Small-24B TP=4 LNC=2 (trn2): same
+    greedy tokens, but c8 TPOT +0.2 ms and a 300-token prefill +4 ms slower than
+    the torch norm and add, so it stays off.
 
 ``MISTRAL_DECODE_FUSED_ADD=1``
     With ``MISTRAL_FP8_MLP_T8_VENDORED=1``, decode passes the residual to the
     vendored MLP kernel as ``fused_add_tensor``: the kernel adds it to the
     attention output, stores the sum (the next residual) and normalizes the
     sum, so the torch post-attention add is gone. Any decode shape the vendored
-    kernel does not take keeps the torch add (in :func:`fp8_row_mlp`).
+    kernel does not take keeps the torch add (in :func:`fp8_row_mlp`). Measured at
+    Mistral-Small-24B TP=4 LNC=2 (trn2): bitwise identical, but c8 TPOT +0.3 to
+    +0.6 ms slower (the kernel writes the sum to HBM and syncs the two cores
+    before its norm), so it stays off.
 
 Decode MLP column tiling is turned off above 7,168 intermediate per rank (TP=1
 at Mistral-7B), where nkilib's TKG kernel with column tiling fails validation
