@@ -1209,16 +1209,27 @@ class MuseGlimmerMLP(nn.Module):
             self.down_proj_weight = nn.Parameter(
                 torch.empty(ip, H, dtype=f8), requires_grad=False
             )
+            # MUSE_GLIMMER_MLP_SCALE_BF16 (default 1 with the dr decode MLP): bf16 per-channel scales (the weights are
+            # quantized with the bf16-rounded scale, so the reconstruction error is unchanged); halves the scale bytes
+            # the decode kernel reads per call.
+            sdt = (
+                torch.bfloat16
+                if _fp8_ops._MLP_TKG == "dr"
+                and os.environ.get("MUSE_GLIMMER_MLP_SCALE_BF16", "1") == "1"
+                else torch.float32
+            )
             self.gate_w_scale = nn.Parameter(
-                torch.empty(_fp8.PMAX, ip, dtype=torch.float32), requires_grad=False
+                torch.empty(_fp8.PMAX, ip, dtype=sdt), requires_grad=False
             )
             self.up_w_scale = nn.Parameter(
-                torch.empty(_fp8.PMAX, ip, dtype=torch.float32), requires_grad=False
+                torch.empty(_fp8.PMAX, ip, dtype=sdt), requires_grad=False
             )
             self.down_w_scale = nn.Parameter(
-                torch.empty(_fp8.PMAX, H, dtype=torch.float32), requires_grad=False
+                torch.empty(_fp8.PMAX, H, dtype=sdt), requires_grad=False
             )
-            kw = dict(num_shards=self.world_size, shard_size=inter, pad_to=ip)
+            kw = dict(
+                num_shards=self.world_size, shard_size=inter, pad_to=ip, scale_dtype=sdt
+            )
             for name in ("gate_proj_weight", "up_proj_weight"):
                 set_weight_loader(
                     getattr(self, name), _fp8.fp8_weight_loader(shard_out=True, **kw)

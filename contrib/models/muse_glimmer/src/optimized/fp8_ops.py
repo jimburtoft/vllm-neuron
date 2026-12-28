@@ -193,6 +193,21 @@ def row_mlp(
     ``x`` is a bf16 [T, H] activation (the kernel quantizes it, TKG) or a ROW-packed
     fp8 [T, H + 4] activation from :func:`row_quant` (CTE).
     """
+    if (
+        _WRAPPED_MLP_DR is not None
+        and gate_s.dtype != torch.float32
+        and not (
+            computation_mode is not None
+            and computation_mode.name == "DECODE"
+            and norm_type == NormType.NO_NORM
+            and fused_add_tensor is None
+            and 1 <= x.shape[0] <= 128
+            and get_logical_nc_config() == 2
+            and can_run_kernel(x)
+        )
+    ):
+        # bf16 scales (MUSE_GLIMMER_MLP_SCALE_BF16) are read by the dr decode kernel; every other path takes fp32
+        gate_s, up_s, down_s = (t.to(torch.float32) for t in (gate_s, up_s, down_s))
     if not can_run_kernel(x):
         return _torch_row_mlp(
             x,

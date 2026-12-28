@@ -80,6 +80,9 @@ _DOWN_DGE_KW = (
 _DOWN_DMA = int(
     __import__("os").environ.get("MUSE_GLIMMER_MLP_DR_DOWN_DMA", "1664") or 0
 )
+_DOWN_TAIL = int(
+    __import__("os").environ.get("MUSE_GLIMMER_MLP_DR_DOWN_TAIL", "0") or 0
+)
 # "pad": zero-pad the down K slices to an even count -> all double_row.
 # "plain": double_row on full slice pairs, plain matmul for leftover slices.
 _DOWN_TAIL_MODE = "pad"
@@ -103,7 +106,7 @@ def _load_scale_rows(dst, scale_hbm, row_len, offset, n_cols, Tp):
             **_DGE_KW,
         )
         return
-    row = nl.ndarray((1, n_cols), dtype=nl.float32, buffer=nl.sbuf)
+    row = nl.ndarray((1, n_cols), dtype=scale_hbm.dtype, buffer=nl.sbuf)
     nisa.dma_copy(
         dst=row[0:1, 0:n_cols],
         src=scale_hbm.ap(pattern=[[row_len, 1], [1, n_cols]], offset=offset),
@@ -336,14 +339,23 @@ def mlp_tkg_row_dr_body(
     dchunks = []
     chunks = []
     for half in (other, prg_id):
-        for db in range(half * Hh, (half + 1) * Hh, DW):
-            dw_w = min(DW, (half + 1) * Hh - db)
+        # MUSE_GLIMMER_MLP_DR_DOWN_TAIL=<cols>: the last <cols> columns of my own half get their own (small) DMA chunk,
+        # so the matmuls left after the last weight DMA lands are few (shorter kernel tail).
+        widths = []
+        main = Hh - (_DOWN_TAIL if (half == prg_id and 0 < _DOWN_TAIL < Hh) else 0)
+        for db in range(0, main, DW):
+            widths.append(min(DW, main - db))
+        if main < Hh:
+            widths.append(Hh - main)
+        db = half * Hh
+        for dw_w in widths:
             di = len(dchunks)
             dchunks.append((db, dw_w))
             for hb in range(db, db + dw_w, _H_CHUNK):
                 chunks.append(
                     (hb, min(_H_CHUNK, db + dw_w - hb), half == prg_id, di, hb - db)
                 )
+            db += dw_w
     n_chunks = len(chunks)
     n_dchunks = len(dchunks)
     d_ring = []
@@ -430,8 +442,12 @@ def mlp_tkg_row_dr_body(
                 ic0 = ic * _I_CHUNK
                 ic_sz = min(_I_CHUNK, I_local - ic0)
                 # [Tp, ic_sz] slices of the (row-identical) [128, I] scale tensors
-                wsg = nl.ndarray((_P_MAX, _I_CHUNK), dtype=nl.float32, buffer=nl.sbuf)
-                wsu = nl.ndarray((_P_MAX, _I_CHUNK), dtype=nl.float32, buffer=nl.sbuf)
+                wsg = nl.ndarray(
+                    (_P_MAX, _I_CHUNK), dtype=gate_w_scale.dtype, buffer=nl.sbuf
+                )
+                wsu = nl.ndarray(
+                    (_P_MAX, _I_CHUNK), dtype=up_w_scale.dtype, buffer=nl.sbuf
+                )
                 _load_scale_rows(wsg, gate_w_scale, I, i_start + ic0, ic_sz, Tp)
                 _load_scale_rows(wsu, up_w_scale, I, i_start + ic0, ic_sz, Tp)
                 a = act_sb[0:Tp, ic0 : ic0 + ic_sz]
@@ -519,7 +535,7 @@ def mlp_tkg_row_dr_body(
             if nxt < n_dchunks:
                 _load_down_chunk(nxt)
         dw = d_ring[di % ring_n].slice(dim=2, start=col0, end=col0 + h_sz)
-        dsc = nl.ndarray((_P_MAX, _H_CHUNK), dtype=nl.float32, buffer=nl.sbuf)
+        dsc = nl.ndarray((_P_MAX, _H_CHUNK), dtype=down_w_scale.dtype, buffer=nl.sbuf)
         _load_scale_rows(dsc, down_w_scale, H, hb, h_sz, Tp)
         dps = nl.ndarray((_P_MAX, _H_CHUNK), dtype=nl.float32, buffer=nl.psum)
         for m, (lo, ns, k_rows, dr) in enumerate(mm_sched):
