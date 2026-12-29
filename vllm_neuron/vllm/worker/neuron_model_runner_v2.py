@@ -850,6 +850,7 @@ class NeuronModelRunnerV2:
         self._kv_cache_config = None
         self.kv_caches: dict = {}
         self._kv_cache_raw_tensors: dict[str, torch.Tensor] = {}
+        self._block_major_layers: set[str] = set()
         # Storage of the carriers that a zero-only step zeroes.
         self._kv_cache_zero_storages: set[int] = set()
         # Page-copy carriers of the published cache, built at the first use.
@@ -2678,6 +2679,10 @@ class NeuronModelRunnerV2:
             for name, spec in spec_by_layer.items()
             if (page := dense_attention_page_size(spec)) is not None
         }
+        # Attention layers that keep a recurrent co-tenant's buffer use a
+        # block-major (blocks, 2, ...) K/V view, so block b of the attention
+        # layer is the same bytes as state page b.
+        block_major_layers: set[str] = set()
         if recurrent_specs:
             # Give each attention layer that shares a recurrent buffer its own
             # K/V buffer, so attention never reads K/V from a recurrent page.
@@ -2701,7 +2706,11 @@ class NeuronModelRunnerV2:
                     f"{sorted(sharing - reserved)} on recurrent buffers, but the "
                     "cache groups do not. The KV budget has no dense pages for them."
                 )
-            for name in sorted(sharing):
+            matching = self._attention_layers_matching_recurrent_pages(
+                kv_cache_config.kv_cache_groups, sharing
+            )
+            block_major_layers.update(matching)
+            for name in sorted(sharing - matching):
                 if name in dense_attention_pages:
                     continue
                 page = dense_kv_page_size(spec_by_layer[name])
@@ -2899,14 +2908,24 @@ class NeuronModelRunnerV2:
             dtype: torch.dtype,
             kv_shape: tuple[int, ...],
             k_view_shape: tuple[int, ...] | None = None,
+            block_major: bool = False,
         ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
             # k_view_shape (the packed FP8 K reshape) is a pure function of
             # (dtype, kv_shape, neuron_config.fp8_packed_kv), so the existing
             # key already dedupes it: every co-tenant passes the same value and
             # receives the exact same (possibly packed) K object. Mirrors V1's
             # _shared_packed_k memoization.
-            key = (id(raw), dtype, kv_shape)
+            key = (id(raw), dtype, kv_shape, block_major)
             slices = kv_slices.get(key)
+            if slices is None and block_major:
+                if k_view_shape is not None or kv_shape[0] != 2:
+                    raise ValueError(
+                        "A block-major K/V view needs an unpacked K and V cache."
+                    )
+                blocks_first = (kv_shape[1], kv_shape[0], *kv_shape[2:])
+                typed = shared_dtype_view(raw, dtype).view(blocks_first)
+                slices = (typed[:, 0], typed[:, 1], typed.transpose(0, 1))
+                kv_slices[key] = slices
             if slices is None:
                 typed = shared_dtype_view(raw, dtype).view(kv_shape)
                 k = (
@@ -2988,6 +3007,7 @@ class NeuronModelRunnerV2:
                     spec.dtype,
                     kv_shape,
                     k_view_shape,
+                    block_major=name in block_major_layers,
                 )
                 if v_cache is None:
                     # A key-only layer binds a 1-element list. The connector
@@ -3007,8 +3027,13 @@ class NeuronModelRunnerV2:
         self.kv_caches = kv_caches
         self._kv_cache_raw_tensors = raw_by_layer
         self._kv_cache_page_copy_layout_cache = None
+        self._block_major_layers = block_major_layers
         self._kv_cache_zero_storages = self._zeroed_cache_carriers(
-            spec_by_layer, raw_by_layer, recurrent_specs, dense_attention_pages
+            spec_by_layer,
+            raw_by_layer,
+            recurrent_specs,
+            dense_attention_pages,
+            block_major_layers,
         )
         self._recurrent_read_pages_by_group = recurrent_page_state
         # Compose the KV connector AFTER publish (DI). No-op when no KV-transfer group is
@@ -3039,6 +3064,7 @@ class NeuronModelRunnerV2:
         raw_by_layer: dict[str, torch.Tensor],
         recurrent_specs: dict,
         dense_attention_pages: dict[str, int],
+        block_major_layers: frozenset[str] | set[str] = frozenset(),
     ) -> set[int]:
         """Return the storage of each carrier whose new blocks must be zeroed.
 
@@ -3058,12 +3084,23 @@ class NeuronModelRunnerV2:
             The ``data_ptr`` of each carrier storage that needs zeroing.
         """
         pool_dtypes: dict[int, set[torch.dtype]] = {}
+        recurrent_storages = {
+            raw_by_layer[name].untyped_storage().data_ptr() for name in recurrent_specs
+        }
+        zeroed = set()
         for name, spec in spec_by_layer.items():
             if name in recurrent_specs or name in dense_attention_pages:
                 continue
             storage = raw_by_layer[name].untyped_storage().data_ptr()
             pool_dtypes.setdefault(storage, set()).add(spec.dtype)
-        return {storage for storage, dtypes in pool_dtypes.items() if len(dtypes) > 1}
+            if storage in recurrent_storages and name in block_major_layers:
+                # An attention page that shares its buffer with recurrent pages
+                # (``_attention_layers_matching_recurrent_pages``) can get a block
+                # that last held a state page: zero new blocks.
+                zeroed.add(storage)
+        return zeroed | {
+            storage for storage, dtypes in pool_dtypes.items() if len(dtypes) > 1
+        }
 
     def _make_accepted_recurrent_pages(self, kv_cache_config) -> tuple:
         """Allocate the accepted recurrent page ID of each slot for speculation.
@@ -3115,6 +3152,7 @@ class NeuronModelRunnerV2:
         if getattr(getattr(self, "model", None), "use_stacked_kv_cache", False):
             return 0
         shared = self._attention_layers_sharing_recurrent_buffers(kv_cache_groups)
+        shared -= self._attention_layers_matching_recurrent_pages(kv_cache_groups, shared)
         dense_bytes = 0
         for group in kv_cache_groups:
             group_spec = group.kv_cache_spec
@@ -3175,6 +3213,82 @@ class NeuronModelRunnerV2:
             for index, name in enumerate(group.layer_names)
             if index < recurrent_rows
         }
+
+    @staticmethod
+    def _attention_layers_matching_recurrent_pages(kv_cache_groups: list, shared: set[str]) -> set[str]:
+        """Return the co-tenant attention layers that can keep their pool buffer.
+
+        A block ID belongs to one cache group at a time, so an attention layer
+        and a recurrent layer can share a pool buffer when the attention page is
+        exactly the recurrent page: an unpadded, dense K/V page of the same byte
+        size. The attention K/V view of the buffer then has the same block
+        stride as the state pages. Only such layers keep the pool buffer; any
+        other co-tenant attention layer still gets a dense K/V buffer.
+
+        Args:
+            kv_cache_groups: Scheduler cache groups.
+            shared: The attention layers that share a recurrent buffer.
+
+        Returns:
+            The names in ``shared`` whose dense K/V page equals the state page.
+        """
+        from vllm.v1.kv_cache_interface import MambaSpec, iter_layer_specs
+
+        from vllm_neuron import envs
+
+        from .neuron_kv_cache_allocation import dense_kv_page_size
+
+        if not envs.VLLM_NEURON_SHARED_STATE_PAGES:
+            return set()
+        from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+        state_specs = [
+            spec
+            for group in kv_cache_groups
+            for spec in iter_layer_specs(group.kv_cache_spec)
+            if isinstance(spec, MambaSpec)
+        ]
+        state_pages = {spec.page_size_bytes for spec in state_specs}
+        if len(state_pages) != 1:
+            return set()
+        # One state tensor of the attention dtype per page, in the "none" cache
+        # mode, so a shared page holds the bytes of one cache at a time.
+        if any(
+            len(spec.dtypes) != 1
+            or spec.mamba_cache_mode != "none"
+            or spec.page_size_padded not in (None, spec.page_size_bytes)
+            for spec in state_specs
+        ):
+            return set()
+        state_dtypes = {spec.dtypes[0] for spec in state_specs}
+        state_page = next(iter(state_pages))
+        from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
+
+        matching = set()
+        for group in kv_cache_groups:
+            group_spec = group.kv_cache_spec
+            for name in group.layer_names:
+                spec = (
+                    group_spec.kv_cache_specs[name]
+                    if isinstance(group_spec, UniformTypeKVCacheSpecs)
+                    else group_spec
+                )
+                if (
+                    name not in shared
+                    or isinstance(spec, (MambaSpec, MLAAttentionSpec))
+                    or getattr(spec, "key_only", False)
+                    # a packed FP8 key needs its own dense layout
+                    or spec.dtype == torch.float8_e4m3fn
+                ):
+                    continue
+                if getattr(spec, "page_size_padded", None) not in (None, state_page):
+                    continue
+                if (
+                    spec.dtype in state_dtypes
+                    and dense_kv_page_size(spec) == state_page == spec.page_size_bytes
+                ):
+                    matching.add(name)
+        return matching
 
     def needs_dense_attention_pages(self, kv_cache_specs: dict) -> bool:
         """Return whether a cache can need a separate dense attention page.
@@ -8075,6 +8189,13 @@ class NeuronModelRunnerV2:
                     # key-only carrier has one cache, so its blocks are first.
                     carrier = attention_cache_carrier(entry[0])
                     block_axis = 1 if len(entry) == 2 else 0
+                    if (
+                        name in getattr(self, "_block_major_layers", ())
+                        and len(entry) == 2
+                    ):
+                        # A block-major (blocks, 2, ...) K/V view: an attention
+                        # layer that keeps its recurrent co-tenant's buffer.
+                        block_axis = 0
                 storage = carrier.untyped_storage()
                 carrier_offset = carrier.storage_offset() * carrier.element_size()
                 carrier_length = carrier.numel() * carrier.element_size()

@@ -25,6 +25,7 @@ logger = logging.getLogger(__name__)
 if TYPE_CHECKING:
     # Core System Variables
     VLLM_NEURON_CPU_MODE: bool = False
+    VLLM_NEURON_SHARED_STATE_PAGES: bool = False
     VLLM_NEURON_CPU_COMPILE: bool = False
     VLLM_NEURON_CPU_DISABLE_ONEDNN: bool = False
     VLLM_NEURON_LOG_LEVEL: str = "INFO"
@@ -412,6 +413,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (postXferReq, which releases the GIL). A lookup during a rehash then fails with
     # NIXL_ERR_NOT_FOUND or segfaults the worker, as in the GPT-OSS 120B DI throughput run.
     # Set it to 0 to keep NIXL's own default.
+    # Let a hybrid attention layer whose dense K/V page equals the recurrent state
+    # page keep its pool buffer (a block-major K/V view of it) instead of a separate
+    # dense K/V buffer. The model must write such a layer's K/V in place (an
+    # indexed torch write into the view costs a whole-buffer copy). Off by default.
+    "VLLM_NEURON_SHARED_STATE_PAGES": lambda: optional_perf_bool(
+        "VLLM_NEURON_SHARED_STATE_PAGES", False
+    ),
     "VLLM_NEURON_NIXL_THREAD_SYNC_RW": lambda: optional_perf_bool(
         "VLLM_NEURON_NIXL_THREAD_SYNC_RW", True
     ),
