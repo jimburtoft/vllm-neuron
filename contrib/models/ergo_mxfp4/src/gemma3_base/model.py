@@ -856,7 +856,9 @@ class Gemma3Attention(nn.Module):
         else:
             _use_stock = _sd == "1"
         if self.k_cache is not None and self.k_cache.dim() == 5:
-            _use_stock = False  # packed FP8 K: the torch decode path (gathers, then un-swizzles touched blocks)
+            # packed FP8 K: the stock kernel reads the packed cache and writes the new K/V in kernel
+            # (GEMMA3_PACKED_STOCK=1, default, all B), else the torch path (un-swizzles the gathered blocks)
+            _use_stock = os.environ.get("GEMMA3_PACKED_STOCK", "1") == "1"
         if os.environ.get("GEMMA3_DECODE_TORCH", "0") == "1" or not _use_stock:
             return self._forward_decode_torch_baseline(
                 hidden_states,
@@ -1088,6 +1090,80 @@ class Gemma3Attention(nn.Module):
 
         return output
 
+    def _forward_decode_stock_packed(
+        self, X, cos_kernel, sin_kernel, attn_mask, slot_mapping, block_size, block_table, B, S_decode, nqh, nkh
+    ):
+        """Stock decode kernel on a packed FP8 K cache (``fp8_packed_kv``, 1 KV head per rank): the kernel reads the
+        packed cache and writes the new K/V itself (gpt_oss / llama3 pattern). A bucket whose resized block length
+        cannot stay paired (``packed_fp8_viable_for_bucket``) runs the unpacked kernel on an un-swizzled copy and the
+        updated K is re-swizzled back (slow; correct)."""
+        from vllm_neuron.functional.attention.attention_decode import (
+            _swizzle_packed_k,
+            _unswizzle_packed_k,
+            packed_fp8_viable_for_bucket,
+        )
+
+        assert nkh == 1, "packed FP8 KV decode: one KV head per rank only"
+        S_ctx = block_table.shape[1] * block_size
+        use_packed = packed_fp8_viable_for_bucket(
+            block_len=block_size, bs=B, q_head=nqh, s_active=S_decode, s_prior=S_ctx,
+            kv_heads=NF.cache_kv_heads(self.v_cache),
+        )
+        k_arg = self.k_cache if use_packed else _unswizzle_packed_k(self.k_cache)
+        _slot_oob = (slot_mapping < 0) | (slot_mapping >= self.v_cache.shape[0] * block_size) | (slot_mapping < block_size)
+        kv_idx = (
+            torch.where(_slot_oob, torch.full_like(slot_mapping, 2**31 - 1), slot_mapping)
+            .view(B, S_decode)
+            .to(torch.uint32)
+        )
+        res = NF.attention_decode(
+            X=X,
+            X_hidden_dim_actual=self.hidden_size,
+            rmsnorm_X_enabled=False,
+            W_qkv=self.qkv_proj_weight,
+            bias_qkv=None,
+            rmsnorm_QK_pre_rope_enabled=True,
+            rmsnorm_QK_pre_rope_eps=self.q_norm.variance_epsilon,
+            rmsnorm_QK_pre_rope_W_Q=self.q_norm.weight.view(1, -1),
+            rmsnorm_QK_pre_rope_W_K=self.k_norm.weight.view(1, -1),
+            rmsnorm_QK_post_rope_enabled=False,
+            cos=cos_kernel,
+            sin=sin_kernel,
+            rope_contiguous_layout=True,
+            K_cache_transposed=False,
+            active_blocks_table=block_table.to(torch.int32),
+            K_cache=k_arg,
+            V_cache=self.v_cache,
+            attention_mask=attn_mask,
+            softmax_scale=self.scaling,
+            sink=None,
+            update_cache=True,
+            kv_cache_update_idx=kv_idx,
+            fp8_packed=use_packed,
+            W_out=self.o_proj_weight if self.fused_out_proj else None,
+            bias_out=None,
+            transposed_out=False,
+            out_in_sb=False,
+            k_scale=self.kv_scale_t[0:1] if _cpu_mode() else self.kv_scale_t,
+            v_scale=self.kv_scale_t[0:1] if _cpu_mode() else self.kv_scale_t,
+            attention_dp=1,
+            attention_dp_group=None,
+            attention_dp_rank=0,
+            kv_needs_a2a=False,
+            return_updated_kv=not use_packed,
+        )
+        if not use_packed:
+            output, k_upd, _ = res
+            self.k_cache.copy_(_swizzle_packed_k(k_upd))
+        else:
+            output = res[0] if isinstance(res, (tuple, list)) else res
+        if not self.fused_out_proj:
+            attn_ctx = output.permute(0, 3, 1, 2).reshape(B * S_decode, nqh * self.head_dim).unsqueeze(0)
+            output = NF.o_proj(attn_ctx, self.o_proj_weight, None).squeeze(0)
+        if self.world_size > 1:
+            self.tp_group.all_reduce(output)
+        return output
+
     def _forward_decode_stock(
         self,
         hidden_states: torch.Tensor,
@@ -1150,6 +1226,11 @@ class Gemma3Attention(nn.Module):
             .contiguous()
             .to(self.dtype)
         )
+
+        if self.k_cache.dim() == 5:
+            return self._forward_decode_stock_packed(
+                X, cos_kernel, sin_kernel, attn_mask, slot_mapping, block_size, block_table, B, S_decode, nqh, nkh
+            )
 
         # >>> GQA table / cache selection <<<
         # nkh > 1 reaches the NKI kernel only via a per-head 3D block table with
