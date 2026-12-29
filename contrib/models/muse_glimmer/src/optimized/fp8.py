@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Load-time FP8 self-quantization for MuseGlimmer.
 
-``MUSE_GLIMMER_FP8`` selects which linears are stored in FP8 (comma list):
+``MUSE_GLIMMER_FP8`` selects which linears are stored in FP8:
 
     ""      -> BF16 everywhere (default)
     "mlp"   -> gate/up/down of every decoder MLP in FP8
-    "attn"  -> qkv, output-gate and o_proj of every decoder attention in FP8
 
 Scheme: nkilib ``QuantizationType.ROW`` on trn2.
 
@@ -46,7 +45,7 @@ FP8_MAX = 240.0  # trn2 nl.float8_e4m3
 PMAX = 128
 FP8_I_ALIGN = 256
 _MIN_SCALE = 1e-12
-_VALID = {"mlp", "attn"}
+_VALID = {"mlp"}
 
 
 def fp8_modules() -> frozenset[str]:
@@ -64,12 +63,19 @@ def round_up(x: int, m: int) -> int:
     return (x + m - 1) // m * m
 
 
-def quantize_per_out_channel(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """``w`` [K, N] (contraction K, output N) -> (fp8 [K, N], fp32 scale [1, N])."""
+def quantize_per_out_channel(
+    w: torch.Tensor, scale_dtype: torch.dtype = torch.float32
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``w`` [K, N] (contraction K, output N) -> (fp8 [K, N], scale [1, N] in ``scale_dtype``).
+
+    With a bf16 ``scale_dtype`` the scale is rounded to bf16 BEFORE the weights are divided by it, so
+    ``q * scale`` reconstructs ``w`` exactly as well as with an fp32 scale (no rounding bias).
+    """
     wf = w.to(torch.float32)
     scale = (wf.abs().amax(dim=0, keepdim=True) / FP8_MAX).clamp(min=_MIN_SCALE)
+    scale = scale.to(scale_dtype).to(torch.float32)
     q = (wf / scale).clamp(-FP8_MAX, FP8_MAX).to(FP8_DTYPE)
-    return q, scale
+    return q, scale.to(scale_dtype)
 
 
 def _shard_kn(
@@ -93,21 +99,35 @@ def _shard_kn(
 
 
 def fp8_weight_loader(
-    *, num_shards: int, shard_size: int, shard_out: bool, pad_to: int
+    *,
+    num_shards: int,
+    shard_size: int,
+    shard_out: bool,
+    pad_to: int,
+    scale_dtype: torch.dtype = torch.float32,
 ):
     def transform(slices, rank):
         q, _ = quantize_per_out_channel(
-            _shard_kn(slices[0], rank, num_shards, shard_size, shard_out, pad_to)
+            _shard_kn(slices[0], rank, num_shards, shard_size, shard_out, pad_to),
+            scale_dtype,
         )
         return q
 
     return SafetensorsWeightLoader(transform=transform)
 
 
-def fp8_scale_loader(*, num_shards: int, shard_size: int, shard_out: bool, pad_to: int):
+def fp8_scale_loader(
+    *,
+    num_shards: int,
+    shard_size: int,
+    shard_out: bool,
+    pad_to: int,
+    scale_dtype: torch.dtype = torch.float32,
+):
     def transform(slices, rank):
         _, s = quantize_per_out_channel(
-            _shard_kn(slices[0], rank, num_shards, shard_size, shard_out, pad_to)
+            _shard_kn(slices[0], rank, num_shards, shard_size, shard_out, pad_to),
+            scale_dtype,
         )
         return s.expand(PMAX, s.shape[1]).contiguous()
 
