@@ -36,6 +36,12 @@ def apply() -> None:
 
         lnc = get_logical_nc_config()
         step = max(1, (lnc * 128) // block_size)
+        # Packed FP8 K (fp8_packed_kv): the decode kernel pairs tokens, so the per-program block length after its
+        # resize must stay >= 2 -> round to 2 * lnc * P_MAX tokens (768 -> 1024 for Ergo's 512 window), as the V2
+        # runner does (packed_fp8_viable_for_bucket). Otherwise every sliding layer falls back to the un-swizzled copy.
+        packed = bool(getattr(getattr(self, "neuron_config", None), "fp8_packed_kv", False))
+        if packed or os.environ.get("ERGO_SWA_PACKED_ROUND", "0") == "1":
+            step = max(1, (2 * lnc * 128) // block_size)
         if n % step == 0:
             return n
         dcp_block_size = block_size * max(getattr(self, "_dcp_size", 1), 1)
