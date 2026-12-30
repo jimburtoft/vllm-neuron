@@ -29,6 +29,8 @@ import torch.nn as nn
 
 from vllm_neuron.functional.attention.attention_decode_mask import cache_kv_heads, gen_attention_decode_mask
 from vllm_neuron.model.kv_cache import KVSpec
+
+from .gemma3_base.model import _put_k
 from vllm_neuron.model.qwen3.dflash_model import DFlashQwen3ForCausalLM, DFlashQwen3Model
 
 ARCHITECTURE = "DFlashDSparkDraftModel"
@@ -104,7 +106,7 @@ class DSparkQwen3Model(DFlashQwen3Model):
         all_kv = nn.functional.linear(ctx, self._fused_kv_weight).view(num_ctx, L, 2, nkv, hd).permute(2, 1, 0, 3, 4)
         cos, sin = self.rotary_emb(context_positions, device=ctx.device, dtype=ctx.dtype)
         cos, sin = cos[:, None, :], sin[:, None, :]
-        block_size = attn0.k_cache.shape[2]
+        block_size = attn0.v_cache.shape[2]  # V is never packed (packed K: [nb, h, block // 2, d, 2])
         block_idx = context_slot_mapping // block_size
         pos_idx = context_slot_mapping % block_size
         head_idx = torch.arange(nkv, device=ctx.device).repeat_interleave(num_ctx)
@@ -116,7 +118,7 @@ class DSparkQwen3Model(DFlashQwen3Model):
             k = k * cos + _rotate_half(k) * sin
             k_flat = (k.transpose(0, 1).reshape(-1, hd) * attn.k_scale).clamp(-m, m).to(attn.k_cache.dtype)
             v_flat = (all_kv[1][i].transpose(0, 1).reshape(-1, hd) * attn.v_scale).clamp(-m, m).to(attn.v_cache.dtype)
-            attn.k_cache.index_put_((block_idx_put, head_idx, pos_idx_put), k_flat)
+            _put_k(attn.k_cache, (block_idx_put, head_idx, pos_idx_put), k_flat)
             attn.v_cache.index_put_((block_idx_put, head_idx, pos_idx_put), v_flat)
 
 
@@ -130,6 +132,19 @@ class ErgoDSparkDraft(DFlashQwen3ForCausalLM):
         # it does not map is either loaded or the target's embedding / LM head).
         self.markov_w1 = None
         self.markov_w2 = None
+
+    def _prepare_proposal_inputs(self, *args, **kwargs):
+        """The DFlash proposer reads the KV block size from ``k_cache.shape[2]``, which is block // 2 for a packed
+        FP8 K cache: present the layer-0 K as a [nb, h, block, d] view while it builds the slot mappings."""
+        attn0 = self.model.layers[0].self_attn
+        packed = attn0.k_cache
+        if packed is None or packed.dim() != 5:
+            return super()._prepare_proposal_inputs(*args, **kwargs)
+        attn0.k_cache = attn0.v_cache  # same [nb, h, block, d] shape; only .shape is read
+        try:
+            return super()._prepare_proposal_inputs(*args, **kwargs)
+        finally:
+            attn0.k_cache = packed
 
     @classmethod
     def from_configs(cls, config, start_layer_idx: int = 0, neuron_config=None):
@@ -258,6 +273,8 @@ class ErgoDSparkDraft(DFlashQwen3ForCausalLM):
                 attn.v_scale = torch.full((1, 1), vs, dtype=torch.bfloat16, device=attn.k_cache.device)
                 attn.k_scale_float = 1.0
                 attn.v_scale_float = vs  # a power of two: exact in BF16, so the host value matches the tensor
+            if attn.k_cache.dim() == 5:
+                _packed_draft_decode(attn)
 
     def get_kv_spec(self) -> KVSpec:
         """Full-attention draft KV (the inherited DFlash spec). The checkpoint's window (32768) exceeds every
@@ -268,3 +285,32 @@ class ErgoDSparkDraft(DFlashQwen3ForCausalLM):
         if sw is not None and mml is not None and mml > sw:
             raise ValueError(f"DSpark draft window {sw} < max_model_len {mml}: sliding draft KV is not implemented")
         return super().get_kv_spec()
+
+
+def _packed_draft_decode(attn) -> None:
+    """Packed FP8 K cache (``fp8_packed_kv``) for a DFlash/Qwen3 draft attention unit, whose stock decode writes K
+    with a plain 4-D index_put_. Run that decode on an un-swizzled K copy and write the copy's new token rows back
+    into the packed cache (single-lane writes: the draft query block is <= 8 tokens per request)."""
+    from vllm_neuron.functional.attention.attention_decode import _unswizzle_packed_k
+
+    orig = type(attn).forward_decode
+
+    def forward_decode(self, hidden_states, positions, position_embeddings, attn_metadata, attention_mask, **kw):
+        packed = self.k_cache
+        layer_name = f"layers.{self.layer_idx}.self_attn"
+        slot = attn_metadata[layer_name]["slot_mapping"]
+        bsz = self.v_cache.shape[2]
+        flat = _unswizzle_packed_k(packed)  # [nb, h, block, d]
+        self.k_cache = flat
+        try:
+            out = orig(self, hidden_states, positions, position_embeddings, attn_metadata, attention_mask, **kw)
+        finally:
+            self.k_cache = packed
+        nkh = flat.shape[1]
+        b = (slot // bsz).repeat(nkh)
+        p = (slot % bsz).repeat(nkh)
+        h = torch.arange(nkh, device=slot.device).repeat_interleave(slot.shape[0])
+        _put_k(packed, (b, h, p), flat[(b, h, p)])
+        return out
+
+    attn.forward_decode = forward_decode.__get__(attn, type(attn))
