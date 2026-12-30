@@ -2,7 +2,7 @@
 
 [Muse-Glimmer-30B](https://huggingface.co/meta-models/Muse-Glimmer-30B) is a multimodal language model that accepts text, images, and video. The text decoder has 52 layers in a repeating pattern of three sliding-window layers (window 2048, RoPE) and one global layer (no positional encoding), with gated attention and 2 KV heads. The vision encoder is a windowed-attention ViT that merges 2x2 patches into one embedding. The model writes its reasoning in a separate `to=self` channel before the answer.
 
-This folder serves it with vLLM through the `vllm-neuron` plugin on Model Runner V1, with two implementations:
+This folder serves it with vLLM through the `vllm-neuron` plugin, with two implementations. The optimized implementation runs on Model Runner V2 (`VLLM_USE_V2_MODEL_RUNNER=1`) or V1:
 
 - **Reference** (default, `src/`): BF16, plain PyTorch over the paged KV cache (no NKI kernels), validated on Trainium3.
 - **Optimized** (opt-in, `src/optimized/`, `MUSE_GLIMMER_IMPL=optimized`): NKI kernels (decode attention with the output gate fused in, FP8 MLP), FP8 MLP weights, an FP8 or BF16 KV cache and bucketed vision, validated on Trainium2. See [Serving the optimized implementation](#serving-the-optimized-implementation-trn2).
@@ -127,7 +127,7 @@ Without `pip install`, call `muse_glimmer_neuron.register()` before `LLM(...)` (
 
 `src/optimized/` is a second implementation of the same model for Trn2 throughput: FP8 MLP weights quantized at load time, an FP8 KV cache, NKI decode kernels with the output gate fused in, and bucketed vision (any image size up to `max_image_tokens`, and video). Select it with `MUSE_GLIMMER_IMPL=optimized` in every process.
 
-### Full-feature recipe (this branch: vLLM Neuron 0.32.0.1.3.0 + the SWA ring, packed prefill and admission changes)
+### Full-feature recipe (this branch: vLLM Neuron 0.32.0.1.4.0 + the SWA ring, packed prefill and admission changes, Model Runner V2)
 
 Validated on one `trn2.3xlarge` (4 logical NeuronCores at LNC=2, TP=4) with the Neuron SDK 2.34 DLAMI, vLLM 0.32.0:
 
@@ -140,6 +140,7 @@ export MUSE_GLIMMER_MLP_TKG=dr        # decode MLP: per-token FP8 activations, F
 export VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION=0.21 VLLM_NEURON_BARRIER_TIMEOUT=28800
 export VLLM_NEURON_SWA_REAL_ADMISSION=1 VLLM_NEURON_SWA_EARLY_FREE=1 VLLM_NEURON_SWA_RING=1
 export VLLM_NEURON_MAX_PREFILLS_PER_BATCH=8
+export VLLM_USE_V2_MODEL_RUNNER=1        # Model Runner V2 (the server log prints "standalone V2 Neuron model runner")
 
 vllm serve meta-models/Muse-Glimmer-30B --served-model-name muse --tensor-parallel-size 4 \
     --max-model-len 8192 --max-num-batched-tokens 8192 --max-num-seqs 128 \
@@ -160,21 +161,22 @@ The first start compiles for about 100 minutes (cold cache). Results with this c
 
 | Workload (in / out tokens) | Output tok/s at concurrency 32 / 64 / 128 / 256 |
 |---|---|
-| 128 / 128 | 1,076 / 1,653 / 2,362 / **2,389** |
-| 128 / 512 | 1,215 / 1,976 / **3,086** / 3,085 |
-| 1024 / 256 | 797 / 1,073 / 1,299 / **1,303** |
-| 1024 / 1024 | 1,096 / 1,689 / 2,329 / **2,334** |
-| 2048 / 128 | 380 / 433 / 466 / **466** |
-| 2048 / 512 | 790 / 1,050 / 1,268 / **1,269** |
+| 128 / 128 | 1,079 / 1,648 / 2,258 / **2,287** |
+| 128 / 512 | 1,216 / 1,976 / 2,925 / **2,935** |
+| 1024 / 256 | 802 / 1,079 / 1,307 / **1,308** |
+| 1024 / 1024 | 1,097 / 1,691 / 2,324 / **2,329** |
+| 2048 / 128 | 383 / 436 / 468 / **469** |
+| 2048 / 512 | 793 / 1,056 / 1,272 / **1,274** |
 
-- Time per output token at concurrency 1 / 16 / 32: 18.4 / 24.2 / 27.3 ms.
-- GSM8K (all 1,319 test questions, chat, greedy, at 64 concurrent): 96.1 %.
+- Time per output token at concurrency 1 / 16 / 32 (128 / 512): 18.9 / 22.5 / 25.7 ms.
+- GSM8K (all 1,319 test questions, chat, greedy, at 64 concurrent): 96.1 %. Greedy output equals Hugging Face BF16 on 60 of 66 text/image/video prompts over 16 tokens; the other 6 diverge at near-ties.
+- On Model Runner V1 (unset `VLLM_USE_V2_MODEL_RUNNER`), the same command gives the same numbers within 1 %, except 128 / 128 and 128 / 512, which are 4-5 % higher (2,389 and 3,086 tok/s).
 - `MUSE_GLIMMER_MLP_TKG=dr` quantizes the decode MLP activations to FP8 per token. On GSM8K-1319 it scored 96.1 % against 96.4 % for the default decode MLP on the same server config (paired McNemar p = 0.48, no significant difference).
 - The decode context buckets `[1024, 2048, 4096]` let short contexts skip the full 4096-token KV read in the full-attention layers (+8 % peak). A six-bucket list does not fit device memory at this KV cap.
 
 ### Released vLLM Neuron 0.32.0.1.3.0 only
 
-Without the scheduler changes (stock vLLM Neuron 0.32.0.1.3.0, this folder installed alone), use `--max-num-seqs 64`, `--disable-hybrid-kv-cache-manager`, `MUSE_GLIMMER_SWA_MODEL_TRIM=3072`, `"num_seqs_buckets": [1, 2, 4, 8, 16, 32, 64]`, `"decode_context_length_buckets": [4096]` and none of the `VLLM_NEURON_SWA_*` / `VLLM_NEURON_MAX_PREFILLS_PER_BATCH` settings. Measured: 128/128 peak 796 tok/s, 1024/1024 994 tok/s, 18.8 ms per token at concurrency 1, GSM8K-200 93.5 %.
+Without the scheduler changes (stock vLLM Neuron 0.32.0.1.3.0 on Model Runner V1, this folder installed alone), use `--max-num-seqs 64`, `--disable-hybrid-kv-cache-manager`, `MUSE_GLIMMER_SWA_MODEL_TRIM=3072`, `"num_seqs_buckets": [1, 2, 4, 8, 16, 32, 64]`, `"decode_context_length_buckets": [4096]` and none of the `VLLM_NEURON_SWA_*` / `VLLM_NEURON_MAX_PREFILLS_PER_BATCH` settings. Measured: 128/128 peak 796 tok/s, 1024/1024 994 tok/s, 18.8 ms per token at concurrency 1, GSM8K-200 93.5 %.
 
 **`--disable-hybrid-kv-cache-manager`** (released-plugin recipe only) gives every layer one full-attention KV group, so the sliding-window and global layers no longer share pooled buffers with operands of different shapes. That makes each decode step faster without the SWA ring.
 
@@ -236,7 +238,7 @@ Environment variables, read at startup:
 | `MUSE_GLIMMER_COMPUTE_DTYPE` | `bfloat16` | `float32`: CPU-mode test knob (pair with `dtype="float32"`) |
 | `MUSE_GLIMMER_STRICT_CONFIG` | auto | Check every text-config value against the released checkpoint (default: on for the 52-layer geometry only) |
 
-Not supported by the optimized implementation: prefix caching, chunked prefill with the FP8 KV cache, speculative decoding, multi-image prompts, Model Runner V2.
+Not supported by the optimized implementation: prefix caching, chunked prefill with the FP8 KV cache, speculative decoding, multi-image prompts. Model Runner V2 needs this branch (the out-of-tree multimodal opt-in).
 
 ## Compatibility Matrix
 
@@ -246,7 +248,7 @@ Not supported by the optimized implementation: prefix caching, chunked prefill w
 | Trn2 (`trn2.3xlarge`, LNC=2, TP=4) | Working (optimized) | Not tested | Not tested |
 
 - **Reference**: tested on Trn3, TP=2, with the Neuron DLC `pytorch-inference-vllm-neuronx:0.29.0.1.2.0-neuronx-py314-sdk2.33.0-ubuntu26.04` as shipped (vLLM 0.29.0, vLLM Neuron 0.29.0.1.2.0, transformers 5.17.0 with the `muse_glimmer` model), with only this folder installed.
-- **Optimized**: tested on `trn2.3xlarge`, TP=4, LNC=2, with the Neuron SDK 2.34 DLAMI (*Deep Learning AMI Neuron (Ubuntu 24.04) SDK 2.34.0*), vLLM 0.32.0, vLLM Neuron 0.32.0.1.3.0.
+- **Optimized**: tested on `trn2.3xlarge`, TP=4, LNC=2, with the Neuron SDK 2.34 DLAMI (*Deep Learning AMI Neuron (Ubuntu 24.04) SDK 2.34.0*), vLLM 0.32.0, vLLM Neuron 0.32.0.1.3.0 (released, MRv1) and this branch (0.32.0.1.4.0, MRv2).
 
 | Feature | Reference | Optimized |
 |---|---|---|
@@ -261,7 +263,7 @@ Not supported by the optimized implementation: prefix caching, chunked prefill w
 | Encoder parallelism, EPD, segmented prefill, speculative decoding | ❌ | ❌ |
 | On-device greedy sampling | ✅ | ✅ |
 | Prefix caching | ❌ on vLLM Neuron 0.29.0.1.2.0 (see Usage) | ❌ |
-| Model Runner V2 | ❌ (runs on MRv1) | ❌ (runs on MRv1) |
+| Model Runner V2 | ❌ (runs on MRv1) | ✅ on this branch (`VLLM_USE_V2_MODEL_RUNNER=1`); MRv1 on released vLLM Neuron |
 
 ## Accuracy
 
