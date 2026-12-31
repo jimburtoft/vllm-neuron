@@ -288,14 +288,15 @@ class ErgoDSparkDraft(DFlashQwen3ForCausalLM):
 
 
 def _packed_draft_decode(attn) -> None:
-    """Packed FP8 K cache (``fp8_packed_kv``) for a DFlash/Qwen3 draft attention unit (1 KV head per rank): the
-    stock decode kernel reads the packed cache and writes the new K/V itself (``fp8_packed=True``,
-    ``update_cache=True``), as Ergo's target decode does. A bucket that cannot stay paired
-    (``packed_fp8_viable_for_bucket``) falls back to an un-swizzled K copy + single-lane write back."""
-    import vllm_neuron.functional as NF
-    from vllm_neuron.functional.attention.attention_decode import _unswizzle_packed_k, packed_fp8_viable_for_bucket
+    """Packed FP8 K cache (``fp8_packed_kv``) for a DFlash/Qwen3 draft attention unit (1 KV head per rank).
 
-    orig = type(attn).forward_decode
+    The stock decode kernel reading the packed cache directly (``fp8_packed=True``) gave ~0 draft acceptance on
+    trn2 with the draft's 8-token query block, while the unpacked kernel on an un-swizzled cache was correct. So:
+    gather only the blocks in this step's block table, un-swizzle that compact copy, run the unpacked kernel on it
+    (block table remapped to the compact copy), and write the new K/V into the real (packed) cache."""
+    import vllm_neuron.functional as NF
+    from vllm_neuron.functional.attention.attention_decode import _unswizzle_packed_k
+    from vllm_neuron.model.kv_cache import paged_slot_indices
 
     def forward_decode(self, hidden_states, positions, position_embeddings, attn_metadata, attention_mask, **kw):
         layer_name = f"layers.{self.layer_idx}.self_attn"
@@ -303,59 +304,35 @@ def _packed_draft_decode(attn) -> None:
         slot = md["slot_mapping"]
         bsz = md["block_size"]
         block_table = md["block_table_tensor"]
-        B = block_table.shape[0]
+        B, mb = block_table.shape
         tokens, hidden = hidden_states.shape
         S = tokens // B
-        S_ctx = md["max_blocks_per_seq"] * bsz
-        nkh = self.num_key_value_heads_per_rank
-        viable = nkh == 1 and attention_mask is not None and packed_fp8_viable_for_bucket(
-            block_len=bsz, bs=B, q_head=self.num_attention_heads_per_rank, s_active=S, s_prior=S_ctx,
-            kv_heads=NF.cache_kv_heads(self.v_cache))
-        if not viable:
-            packed = self.k_cache
-            flat = _unswizzle_packed_k(packed)
-            self.k_cache = flat
-            try:
-                out = orig(self, hidden_states, positions, position_embeddings, attn_metadata, attention_mask, **kw)
-            finally:
-                self.k_cache = packed
-            b = (slot // bsz).repeat(nkh)
-            p = (slot % bsz).repeat(nkh)
-            h = torch.arange(nkh, device=slot.device).repeat_interleave(slot.shape[0])
-            _put_k(packed, (b, h, p), flat[(b, h, p)])
-            return out
+        assert attention_mask is not None, "DSpark draft decode expects the precomputed draft mask"
+        idx = block_table.to(torch.long).clamp(min=0).reshape(-1)  # [B * mb] (unused -1 entries -> block 0, masked)
+        k_small = _unswizzle_packed_k(self.k_cache[idx]).squeeze(1)  # [B * mb, block, d]
+        v_small = self.v_cache[idx].squeeze(1)
+        table = torch.arange(B * mb, device=block_table.device, dtype=torch.int32).view(B, mb)
         hs = hidden_states.to(self.dtype)
         X = hs.view(B, S, hidden)
         cos, sin = position_embeddings
         half_d = self.head_dim // 2
         cos_k = cos[:, :half_d].view(B, S, half_d).permute(2, 0, 1).contiguous().to(self.dtype)
         sin_k = sin[:, :half_d].view(B, S, half_d).permute(2, 0, 1).contiguous().to(self.dtype)
-        # The NKI kernel's in-kernel FP8 quantize takes [128, 1] scales (the torch fallback broadcasts [1, 1]).
-        from .gemma3_base.model import _cpu_mode as _cpu
-
-        ks = self.k_scale if _cpu() else self.k_scale.float().expand(128, 1).contiguous()
-        vs = self.v_scale if _cpu() else self.v_scale.float().expand(128, 1).contiguous()
-        res = NF.attention_decode(
+        out, K_new, V_new = NF.attention_decode(
             X=X, X_hidden_dim_actual=self.hidden_size, rmsnorm_X_enabled=False, W_qkv=self.qkv_proj_weight,
             bias_qkv=None, rmsnorm_QK_pre_rope_enabled=True, rmsnorm_QK_pre_rope_eps=self.q_norm.variance_epsilon,
             rmsnorm_QK_pre_rope_W_Q=self.q_norm.weight.view(1, -1), rmsnorm_QK_pre_rope_W_K=self.k_norm.weight.view(1, -1),
             rmsnorm_QK_post_rope_enabled=False, cos=cos_k, sin=sin_k, rope_contiguous_layout=True,
-            K_cache_transposed=False, active_blocks_table=block_table.to(torch.int32), K_cache=self.k_cache,
-            V_cache=self.v_cache, attention_mask=attention_mask, softmax_scale=self.scaling / self.k_scale_float,
-            sink=None, update_cache=False, fp8_packed=True,
-            W_out=self.o_proj_weight / self.v_scale_float, bias_out=None, transposed_out=False, out_in_sb=False,
-            k_scale=ks, v_scale=vs, attention_dp=1, attention_dp_group=None, attention_dp_rank=0,
-            kv_needs_a2a=False,
+            K_cache_transposed=False, active_blocks_table=table, K_cache=k_small, V_cache=v_small,
+            attention_mask=attention_mask, softmax_scale=self.scaling / self.k_scale_float, sink=None,
+            update_cache=False, W_out=self.o_proj_weight / self.v_scale_float, bias_out=None, transposed_out=False,
+            out_in_sb=False, k_scale=self.k_scale, v_scale=self.v_scale, attention_dp=1, attention_dp_group=None,
+            attention_dp_rank=0, kv_needs_a2a=False,
         )
-        # External K/V write (the in-kernel packed K write splits a pair's two tokens over two DMA passes, which
-        # races when both lanes of a pair are in one query block, as in the 8-token draft block).
-        out, K_new, V_new = res
-        from vllm_neuron.model.kv_cache import paged_slot_indices
-
         bi, pi = paged_slot_indices(slot, bsz, self.v_cache.shape[0])  # padding -> null block 0
+        hi = torch.zeros_like(bi)
         k_flat = K_new.permute(1, 2, 0).reshape(B * S, self.head_dim)
         v_flat = V_new.transpose(0, 1).reshape(B * S, self.head_dim)
-        hi = torch.zeros_like(bi)
         _put_k(self.k_cache, (bi, hi, pi), k_flat.to(self.k_cache.dtype))
         self.v_cache.index_put_((bi, hi, pi), v_flat.to(self.v_cache.dtype))
         if self.world_size > 1:
