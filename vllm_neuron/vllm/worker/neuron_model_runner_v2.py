@@ -3668,11 +3668,12 @@ class NeuronModelRunnerV2:
                     stage=stateless_plan is not None,
                 )
             )
-        output = self._forward_adapter(
-            **self._build_forward_adapter_kwargs(
-                model_input, state_tensors=state_tensors
-            )
+        kwargs = self._build_forward_adapter_kwargs(
+            model_input, state_tensors=state_tensors
         )
+        if _STEP_TIMER is not None and state_tensors is None:
+            _STEP_TIMER.mark("kwargs")
+        output = self._forward_adapter(**kwargs)
         if self._recurrent_read_pages_by_group:
             # A hybrid graph returns (outputs, accepted recurrent pages). Keep
             # the pages only when the graph read the live ones.
