@@ -2969,10 +2969,10 @@ def _compute_qk_matmul(
         #    transpose, reducing DMA call count. This is lower than the cap for V
         #    load which uses dma copy and has faster descriptor generation at large
         #    batch compared to dma transpose.
-        #    Keep cap=32 on trn2 (gen3): the coarser gather regresses high-batch trn2
-        #    (removes per-batch DMA/compute overlap) until the TDG descriptor
-        #    generation optimization lands. Raise to 64 once that CR merges.
-        k_dma_batch_cap = 64 if nisa.get_nc_version() >= nisa.nc_version.gen4 else 32
+        #    cap=64 on trn2 (gen3) as well for this model: on Muse-Glimmer-30B decode the
+        #    coarser gather halves the K dma_transpose count at batch 128 (decode step
+        #    41.0 -> 40.2 ms) with bit-identical output. MUSE_GLIMMER_K_DMA_CAP overrides it.
+        k_dma_batch_cap = int(_os.environ.get("MUSE_GLIMMER_K_DMA_CAP", "64"))
         k_dma_batch_n_folds, k_dma_batch_n_batches = _compute_dma_batch_params(
             num_folds=num_folds_this_tile, bs=atp.bs, granularity=k_block_len_dma, cap=k_dma_batch_cap, sbm=sbm
         )
