@@ -330,6 +330,11 @@ def _packed_draft_decode(attn) -> None:
         half_d = self.head_dim // 2
         cos_k = cos[:, :half_d].view(B, S, half_d).permute(2, 0, 1).contiguous().to(self.dtype)
         sin_k = sin[:, :half_d].view(B, S, half_d).permute(2, 0, 1).contiguous().to(self.dtype)
+        # The NKI kernel's in-kernel FP8 quantize takes [128, 1] scales (the torch fallback broadcasts [1, 1]).
+        from .gemma3_base.model import _cpu_mode as _cpu
+
+        ks = self.k_scale if _cpu() else self.k_scale.float().expand(128, 1).contiguous()
+        vs = self.v_scale if _cpu() else self.v_scale.float().expand(128, 1).contiguous()
         oob = (slot < 0) | (slot >= self.v_cache.shape[0] * bsz) | (slot < bsz)
         kv_idx = torch.where(oob, torch.full_like(slot, 2**31 - 1), slot).view(B, S).to(torch.uint32)
         res = NF.attention_decode(
@@ -341,7 +346,7 @@ def _packed_draft_decode(attn) -> None:
             V_cache=self.v_cache, attention_mask=attention_mask, softmax_scale=self.scaling / self.k_scale_float,
             sink=None, update_cache=True, kv_cache_update_idx=kv_idx, fp8_packed=True,
             W_out=self.o_proj_weight / self.v_scale_float, bias_out=None, transposed_out=False, out_in_sb=False,
-            k_scale=self.k_scale, v_scale=self.v_scale, attention_dp=1, attention_dp_group=None, attention_dp_rank=0,
+            k_scale=ks, v_scale=vs, attention_dp=1, attention_dp_group=None, attention_dp_rank=0,
             kv_needs_a2a=False,
         )
         out = res[0] if isinstance(res, (tuple, list)) else res
