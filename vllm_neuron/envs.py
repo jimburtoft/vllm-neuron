@@ -406,6 +406,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_NEURON_SWA_RING": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_SWA_RING")) or False
     ),
+    # hlo2tensorizer --modular-flow-mac-threshold for every graph (both runners).
+    # Unset: 10 (the release value).
+    "VLLM_NEURON_MODULAR_FLOW_MAC_THRESHOLD": lambda: os.getenv(
+        "VLLM_NEURON_MODULAR_FLOW_MAC_THRESHOLD", "10"
+    ),
     # Local cache directory for model checkpoints
     "VLLM_NEURON_CHECKPOINT_CACHE": lambda: os.getenv(
         "NXDI_CHECKPOINT_CACHE", "/tmp/vllm_neuron-checkpoints"
