@@ -288,29 +288,65 @@ class ErgoDSparkDraft(DFlashQwen3ForCausalLM):
 
 
 def _packed_draft_decode(attn) -> None:
-    """Packed FP8 K cache (``fp8_packed_kv``) for a DFlash/Qwen3 draft attention unit, whose stock decode writes K
-    with a plain 4-D index_put_. Run that decode on an un-swizzled K copy and write the copy's new token rows back
-    into the packed cache (single-lane writes: the draft query block is <= 8 tokens per request)."""
-    from vllm_neuron.functional.attention.attention_decode import _unswizzle_packed_k
+    """Packed FP8 K cache (``fp8_packed_kv``) for a DFlash/Qwen3 draft attention unit (1 KV head per rank): the
+    stock decode kernel reads the packed cache and writes the new K/V itself (``fp8_packed=True``,
+    ``update_cache=True``), as Ergo's target decode does. A bucket that cannot stay paired
+    (``packed_fp8_viable_for_bucket``) falls back to an un-swizzled K copy + single-lane write back."""
+    import vllm_neuron.functional as NF
+    from vllm_neuron.functional.attention.attention_decode import _unswizzle_packed_k, packed_fp8_viable_for_bucket
 
     orig = type(attn).forward_decode
 
     def forward_decode(self, hidden_states, positions, position_embeddings, attn_metadata, attention_mask, **kw):
-        packed = self.k_cache
         layer_name = f"layers.{self.layer_idx}.self_attn"
-        slot = attn_metadata[layer_name]["slot_mapping"]
-        bsz = self.v_cache.shape[2]
-        flat = _unswizzle_packed_k(packed)  # [nb, h, block, d]
-        self.k_cache = flat
-        try:
-            out = orig(self, hidden_states, positions, position_embeddings, attn_metadata, attention_mask, **kw)
-        finally:
-            self.k_cache = packed
-        nkh = flat.shape[1]
-        b = (slot // bsz).repeat(nkh)
-        p = (slot % bsz).repeat(nkh)
-        h = torch.arange(nkh, device=slot.device).repeat_interleave(slot.shape[0])
-        _put_k(packed, (b, h, p), flat[(b, h, p)])
+        md = attn_metadata[layer_name]
+        slot = md["slot_mapping"]
+        bsz = md["block_size"]
+        block_table = md["block_table_tensor"]
+        B = block_table.shape[0]
+        tokens, hidden = hidden_states.shape
+        S = tokens // B
+        S_ctx = md["max_blocks_per_seq"] * bsz
+        nkh = self.num_key_value_heads_per_rank
+        viable = nkh == 1 and attention_mask is not None and packed_fp8_viable_for_bucket(
+            block_len=bsz, bs=B, q_head=self.num_attention_heads_per_rank, s_active=S, s_prior=S_ctx,
+            kv_heads=NF.cache_kv_heads(self.v_cache))
+        if not viable:
+            packed = self.k_cache
+            flat = _unswizzle_packed_k(packed)
+            self.k_cache = flat
+            try:
+                out = orig(self, hidden_states, positions, position_embeddings, attn_metadata, attention_mask, **kw)
+            finally:
+                self.k_cache = packed
+            b = (slot // bsz).repeat(nkh)
+            p = (slot % bsz).repeat(nkh)
+            h = torch.arange(nkh, device=slot.device).repeat_interleave(slot.shape[0])
+            _put_k(packed, (b, h, p), flat[(b, h, p)])
+            return out
+        hs = hidden_states.to(self.dtype)
+        X = hs.view(B, S, hidden)
+        cos, sin = position_embeddings
+        half_d = self.head_dim // 2
+        cos_k = cos[:, :half_d].view(B, S, half_d).permute(2, 0, 1).contiguous().to(self.dtype)
+        sin_k = sin[:, :half_d].view(B, S, half_d).permute(2, 0, 1).contiguous().to(self.dtype)
+        oob = (slot < 0) | (slot >= self.v_cache.shape[0] * bsz) | (slot < bsz)
+        kv_idx = torch.where(oob, torch.full_like(slot, 2**31 - 1), slot).view(B, S).to(torch.uint32)
+        res = NF.attention_decode(
+            X=X, X_hidden_dim_actual=self.hidden_size, rmsnorm_X_enabled=False, W_qkv=self.qkv_proj_weight,
+            bias_qkv=None, rmsnorm_QK_pre_rope_enabled=True, rmsnorm_QK_pre_rope_eps=self.q_norm.variance_epsilon,
+            rmsnorm_QK_pre_rope_W_Q=self.q_norm.weight.view(1, -1), rmsnorm_QK_pre_rope_W_K=self.k_norm.weight.view(1, -1),
+            rmsnorm_QK_post_rope_enabled=False, cos=cos_k, sin=sin_k, rope_contiguous_layout=True,
+            K_cache_transposed=False, active_blocks_table=block_table.to(torch.int32), K_cache=self.k_cache,
+            V_cache=self.v_cache, attention_mask=attention_mask, softmax_scale=self.scaling / self.k_scale_float,
+            sink=None, update_cache=True, kv_cache_update_idx=kv_idx, fp8_packed=True,
+            W_out=self.o_proj_weight / self.v_scale_float, bias_out=None, transposed_out=False, out_in_sb=False,
+            k_scale=self.k_scale, v_scale=self.v_scale, attention_dp=1, attention_dp_group=None, attention_dp_rank=0,
+            kv_needs_a2a=False,
+        )
+        out = res[0] if isinstance(res, (tuple, list)) else res
+        if self.world_size > 1:
+            self.tp_group.all_reduce(out)
         return out
 
     attn.forward_decode = forward_decode.__get__(attn, type(attn))
