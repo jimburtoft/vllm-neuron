@@ -1950,18 +1950,25 @@ def _resolve_kv_ptr_groups(layers) -> list[int] | None:
 
 def _put_k(k_cache, index, k_vals):
     """K cache write for the unpacked [nb, h, block, d] or the packed FP8 [nb, h, block//2, d, 2] layout (vLLM-Neuron
-    ``fp8_packed_kv``: lane 0 = token 2i, lane 1 = token 2i+1). Packed: read-merge-write of the token's pair, so a
-    single token (decode) or any row order works; rows hitting the same pair in one call must be avoided (the
-    callers write one token per (block, head, pair) per call, or whole pairs via scatter_packed_k)."""
+    ``fp8_packed_kv``: lane 0 = token 2i, lane 1 = token 2i+1). Packed: per-parity read-merge-write of the token's
+    pair, so single tokens, odd starts and both lanes of a pair in one call all work."""
     if k_cache.dim() == 5:
         b, h, pos = index
         outer = pos // 2
-        lane = (pos % 2).view(-1, 1, 1)  # [n, 1, 1]
-        pair = k_cache[(b, h, outer)]  # [n, d, 2]
-        new = k_vals.unsqueeze(-1).expand(-1, -1, 2)
+        par = pos % 2
         lanes = torch.arange(2, device=pos.device).view(1, 1, 2)
-        merged = torch.where(lanes == lane, new.to(pair.dtype), pair)
-        k_cache.index_put_((b, h, outer), merged)
+        new = k_vals.unsqueeze(-1).expand(-1, -1, 2)
+        # Two passes (even lanes, then odd lanes): both tokens of one pair may arrive in the same call (prefill
+        # context, the draft's query block), and one read-merge-write per pair would drop a lane. Rows of the other
+        # parity write null block 0 (vLLM's scratch block) in that pass.
+        for p_ in (0, 1):
+            sel = par == p_
+            b2 = torch.where(sel, b, torch.zeros_like(b))
+            pair = k_cache[(b2, h, outer)]  # [n, d, 2]
+            merged = torch.where(lanes == p_, new.to(pair.dtype), pair)
+            # Rows of the other parity are redirected to null block 0 and write back what they read (no change).
+            merged = torch.where(sel.view(-1, 1, 1), merged, pair)
+            k_cache.index_put_((b2, h, outer), merged)
     else:
         k_cache.index_put_(index, k_vals)
 

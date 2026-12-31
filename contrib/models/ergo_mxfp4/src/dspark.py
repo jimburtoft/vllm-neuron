@@ -335,8 +335,6 @@ def _packed_draft_decode(attn) -> None:
 
         ks = self.k_scale if _cpu() else self.k_scale.float().expand(128, 1).contiguous()
         vs = self.v_scale if _cpu() else self.v_scale.float().expand(128, 1).contiguous()
-        oob = (slot < 0) | (slot >= self.v_cache.shape[0] * bsz) | (slot < bsz)
-        kv_idx = torch.where(oob, torch.full_like(slot, 2**31 - 1), slot).view(B, S).to(torch.uint32)
         res = NF.attention_decode(
             X=X, X_hidden_dim_actual=self.hidden_size, rmsnorm_X_enabled=False, W_qkv=self.qkv_proj_weight,
             bias_qkv=None, rmsnorm_QK_pre_rope_enabled=True, rmsnorm_QK_pre_rope_eps=self.q_norm.variance_epsilon,
@@ -344,12 +342,22 @@ def _packed_draft_decode(attn) -> None:
             rmsnorm_QK_post_rope_enabled=False, cos=cos_k, sin=sin_k, rope_contiguous_layout=True,
             K_cache_transposed=False, active_blocks_table=block_table.to(torch.int32), K_cache=self.k_cache,
             V_cache=self.v_cache, attention_mask=attention_mask, softmax_scale=self.scaling / self.k_scale_float,
-            sink=None, update_cache=True, kv_cache_update_idx=kv_idx, fp8_packed=True,
+            sink=None, update_cache=False, fp8_packed=True,
             W_out=self.o_proj_weight / self.v_scale_float, bias_out=None, transposed_out=False, out_in_sb=False,
             k_scale=ks, v_scale=vs, attention_dp=1, attention_dp_group=None, attention_dp_rank=0,
             kv_needs_a2a=False,
         )
-        out = res[0] if isinstance(res, (tuple, list)) else res
+        # External K/V write (the in-kernel packed K write splits a pair's two tokens over two DMA passes, which
+        # races when both lanes of a pair are in one query block, as in the 8-token draft block).
+        out, K_new, V_new = res
+        from vllm_neuron.model.kv_cache import paged_slot_indices
+
+        bi, pi = paged_slot_indices(slot, bsz, self.v_cache.shape[0])  # padding -> null block 0
+        k_flat = K_new.permute(1, 2, 0).reshape(B * S, self.head_dim)
+        v_flat = V_new.transpose(0, 1).reshape(B * S, self.head_dim)
+        hi = torch.zeros_like(bi)
+        _put_k(self.k_cache, (bi, hi, pi), k_flat.to(self.k_cache.dtype))
+        self.v_cache.index_put_((bi, hi, pi), v_flat.to(self.v_cache.dtype))
         if self.world_size > 1:
             self.tp_group.all_reduce(out)
         return out

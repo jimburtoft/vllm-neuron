@@ -28,3 +28,16 @@ def test_packed_writes_match_unpacked():
         ref.index_put_(_idx(s, block), kn)
         _put_k(pk, _idx(s, block), kn)
         assert torch.equal(_unswizzle_packed_k(pk).view(torch.uint8), ref.view(torch.uint8)), pos
+
+
+def test_put_k_both_lanes_one_call():
+    """Both tokens of a pair in one _put_k call (prefill context write, draft query block) and an odd start."""
+    torch.manual_seed(1)
+    nb, block, d = 6, 32, 128
+    ref = torch.zeros(nb, 1, block, d, dtype=torch.float8_e4m3fn)
+    pk = _swizzle_packed_k(ref.clone())
+    slots = torch.arange(2 * block + 5, 2 * block + 13)  # 8 tokens from an odd position: 3 pairs split + full pairs
+    k = (torch.randn(slots.numel(), d) * 3).to(torch.float8_e4m3fn)
+    ref.index_put_(_idx(slots, block), k)
+    _put_k(pk, _idx(slots, block), k)
+    assert torch.equal(_unswizzle_packed_k(pk).view(torch.uint8), ref.view(torch.uint8))
