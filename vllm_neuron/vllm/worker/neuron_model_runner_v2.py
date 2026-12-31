@@ -115,6 +115,57 @@ from .v2.stateless_decode import (
 
 logger = logging.getLogger(__name__)
 
+# VLLM_NEURON_STEP_TIMING=1 logs the host time of each execute_model phase, one
+# line per step. Diagnostic only; off by default.
+_STEP_TIMING = os.environ.get("VLLM_NEURON_STEP_TIMING", "0") == "1"
+# VLLM_NEURON_PREFILL_LATE_DRAIN=1 moves the new-request join of a prefill-graph
+# step from the start of execute_model to just before the graph is submitted, so
+# the host builds the step inputs while the previous graph still runs. Off by
+# default. See _drain_async_output_for_new_request_join.
+_PREFILL_LATE_DRAIN = os.environ.get("VLLM_NEURON_PREFILL_LATE_DRAIN", "0") == "1"
+
+
+class _StepTimer:
+    """Accumulate host phase times of one execute_model call (diagnostic)."""
+
+    __slots__ = ("t0", "last", "phases", "upload_s", "uploads", "prev_end", "sample_s")
+
+    def __init__(self) -> None:
+        self.prev_end = None
+        self.sample_s = 0.0
+        self.reset()
+
+    def reset(self) -> None:
+        self.t0 = self.last = time.perf_counter()
+        self.phases: list[tuple[str, float]] = []
+        self.upload_s = 0.0
+        self.uploads = 0
+
+    def mark(self, name: str) -> None:
+        now = time.perf_counter()
+        self.phases.append((name, now - self.last))
+        self.last = now
+
+    def emit(self, tag: str) -> None:
+        now = time.perf_counter()
+        gap = (self.t0 - self.prev_end) * 1e3 if self.prev_end is not None else -1.0
+        self.prev_end = now
+        parts = " ".join(f"{n}={d * 1e3:.3f}" for n, d in self.phases)
+        logger.info(
+            "STEP_TIMING %s total=%.3f outside=%.3f prev_sample=%.3f %s upload=%.3f n_upload=%d",
+            tag,
+            (now - self.t0) * 1e3,
+            gap,
+            self.sample_s * 1e3,
+            parts,
+            self.upload_s * 1e3,
+            self.uploads,
+        )
+        self.sample_s = 0.0
+
+
+_STEP_TIMER = _StepTimer() if _STEP_TIMING else None
+
 # Mutation graphs share the default 32-request native queue with model graphs.
 # Bound each batch and complete its remainder before recurrent readers submit.
 _KV_CACHE_COPY_DRAIN_INTERVAL = 8
@@ -4253,13 +4304,22 @@ class NeuronModelRunnerV2:
             "The forward fence covers the admission write."
         )
 
+        timer = _STEP_TIMER
+        if timer is not None:
+            timer.reset()
         # Before this step overwrites ``_pending_step``, which would leave a lingering
         # orphan's fence unreachable.
         self._retire_pending_orphan()
+        late_drain = self._defers_new_request_join(scheduler_output)
         defer_superseded_retire = self._defers_superseded_retire(scheduler_output)
-        if not defer_superseded_retire:
+        if not defer_superseded_retire and not late_drain:
             self._retire_superseded_outputs()
-        self._drain_async_output_for_new_request_join(scheduler_output)
+        if timer is not None:
+            timer.mark("retire")
+        if not late_drain:
+            self._drain_async_output_for_new_request_join(scheduler_output)
+        if timer is not None:
+            timer.mark("drain")
         # After the drain has set the fences, before the reap: parked producers release
         # their slots here, so admission sees them as ordinary free slots.
         self._apply_and_capture_parked_producers(scheduler_output)
@@ -4271,6 +4331,8 @@ class NeuronModelRunnerV2:
         with record_function_or_nullcontext("neuron_model_runner: update_states"):
             self.update_states(scheduler_output)
         self._apply_kv_cache_block_copies(scheduler_output)
+        if timer is not None:
+            timer.mark("update_states")
 
         if scheduler_output.total_num_scheduled_tokens == 0:
             # A KV-only DI step still drains the connector's finished sends/receives. The no-op
@@ -4308,6 +4370,18 @@ class NeuronModelRunnerV2:
 
         with record_function_or_nullcontext("neuron_model_runner: prepare_input"):
             model_input = self._prepare_model_input(scheduler_output)
+        if timer is not None:
+            timer.mark("prepare")
+        if late_drain:
+            # The host inputs of this step are built. Read the superseded
+            # outputs back and join the previous step on every rank now, before
+            # this prefill graph is submitted, in the order of the early path.
+            # An admission without a free slot has already joined in
+            # update_states; a second read of a cached output is free.
+            self._retire_superseded_outputs()
+            self._drain_async_output_for_new_request_join(scheduler_output)
+            if timer is not None:
+                timer.mark("late_drain")
         # The submitted rows this step runs (scheduler order): scope the input-snapshot
         # capture now; associate output + quarantine after the forward.
         active_req_ids = [r.req_id for r in scheduler_output.scheduled_new_reqs] + list(
@@ -4362,6 +4436,8 @@ class NeuronModelRunnerV2:
                     # publish the connector output, so discard it deliberately.
                     self.kv_connector.post_forward(scheduler_output.finished_req_ids)
                     raise
+        if timer is not None:
+            timer.mark("forward")
         self._record_neff_execution(model_input)
         split_inputs = None
         if self._is_pooling:
@@ -4480,6 +4556,15 @@ class NeuronModelRunnerV2:
             # set now, so reap the graphs they complete.
             self._retire_superseded_outputs()
             self.reap_quarantined()
+        if timer is not None:
+            timer.mark("post")
+            timer.emit(
+                f"{'P' if model_input.is_prefill else 'D'} tok={model_input.padded_num_tokens} "
+                f"rows={model_input.num_active} new={len(scheduler_output.scheduled_new_reqs)} "
+                f"late={int(late_drain)} adm_drains={self._admission_drain_steps} "
+                f"free={len(self.request_state.free_indices)} "
+                f"quar={len(self._quarantined_slots)}"
+            )
         return None
 
     @functools.cached_property
@@ -4520,6 +4605,15 @@ class NeuronModelRunnerV2:
         fence, return the ``ModelRunnerOutput``. Async: return an :class:`AsyncModelRunnerOutput` whose
         ``get_output`` materializes on readback and sets the fence.
         """
+        if _STEP_TIMER is not None:
+            t0 = time.perf_counter()
+            output = self._sample_tokens_impl(grammar_output)
+            _STEP_TIMER.sample_s += time.perf_counter() - t0
+            return output
+        return self._sample_tokens_impl(grammar_output)
+
+    def _sample_tokens_impl(self, grammar_output=None):
+        """Run :meth:`sample_tokens`."""
         if self._pending_pooling is not None:
             return self._pool_pending_step()
         with record_function_or_nullcontext("neuron_model_runner: sample"):
@@ -5132,6 +5226,33 @@ class NeuronModelRunnerV2:
                 # Lock + cache inside get_output make a concurrent engine-side
                 # materialization safe; either caller sets the fence.
                 wrapper.get_output()
+
+    def _defers_new_request_join(self, scheduler_output) -> bool:
+        """Return whether this step runs its new-request join just before the submit.
+
+        With ``VLLM_NEURON_PREFILL_LATE_DRAIN=1``, a step that admits requests on
+        the prefill graph builds its host inputs first and joins the previous
+        step right before it submits the prefill graph. The join still runs on
+        every TP rank before the prefill graph, as the collective order needs.
+        Moving it lets the host work of the step overlap the previous graph.
+
+        The superseded outputs of the earlier steps are read back at the same
+        point. Until then their slots stay quarantined, which is conservative:
+        a slot that an in-flight graph touches is never reused, and an
+        admission without a free slot joins in ``_add_new_request``, as it does
+        without the switch. The step's operand buffers rotate by
+        ``_stage_depth``, so the host writes never reach a buffer that the
+        in-flight graph reads.
+        """
+        return (
+            _PREFILL_LATE_DRAIN
+            and self.use_async_scheduling
+            and bool(scheduler_output.scheduled_new_reqs)
+            and self._last_async_output is not None
+            and self._speculator is None
+            and not self._pure_producer
+            and self._admission_runs_prefill_graph(scheduler_output)
+        )
 
     def _drain_async_output_for_new_request_join(self, scheduler_output) -> None:
         """Complete the previous lazy TP sampling collective before a prefill-graph step.
@@ -7515,15 +7636,13 @@ class NeuronModelRunnerV2:
         # whole-state host array uploaded as a fixed state-capacity operand (no device prefill_len state).
         slot_active_row = np.full(state_capacity, -1, dtype=np.int32)
         query_len_by_slot = np.zeros(state_capacity, dtype=np.int32)
-        for row in range(num_active):
-            slot = int(slots[row])
-            slot_active_row[slot] = row
-            query_len_by_slot[slot] = int(query_lens[row])
+        # The active slots are distinct, so one scatter gives each slot its row.
+        active_slots = slots[:num_active]
+        slot_active_row[active_slots] = np.arange(num_active, dtype=np.int32)
+        query_len_by_slot[active_slots] = query_lens[:num_active]
         prefill_len_operand = rs.prefill_len.astype(np.int32)  # [num_state_rows]
 
-        sample_position_ids = tuple(
-            int(positions[position]) for position in sampling_positions
-        )
+        sample_position_ids = tuple(positions[sampling_positions].tolist())
 
         # Segmented (chunked) prefill operands: the cached prefix length for the single active prefill row
         # + the resolved singleton segment size. Decode, non-segmented prefill, and zero-active-row DP
@@ -7779,6 +7898,19 @@ class NeuronModelRunnerV2:
         Returns:
             A device tensor holding ``host``.
         """
+        timer = _STEP_TIMER
+        if timer is not None and stage:
+            t0 = time.perf_counter()
+            tensor = self._upload_operand_impl(key, host, device, stage)
+            timer.upload_s += time.perf_counter() - t0
+            timer.uploads += 1
+            return tensor
+        return self._upload_operand_impl(key, host, device, stage)
+
+    def _upload_operand_impl(
+        self, key: tuple, host: np.ndarray, device: torch.device, stage: bool
+    ) -> torch.Tensor:
+        """Upload one step operand (see :meth:`_upload_operand`)."""
         host = np.ascontiguousarray(host)
         if not stage or device != self.device:
             return torch.from_numpy(host).to(device)

@@ -265,11 +265,11 @@ def gather_block_rows_raw(
         f"num_active {num_active} > padded_num_reqs {padded_num_reqs}"
     )
     # Copy only each source row's valid prefix so a shorter row cannot expose the slot's stale tail.
-    for row in range(num_active):
-        slot = int(idx_mapping_np[row])
-        n = state.num_blocks(group, slot)
-        if n:
-            out[row, :n] = table[slot, :n]
+    if num_active:
+        slots = np.asarray(idx_mapping_np[:num_active], dtype=np.int64)
+        counts = state.num_blocks_of(group, slots)
+        valid = np.arange(width)[None, :] < counts[:, None]
+        out[:num_active] = np.where(valid, table[slots], 0)
     return out
 
 
@@ -318,14 +318,13 @@ def build_kernel_block_rows(
     assert num_active <= padded_num_reqs, (
         f"num_active {num_active} > padded_num_reqs {padded_num_reqs}"
     )
-    for row in range(num_active):
-        slot = int(idx_mapping_np[row])
-        n = min(state.num_blocks(group, slot), width)
-        if n:
-            out[row, :n] = table[
-                slot, :n
-            ]  # valid prefix copied verbatim; a within-count column survives
-            # the positional -1 mask (block 0 is upstream's reserved null block, never a real alloc)
+    if num_active:
+        # The valid prefix is copied verbatim; a within-count column survives
+        # the positional -1 mask (block 0 is upstream's reserved null block, never a real alloc).
+        slots = np.asarray(idx_mapping_np[:num_active], dtype=np.int64)
+        counts = state.num_blocks_of(group, slots)
+        valid = np.arange(width)[None, :] < counts[:, None]
+        out[:num_active] = np.where(valid, table[slots, :width], PAD_SLOT_ID)
     return torch.from_numpy(out).to(
         state.device if output_device is None else output_device
     )

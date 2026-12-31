@@ -307,6 +307,18 @@ class NeuronRequestState:
         """
         return int(self._num_blocks[group, slot])
 
+    def num_blocks_of(self, group: int, slots: np.ndarray) -> np.ndarray:
+        """Return the valid block counts of several slots in one group.
+
+        Args:
+            group: KV-cache group index.
+            slots: Stable request slots.
+
+        Returns:
+            An int64 array with the valid block count of each slot.
+        """
+        return self._num_blocks[group, slots].astype(np.int64)
+
     def has_allocated_blocks(self) -> bool:
         """Return whether any slot currently holds allocated block IDs.
 
