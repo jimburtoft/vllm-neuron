@@ -674,11 +674,25 @@ class Gemma3Attention(nn.Module):
             # Segmented (chunked / prefix-caching) prefill. Reads prior K/V back
             # out of the paged cache over block_tables with an online softmax,
             # so it never materializes an O(ctx^2) score matrix.
+            k_seg, v_seg, bt_seg = self.k_cache, self.v_cache, block_table
+            packed_read = self.k_cache.dim() == 5
+            if packed_read and os.environ.get("GEMMA3_PACKED_SEG_COMPACT", "1") == "1":
+                # Packed FP8 K: the packed segmented kernel read gave wrong prefill output on trn2 for prompts past
+                # ~100 tokens (task 047). Read this step's blocks into a compact BF16 copy instead (one prefill
+                # sequence, <= max_model_len / block_size blocks: ~2 MB per layer at 8k) and use the BF16 kernel.
+                from vllm_neuron.functional.attention.attention_decode import _unswizzle_packed_k
+
+                idx = block_table.to(torch.long).clamp(min=0).reshape(-1)
+                k_seg = _unswizzle_packed_k(self.k_cache[idx]).to(q.dtype)
+                v_seg = self.v_cache[idx].to(q.dtype)
+                bt_seg = torch.arange(idx.shape[0], device=block_table.device, dtype=block_table.dtype).view(
+                    block_table.shape)
+                packed_read = False
             attn_output = NF.segmented_attention(
                 q,  # [Nh, T, Dh] (tp_q=True layout)
-                k_cache=self.k_cache,
-                v_cache=self.v_cache,
-                block_tables=block_table,
+                k_cache=k_seg,
+                v_cache=v_seg,
+                block_tables=bt_seg,
                 prior_tokens=cached_seq_len,
                 block_size=block_size,
                 kv_segment_size=kv_segment_size,
@@ -686,7 +700,7 @@ class Gemma3Attention(nn.Module):
                 sliding_window=self.sliding_window,
                 tp_q=True,
                 tp_out=True,
-                **({"fp8_packed": True} if self.k_cache.dim() == 5 else {}),
+                **({"fp8_packed": True} if packed_read else {}),
             )  # [Nh, Dh, T]
         else:
             # Full (single-chunk) prefill: flash attention over the raw K/V.
