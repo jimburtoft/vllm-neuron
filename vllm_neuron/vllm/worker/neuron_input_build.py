@@ -14,6 +14,7 @@ valid inside the used prefix.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -33,6 +34,9 @@ if TYPE_CHECKING:
 # contracts. Keeping them local avoids a dependency on the V1 runner.
 NULL_BLOCK_ID = 0
 PAD_SLOT_ID = -1
+# VLLM_NEURON_FAST_HOST_PREP=1 gathers the block rows of a step with one NumPy
+# gather instead of a per-row loop. The rows are bitwise identical.
+_FAST_HOST_PREP = os.environ.get("VLLM_NEURON_FAST_HOST_PREP", "0") == "1"
 
 __all__ = [
     "NULL_BLOCK_ID",
@@ -265,11 +269,17 @@ def gather_block_rows_raw(
         f"num_active {num_active} > padded_num_reqs {padded_num_reqs}"
     )
     # Copy only each source row's valid prefix so a shorter row cannot expose the slot's stale tail.
-    if num_active:
+    if _FAST_HOST_PREP and num_active:
         slots = np.asarray(idx_mapping_np[:num_active], dtype=np.int64)
         counts = state.num_blocks_of(group, slots)
         valid = np.arange(width)[None, :] < counts[:, None]
         out[:num_active] = np.where(valid, table[slots], 0)
+        return out
+    for row in range(num_active):
+        slot = int(idx_mapping_np[row])
+        n = state.num_blocks(group, slot)
+        if n:
+            out[row, :n] = table[slot, :n]
     return out
 
 
@@ -318,13 +328,20 @@ def build_kernel_block_rows(
     assert num_active <= padded_num_reqs, (
         f"num_active {num_active} > padded_num_reqs {padded_num_reqs}"
     )
-    if num_active:
-        # The valid prefix is copied verbatim; a within-count column survives
-        # the positional -1 mask (block 0 is upstream's reserved null block, never a real alloc).
+    if _FAST_HOST_PREP and num_active:
         slots = np.asarray(idx_mapping_np[:num_active], dtype=np.int64)
         counts = state.num_blocks_of(group, slots)
         valid = np.arange(width)[None, :] < counts[:, None]
         out[:num_active] = np.where(valid, table[slots, :width], PAD_SLOT_ID)
+    else:
+        for row in range(num_active):
+            slot = int(idx_mapping_np[row])
+            n = min(state.num_blocks(group, slot), width)
+            if n:
+                out[row, :n] = table[
+                    slot, :n
+                ]  # valid prefix copied verbatim; a within-count column survives
+                # the positional -1 mask (block 0 is upstream's reserved null block, never a real alloc)
     return torch.from_numpy(out).to(
         state.device if output_device is None else output_device
     )

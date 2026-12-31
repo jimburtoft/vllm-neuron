@@ -118,11 +118,17 @@ logger = logging.getLogger(__name__)
 # VLLM_NEURON_STEP_TIMING=1 logs the host time of each execute_model phase, one
 # line per step. Diagnostic only; off by default.
 _STEP_TIMING = os.environ.get("VLLM_NEURON_STEP_TIMING", "0") == "1"
-# VLLM_NEURON_PREFILL_LATE_DRAIN=1 moves the new-request join of a prefill-graph
-# step from the start of execute_model to just before the graph is submitted, so
-# the host builds the step inputs while the previous graph still runs. Off by
-# default. See _drain_async_output_for_new_request_join.
-_PREFILL_LATE_DRAIN = os.environ.get("VLLM_NEURON_PREFILL_LATE_DRAIN", "0") == "1"
+# VLLM_NEURON_PREFILL_NO_FORCED_DRAIN=1 moves the new-request join of a
+# prefill-graph step from the start of execute_model to just before the graph is
+# submitted, so the host builds the step inputs while the previous graph still
+# runs. Off by default. See _defers_new_request_join.
+_PREFILL_LATE_DRAIN = (
+    os.environ.get("VLLM_NEURON_PREFILL_NO_FORCED_DRAIN", "0") == "1"
+)
+# VLLM_NEURON_FAST_HOST_PREP=1 builds the slot-keyed commit operands and the
+# block rows with NumPy scatters instead of per-row Python loops. The operands
+# are bitwise identical. Off by default.
+_FAST_HOST_PREP = os.environ.get("VLLM_NEURON_FAST_HOST_PREP", "0") == "1"
 
 
 class _StepTimer:
@@ -5230,7 +5236,7 @@ class NeuronModelRunnerV2:
     def _defers_new_request_join(self, scheduler_output) -> bool:
         """Return whether this step runs its new-request join just before the submit.
 
-        With ``VLLM_NEURON_PREFILL_LATE_DRAIN=1``, a step that admits requests on
+        With ``VLLM_NEURON_PREFILL_NO_FORCED_DRAIN=1``, a step that admits requests on
         the prefill graph builds its host inputs first and joins the previous
         step right before it submits the prefill graph. The join still runs on
         every TP rank before the prefill graph, as the collective order needs.
@@ -7636,13 +7642,24 @@ class NeuronModelRunnerV2:
         # whole-state host array uploaded as a fixed state-capacity operand (no device prefill_len state).
         slot_active_row = np.full(state_capacity, -1, dtype=np.int32)
         query_len_by_slot = np.zeros(state_capacity, dtype=np.int32)
-        # The active slots are distinct, so one scatter gives each slot its row.
-        active_slots = slots[:num_active]
-        slot_active_row[active_slots] = np.arange(num_active, dtype=np.int32)
-        query_len_by_slot[active_slots] = query_lens[:num_active]
+        if _FAST_HOST_PREP:
+            # The active slots are distinct, so one scatter gives each slot its row.
+            active_slots = slots[:num_active]
+            slot_active_row[active_slots] = np.arange(num_active, dtype=np.int32)
+            query_len_by_slot[active_slots] = query_lens[:num_active]
+        else:
+            for row in range(num_active):
+                slot = int(slots[row])
+                slot_active_row[slot] = row
+                query_len_by_slot[slot] = int(query_lens[row])
         prefill_len_operand = rs.prefill_len.astype(np.int32)  # [num_state_rows]
 
-        sample_position_ids = tuple(positions[sampling_positions].tolist())
+        if _FAST_HOST_PREP:
+            sample_position_ids = tuple(positions[sampling_positions].tolist())
+        else:
+            sample_position_ids = tuple(
+                int(positions[position]) for position in sampling_positions
+            )
 
         # Segmented (chunked) prefill operands: the cached prefix length for the single active prefill row
         # + the resolved singleton segment size. Decode, non-segmented prefill, and zero-active-row DP
