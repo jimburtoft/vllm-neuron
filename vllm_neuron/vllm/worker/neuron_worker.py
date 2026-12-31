@@ -2688,6 +2688,14 @@ class NeuronWorker(WorkerBase):
             for bucket_size in num_batched_tokens_buckets:
                 if bucket_size <= limit:
                     targets[(bucket_size, 0)] = None
+        # A model with packed prefill in halves also compiles the halves graph
+        # of each bucket that can take it (packed_prefill.HALVES_BUCKETS).
+        halves_buckets = getattr(self.model_runner, "packed_halves_buckets", None)
+        if callable(halves_buckets):
+            from vllm_neuron.vllm.core import packed_prefill
+
+            for bucket_size in halves_buckets():
+                targets[(bucket_size, packed_prefill.HALVES_SEGMENT)] = None
         return list(targets)
 
     def _extract_graphs(

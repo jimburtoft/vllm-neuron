@@ -6298,6 +6298,10 @@ class NeuronModelRunnerV2:
         segment_buckets = list(config.kv_segment_size_buckets or [0])
         if self.packed_prefill_rows > 1 and bucket_size <= self.packed_prefill_limit:
             segment_buckets.append(0)  # the packed graph of mixed mode
+        if bucket_size in self.packed_halves_buckets():
+            from vllm_neuron.vllm.core import packed_prefill
+
+            segment_buckets.append(packed_prefill.HALVES_SEGMENT)
         if kv_segment_size not in segment_buckets:
             raise ValueError(
                 f"KV segment size {kv_segment_size} is not configured; expected one of "
@@ -6941,6 +6945,7 @@ class NeuronModelRunnerV2:
                     f"prefill_len {prefill_lens_active.tolist()}"
                 )
         jf_width = 0
+        packed_offsets = None
         if is_prefill:
             assert bool((num_computed < prefill_lens_active).all()), (
                 "V2 prefill classified (padded>1) but a row has num_computed >= prefill_len: "
@@ -6989,6 +6994,12 @@ class NeuronModelRunnerV2:
             kv_segment_size = 0 if packed else self.kv_segment_size
             self._check_segmented_prefill_start(int(num_computed[0]), kv_segment_size)
             decode_ctx_bucket = None
+            if packed and token_bucket in self.packed_halves_buckets():
+                from vllm_neuron.vllm.core import packed_prefill
+
+                # None when the prompts do not fit two halves: the step runs
+                # the ordinary packed graph.
+                packed_offsets = packed_prefill.halves_offsets(query_lens, token_bucket)
         else:
             assert bool((num_computed >= prefill_lens_active - 1).all()), (
                 "V2 decode classified (padded==1) but a row is mid-prompt "
@@ -7085,6 +7096,7 @@ class NeuronModelRunnerV2:
                 if self.lora_enabled
                 else None
             ),
+            packed_offsets=packed_offsets,
         )
 
         # The Neuron scheduler attaches the grammar bitmask only with synchronous
@@ -7123,6 +7135,27 @@ class NeuronModelRunnerV2:
         )
         return dc_replace(
             model_input, logit_mask=torch.from_numpy(logit_mask).to(self.device)
+        )
+
+    def packed_halves_buckets(self) -> tuple[int, ...]:
+        """Return the prefill buckets that also compile the packed halves graph.
+
+        A model that sets ``packed_prefill_halves`` computes a packed step in two
+        halves when no prompt crosses the middle of the step (see
+        ``packed_prefill.HALVES_BUCKETS``). Empty for every other model, and
+        without packed prefill.
+        """
+        if self.packed_prefill_rows <= 1:
+            return ()
+        model = getattr(self.model, "_orig_mod", self.model)
+        if getattr(model, "packed_prefill_halves", False) is not True:
+            return ()
+        from vllm_neuron.vllm.core import packed_prefill
+
+        return tuple(
+            b
+            for b in packed_prefill.HALVES_BUCKETS
+            if b in self.num_batched_tokens_buckets and b <= self.packed_prefill_limit
         )
 
     def _is_packed_prefill_step(
@@ -7229,6 +7262,7 @@ class NeuronModelRunnerV2:
         jf_width: int = 0,
         forced_tokens: Sequence[Sequence[int]] | None = None,
         lora_row_slots: np.ndarray | None = None,
+        packed_offsets: np.ndarray | None = None,
     ) -> NeuronModelInput:
         """Pad host vectors and assemble a fixed-shape model input.
 
@@ -7270,6 +7304,10 @@ class NeuronModelRunnerV2:
             lora_row_slots: LoRA slot of each active row for a real step with
                 LoRA enabled. ``None`` gives synthetic warmup slots, or base
                 slots when no row is active (a DP dummy).
+            packed_offsets: For a packed step in halves, the token offset of
+                each row (``packed_prefill.halves_offsets``). The step then
+                gets ``[2, T // 2]`` half-local segment bounds. ``None`` puts
+                the rows back to back.
 
         Returns:
             The fixed-shape device operands and host metadata.
@@ -7463,12 +7501,18 @@ class NeuronModelRunnerV2:
                 )
 
         # Pad positions + slot mapping to the fixed token width (pad positions 0, pad slot NULL_BLOCK_ID).
+        # A packed step in halves puts token i at token_dest[i] instead of i.
+        token_dest = slice(0, total_scored)
+        if packed_offsets is not None:
+            from vllm_neuron.vllm.core import packed_prefill
+
+            token_dest = packed_prefill.halves_token_dest(query_lens, packed_offsets)
         positions = np.zeros(padded_num_tokens, dtype=np.int32)
-        positions[:total_scored] = positions_flat
+        positions[token_dest] = positions_flat
         slot_mappings: list[np.ndarray] = []
         for flat in slot_mappings_flat:
             padded = np.full(padded_num_tokens, NULL_BLOCK_ID, dtype=np.int64)
-            padded[:total_scored] = flat
+            padded[token_dest] = flat
             slot_mappings.append(padded)
         slot_mapping = slot_mappings[self._primary_attention_group()]
 
@@ -7593,6 +7637,12 @@ class NeuronModelRunnerV2:
                 self.max_model_len,
                 token_bucket,
             )
+            if packed_offsets is not None:
+                moved_idx = np.zeros_like(linear_idx)
+                moved_idx[token_dest] = linear_idx[:total_scored]
+                moved_valid = np.zeros_like(input_valid_mask_np)
+                moved_valid[token_dest] = True
+                linear_idx, input_valid_mask_np = moved_idx, moved_valid
         else:
             linear_idx = None
             input_valid_mask_np = np.zeros(row_bucket, dtype=bool)
@@ -7607,6 +7657,8 @@ class NeuronModelRunnerV2:
             # prompts sit back to back in the flat [P] layout. Unused rows repeat
             # the last real index, and valid_rows drops their samples.
             ends = np.cumsum(query_lens[:num_active]) - 1
+            if packed_offsets is not None:
+                ends = packed_offsets[:num_active] + query_lens[:num_active] - 1
             sampling_positions[:num_active] = ends
             sampling_positions[num_active:] = ends[-1] if num_active else 0
         elif is_prefill:
@@ -7755,9 +7807,14 @@ class NeuronModelRunnerV2:
         if packed:
             from vllm_neuron.vllm.core import packed_prefill
 
-            bound_min, bound_max = packed_prefill.segment_bounds(
-                query_lens[:num_active], padded_num_tokens
-            )
+            if packed_offsets is not None:
+                bound_min, bound_max = packed_prefill.halves_bounds(
+                    query_lens[:num_active], packed_offsets, padded_num_tokens
+                )
+            else:
+                bound_min, bound_max = packed_prefill.segment_bounds(
+                    query_lens[:num_active], padded_num_tokens
+                )
             packed_operands = dict(
                 packed_bound_min=_to_dev(bound_min, "packed_bound_min"),
                 packed_bound_max=_to_dev(bound_max, "packed_bound_max"),
@@ -7984,6 +8041,15 @@ class NeuronModelRunnerV2:
         # request rows and the segment-bound operands, here for one prompt.
         # With segmented prefill on (mixed mode), the packed graph is the
         # kv_segment_size 0 target, next to the segmented one-row graph.
+        from vllm_neuron.vllm.core import packed_prefill
+
+        packed_offsets = None
+        if kv_segment_size == packed_prefill.HALVES_SEGMENT:
+            # The packed halves graph: one prompt in the first half.
+            kv_segment_size = 0
+            query_lens = np.array([bucket_size // 2], dtype=np.int64)
+            prefill_lens_active = query_lens.copy()
+            packed_offsets = np.zeros(1, dtype=np.int64)
         packed = (
             self.packed_prefill_rows > 1
             and bucket_size <= self.packed_prefill_limit
@@ -7999,6 +8065,7 @@ class NeuronModelRunnerV2:
             row_bucket=self.packed_prefill_rows if packed else 1,
             kv_segment_size=kv_segment_size,
             device=device,
+            packed_offsets=packed_offsets,
         )
 
     def _build_decode_synthetic_inputs(

@@ -60,7 +60,7 @@ import vllm_neuron.nn as neuron_nn
 from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
 from vllm_neuron.vllm.spec_decode.decorator import async_speculative_decoding
 
-from . import attn_tkg_bs, fp8_mlp
+from . import attn_tkg_bs, fp8_mlp, packed_attn
 from .config import MistralConfig
 
 logger = logging.getLogger(__name__)
@@ -762,35 +762,61 @@ class MistralAttention(nn.Module):
             # supports it (``supports_packed_prefill`` in factory.py) puts
             # per-token [start, end) bounds in the attention metadata, which
             # make the causal attention block-diagonal. Absent otherwise.
-            bounds = {}
-            bmin = attn_metadata[layer_name].get("packed_bound_min")
-            if bmin is not None:
-                bmax = attn_metadata[layer_name]["packed_bound_max"]
-                nh = q_flash.shape[0]
-                bounds = dict(
-                    bound_min=bmin.view(1, tokens, 1)
-                    .expand(nh, tokens, 1)
-                    .contiguous(),
-                    bound_max=bmax.view(1, tokens, 1)
-                    .expand(nh, tokens, 1)
-                    .contiguous(),
-                )
+            meta = attn_metadata[layer_name]
+            nh = q_flash.shape[0]
+            bmin = meta.get("packed_bound_min")
+            if bmin is not None and bmin.dim() == 2:
+                # MISTRAL_PACKED_ATTN_SKIP: [2, T/2] half-local bounds. No
+                # prompt crosses the middle of the step, so the two halves
+                # attend as separate batch rows.
+                attn_output = packed_attn.halves_attention(
+                    q_flash,
+                    k_flash,
+                    v_flash,
+                    meta,
+                    attn_metadata,
+                    scale=self.scaling,
+                )  # [Nh, Dh, T]
+            else:
+                bounds = {}
+                if bmin is not None:
+                    if packed_attn.packed_attn_skip():
+                        # MISTRAL_PACKED_ATTN_SKIP: expand the bounds once per
+                        # forward, not once per layer.
+                        bounds = packed_attn.expanded_bounds(
+                            meta, attn_metadata, nh, tokens
+                        )
+                    else:
+                        bmax = meta["packed_bound_max"]
+                        bounds = dict(
+                            bound_min=bmin.view(1, tokens, 1)
+                            .expand(nh, tokens, 1)
+                            .contiguous(),
+                            bound_max=bmax.view(1, tokens, 1)
+                            .expand(nh, tokens, 1)
+                            .contiguous(),
+                        )
 
-            attn_output = NF.flash_attention(
-                q_flash,
-                k_flash,
-                v_flash,
-                scale=self.scaling,
-                tp_q=False,
-                tp_out=True,
-                allow_vector_exp=False,
-                **bounds,
-            )  # [Nh, Dh, T]
+                attn_output = NF.flash_attention(
+                    q_flash,
+                    k_flash,
+                    v_flash,
+                    scale=self.scaling,
+                    tp_q=False,
+                    tp_out=True,
+                    allow_vector_exp=False,
+                    **bounds,
+                )  # [Nh, Dh, T]
 
         # ── Step 5: Output Projection ────────────────────────────────────
-        attn_output = attn_output.unsqueeze(0)  # [1, Nh, Dh, T]
-        attn_output = NF.o_proj(attn_output, self.o_proj_weight, None)  # [1, T, H]
-        attn_output = attn_output.squeeze(0)  # [T, H]
+        if attn_output.dim() == 4:
+            # Packed halves: [2, Nh, Dh, T/2] -> [2, T/2, H], which is [T, H].
+            attn_output = NF.o_proj(attn_output, self.o_proj_weight, None)
+            attn_output = attn_output.reshape(tokens, -1)  # [T, H]
+        else:
+            attn_output = attn_output.unsqueeze(0)  # [1, Nh, Dh, T]
+            attn_output = NF.o_proj(attn_output, self.o_proj_weight, None)  # [1, T, H]
+            attn_output = attn_output.squeeze(0)  # [T, H]
 
         # >>> PARALLELISM: Reduce-scatter to return to SP layout <<<
         if self.world_size > 1:
@@ -1800,6 +1826,10 @@ class MistralForCausalLM(nn.Module, SupportsEagle3):
     <-- MODEL-SPECIFIC: Mistral-7B-v0.3 has untied embeddings (separate
     lm_head weight). Tied checkpoints are still handled in load_weights.
     """
+
+    # MISTRAL_PACKED_ATTN_SKIP: the model computes a packed prefill step in two
+    # halves when the runner places its prompts that way (packed_attn.py).
+    packed_prefill_halves = packed_attn.packed_attn_skip()
 
     def __init__(self, config: MistralConfig):
         super().__init__()

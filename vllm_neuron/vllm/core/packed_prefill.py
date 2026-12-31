@@ -263,3 +263,105 @@ def segment_bounds(
         np.repeat(starts, sizes).astype(np.int32),
         np.repeat(ends, sizes).astype(np.int32),
     )
+
+
+
+# Packed prefill in halves (opt-in by the model). A model that sets
+# ``supports_packed_prefill_halves = True`` gets a second packed graph for each
+# prefill bucket in HALVES_BUCKETS. For a step whose prompts fit, the runner
+# places the prompts so that none crosses the middle of the step, and gives the
+# graph half-local bounds of shape [2, T // 2]. The model then computes the
+# attention of the two halves as separate batch rows: the causal work of a
+# half is a quarter of the whole, so the step does about half the attention
+# work. A step whose prompts do not fit two halves runs the ordinary packed graph.
+HALVES_BUCKETS = (1536, 2048)
+# Compile-target marker of a halves graph, in the KV-segment-size slot of the
+# (bucket, kv_segment_size) prefill targets.
+HALVES_SEGMENT = -2
+
+
+def halves_offsets(actual: list[int] | np.ndarray, total: int) -> np.ndarray | None:
+    """Token offset of each prompt so that no prompt crosses ``total // 2``, or None.
+
+    First fit, longest prompt first, into two halves of ``total // 2`` tokens.
+    Inside a half, the prompts of the half sit back to back in row order. The
+    rows keep their order. Deterministic, so every TP rank picks the same layout.
+
+    Example:
+        >>> halves_offsets([600, 300, 500], 2048).tolist()
+        [0, 600, 1024]
+        >>> halves_offsets([1100, 10], 2048) is None
+        True
+    """
+    actual = np.asarray(actual, dtype=np.int64)
+    half = int(total) // 2
+    fill = [0, 0]
+    side = np.zeros(actual.shape[0], dtype=np.int64)
+    for row in sorted(range(actual.shape[0]), key=lambda r: (-int(actual[r]), r)):
+        n = int(actual[row])
+        if fill[0] + n <= half:
+            side[row] = 0
+        elif fill[1] + n <= half:
+            side[row] = 1
+        else:
+            return None
+        fill[side[row]] += n
+    offsets = np.zeros(actual.shape[0], dtype=np.int64)
+    start = [0, half]
+    for row in range(actual.shape[0]):
+        offsets[row] = start[side[row]]
+        start[side[row]] += int(actual[row])
+    return offsets
+
+
+def halves_bounds(
+    actual: list[int] | np.ndarray, offsets: np.ndarray, total: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Half-local [start, end) of each token's prompt, int32 ``[2, total // 2]``.
+
+    Each run of padding tokens inside a half is its own segment, so a padding
+    token never reaches a real one, as in :func:`segment_bounds`.
+
+    Example:
+        >>> lo, hi = halves_bounds([2, 1], np.array([0, 4]), 8)
+        >>> lo.tolist(), hi.tolist()
+        ([[0, 0, 2, 2], [0, 1, 1, 1]], [[2, 2, 4, 4], [1, 4, 4, 4]])
+    """
+    actual = np.asarray(actual, dtype=np.int64)
+    half = int(total) // 2
+    lo = np.full(int(total), -1, dtype=np.int64)
+    hi = np.full(int(total), -1, dtype=np.int64)
+    for off, n in zip(offsets.tolist(), actual.tolist()):
+        lo[off : off + n] = off
+        hi[off : off + n] = off + n
+    for h in (0, 1):
+        t, stop = h * half, (h + 1) * half
+        while t < stop:
+            if lo[t] >= 0:
+                t = int(hi[t])
+                continue
+            end = t
+            while end < stop and lo[end] < 0:
+                end += 1
+            lo[t:end] = t
+            hi[t:end] = end
+            t = end
+    base = np.repeat(np.array([0, half], dtype=np.int64), half)
+    return (
+        (lo - base).reshape(2, half).astype(np.int32),
+        (hi - base).reshape(2, half).astype(np.int32),
+    )
+
+
+def halves_token_dest(query_lens: list[int] | np.ndarray, offsets: np.ndarray) -> np.ndarray:
+    """Destination of each back-to-back token of a packed step in the halves layout.
+
+    Example:
+        >>> halves_token_dest([2, 1], np.array([4, 0])).tolist()
+        [4, 5, 0]
+    """
+    query_lens = np.asarray(query_lens, dtype=np.int64)
+    rows = np.repeat(np.arange(query_lens.shape[0], dtype=np.int64), query_lens)
+    starts = np.cumsum(query_lens) - query_lens
+    return offsets[rows] + (np.arange(rows.shape[0], dtype=np.int64) - starts[rows])
+
