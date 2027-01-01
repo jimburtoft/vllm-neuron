@@ -56,6 +56,8 @@ _MAX_D_HEAD = 512
 _MAX_S_PRIOR_ACCURATE_ROPE = 2**17
 # select_reduce lowers a source with one element per partition as a scalar, which it rejects.
 _SELECT_REDUCE_MIN_FREE = 2
+# Cap on the batched V gather's effective block size (positions per partition per dma_copy).
+_V_DMA_CAP = 128
 # Smallest block_len at which block KV loads K by DMA transpose, on the 2-byte path and under fp8_dpair.
 _DMA_TRANSPOSE_MIN_BLOCK_LEN = 8
 # Cached tokens per core (batches x prior positions) from which the fp8 d-pair K load pays off on trn2 (measured).
@@ -871,6 +873,22 @@ def _execute_fa_tile_body(
             fa_ctx=fa_ctx,
             additionally_emit_fold_major=atp.qk_swapped,
         )
+        # Muse-Glimmer (contrib vendored copy): MUSE_GLIMMER_ATTN_VIDX_EARLY=1 rearranges the batched V gather's
+        # index table here, before MM1, instead of at the start of the PV step. Its HBM round trip then no longer
+        # queues behind the softmax, and the first V gathers can overlap the max / exp.
+        bufs.v_idx_table_early = None
+        if _os.environ.get("MUSE_GLIMMER_ATTN_VIDX_EARLY", "0") == "1" and not atp.use_v_dma_skipping:
+            _vf, _vb = _compute_dma_batch_params(
+                num_folds=atp.num_folds_per_batch, bs=atp.bs, granularity=atp.block_len, cap=_V_DMA_CAP, sbm=sbm
+            )
+            if _vf * _vb > 1 and not _use_pv_swapped_layout(atp=atp, cfg=cfg, sbm=sbm, fa_ctx=fa_ctx, TC=TC):
+                bufs.v_idx_table_early = _rearrange_indices_for_batched_dma(
+                    active_blocks_sb_u32=bufs.active_blocks_sb_u32,
+                    total_columns=atp.bs * atp.num_folds_per_batch,
+                    group_size=_vf * _vb,
+                    TC=TC,
+                    sbm=sbm,
+                )
     # Allocate QK and mask buffers
     _allocate_qk_buffers(atp=atp, TC=TC, sbm=sbm, bufs=bufs, fa_ctx=fa_ctx)
     # Load mask for this FA tile
@@ -1317,6 +1335,8 @@ class AttnInternalBuffers(nl.NKIObject):
     """Debug tensor for exp sum values. Shape [AttnTileParams.bs_n_prgs, AttnTileParams.n_bsq_tiles, AttnTileParams.s_active_bqh_tile]."""
 
     DBG_ACTIVE_TABLE: nl.NkiTensor = None
+    v_idx_table_early: nl.NkiTensor = None
+    """Batched-V index table built right after the block table load (MUSE_GLIMMER_ATTN_VIDX_EARLY=1), else None."""
     """Debug tensor for active blocks table (block KV only). Shape [TileConstants.p_max, AttnTileParams.num_folds_per_batch * AttnTileParams.sprior_n_prgs, AttnTileParams.bs_full]."""
 
     # Flash attention buffers
@@ -5274,7 +5294,7 @@ def _compute_pv_matmul_and_store(
     """
 
     # V-load DMA batching setup
-    V_CAP = 128  # cap effective block size after batching; keeps V-load memory reasonable.
+    V_CAP = _V_DMA_CAP  # cap effective block size after batching; keeps V-load memory reasonable.
     v_block_len = atp.block_len if atp.is_block_kv else 0
     v_dma_batch_n_folds = 1
     v_dma_batch_n_batches = 1
@@ -5294,7 +5314,9 @@ def _compute_pv_matmul_and_store(
         atp=atp, cfg=cfg, TC=TC, fa_tile_s_prior=fa_tile_s_prior
     )
     v_idx_src = bufs.active_blocks_sb if atp.use_v_dma_skipping else bufs.active_blocks_sb_u32
-    if v_dma_batch_size > 1:
+    if v_dma_batch_size > 1 and bufs.v_idx_table_early is not None:
+        v_idx_table = bufs.v_idx_table_early
+    elif v_dma_batch_size > 1:
         # V's batched dma_copy reads a [128, N] vector_offset in column-major ("snake") order, so the
         # index table must be pre-rearranged into that layout. The K path uses dma_transpose instead,
         # which consumes a contiguous slice of active_blocks_sb_u32 directly and needs no rearrange.
