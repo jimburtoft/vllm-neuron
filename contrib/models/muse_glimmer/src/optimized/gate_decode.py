@@ -35,8 +35,22 @@ from vllm_neuron.utils.neuron_utils import can_run_kernel
 
 from .kernels.attn_gate_tkg import attention_block_tkg as _gated_block
 
+import os as _os
 
-@nki.jit
+
+def _gated_kernel_compile_config():
+    """MUSE_GLIMMER_ATTN_NON_SSA=1: CompileConfig(non_ssa_legalization=True) on the decode megakernel (cc 2.28+).
+
+    Lets neuronx-cc split fully-overwritten SBUF tensors per use, which removes write-after-read waits between
+    reused stack buffers (e.g. the V index table behind the K gather). Default off."""
+    if _os.environ.get("MUSE_GLIMMER_ATTN_NON_SSA", "0") != "1":
+        return None
+    from nki.compiler import CompileConfig
+
+    return CompileConfig(non_ssa_legalization=True)
+
+
+@nki.jit(compile_config=_gated_kernel_compile_config())
 def _gated_attention_block_kernel(
     X,
     rmsnorm_X_enabled: bool = False,
