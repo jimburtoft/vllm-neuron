@@ -3268,8 +3268,23 @@ def _compute_qk_matmul(
 
         # If on final NC and last FA tile, add K_active to the end of k_sb.
         # Skipped when appending: the active K keeps its own tile and never displaces a prior slot.
-        if atp.sprior_prg_id == atp.sprior_n_prgs - 1 and is_last_fa_tile and not atp.append_active_kv:
+        # MUSE_GLIMMER_ATTN_VACT_GROUP=1 under fp8_dpair with K batch-batching: one stitch per K group (on its
+        # leading batch) instead of one small Vector copy per batch.
+        kact_grouped = (
+            _os.environ.get("MUSE_GLIMMER_ATTN_VACT_GROUP", "0") == "1"
+            and atp.is_block_kv
+            and atp.fp8_dpair
+            and k_dma_batch_n_batches > 1
+            and cfg.s_active == 1
+        )
+        if (
+            atp.sprior_prg_id == atp.sprior_n_prgs - 1
+            and is_last_fa_tile
+            and not atp.append_active_kv
+            and (not kact_grouped or i_b % k_dma_batch_n_batches == 0)
+        ):
             _stitch_k_active(
+                n_group_batches=k_dma_batch_n_batches if kact_grouped else 1,
                 k_sb=k_sb,
                 bufs=bufs,
                 atp=atp,
@@ -5399,9 +5414,46 @@ def _compute_pv_matmul_and_store(
                 name=f"{sbm.get_name_prefix()}v_prior_load_sequential_fa{fa_ctx.fa_tile_idx}_b{i_b}_bt{btc.batch_tile_idx}",
             )
 
+        # Muse-Glimmer (contrib vendored copy): MUSE_GLIMMER_ATTN_VACT_GROUP=1 writes the active V row of every batch in
+        # a batch-batched V group with one DMA (issued with the group's gather) instead of one 128-byte DMA per batch.
+        # The per-batch DMAs run back to back on the Sync queue (~1 us each) and gate the PV matmuls.
+        vact_grouped = (
+            _os.environ.get("MUSE_GLIMMER_ATTN_VACT_GROUP", "0") == "1"
+            and atp.is_block_kv
+            and v_dma_batch_n_batches > 1
+            and cfg.s_active == 1
+            and atp.block_len > 1
+        )
+        if (
+            vact_grouped
+            and atp.sprior_prg_id == atp.sprior_n_prgs - 1
+            and is_last_fa_tile
+            and not atp.append_active_kv
+        ):
+            if b_in_group == 0:
+                n_grp = v_dma_batch_n_batches
+                vact_tile = (num_folds_this_tile - 1) * atp.block_len + atp.block_len - 1
+                grp_dst = (
+                    (v_sb_shared)
+                    .slice(0, start=TC.p_max - 1, end=TC.p_max)
+                    .reshape_dim(1, [n_grp, fa_tile_n_sprior, cfg.d_head])
+                    .slice(2, start=vact_tile, end=vact_tile + 1)
+                )
+                grp_b0 = btc.global_batch_offset + i_b
+                grp_src = (
+                    (bufs.v_active_reshaped)
+                    .slice(0, start=grp_b0, end=grp_b0 + n_grp)
+                    .expand_dim(0)
+                    .expand_dim(2)
+                )
+                nisa.dma_copy(
+                    dst=grp_dst,
+                    src=grp_src,
+                    name=f"v_active_block_load_grouped_b{i_b}_bt{btc.batch_tile_idx}",
+                )
         # Load V_active to the last portion if needed (only on last FA tile).
         # Skipped when appending: the active V goes into v_active_sb below, not over a prior slot.
-        if atp.sprior_prg_id == atp.sprior_n_prgs - 1 and is_last_fa_tile and not atp.append_active_kv:
+        elif atp.sprior_prg_id == atp.sprior_n_prgs - 1 and is_last_fa_tile and not atp.append_active_kv:
             if atp.is_block_kv:
                 num_blks_covering_s_active = div_ceil(cfg.s_active, atp.block_len)
                 extra_covered = num_blks_covering_s_active * atp.block_len - cfg.s_active
@@ -6598,6 +6650,7 @@ def _stitch_k_active(
     k_dma_batch_n_folds: int,
     k_dma_batch_n_batches: int,
     _k_sb_dtype: nl.DType,
+    n_group_batches: int = 1,
 ):
     """Stitch k_active tokens into k_sb on the last FA tile.
 
@@ -6652,6 +6705,30 @@ def _stitch_k_active(
             k_active_dpair = (bufs.k_active_dpair_sb).reshape_dim(1, [2, n_active_cols])
             last_fold_idx = num_folds_this_tile - 1
             first_block_partition = TC.p_max - num_blocks_covering_s_active
+            if n_group_batches > 1:
+                # One strided copy for the whole batch-batched K group (see MUSE_GLIMMER_ATTN_VACT_GROUP): batch
+                # j of the group sits k_dma_batch_n_folds columns after batch j - 1 (_k_tile_physical_index).
+                kernel_assert(cfg.s_active == 1, "grouped k_active stitch requires s_active == 1")
+                blk_idx, seq_in_blk = divmod(extra_covered, atp.block_len)
+                pos_pair, pos_parity = divmod(seq_in_blk, atp.qk_row_tile_factor)
+                col0 = _k_tile_physical_index(
+                    last_fold_idx * k_block_len_row_tiled + pos_pair,
+                    k_block_len_row_tiled,
+                    k_dma_batch_n_folds,
+                    k_dma_batch_n_batches,
+                    i_b,
+                )
+                col_step = k_dma_batch_n_folds
+                active_col0 = (btc.global_batch_offset + i_b) * cfg.s_active
+                nisa.tensor_copy(
+                    dst=k_sb_dpair.slice(0, start=pos_parity * d_half, end=(pos_parity + 1) * d_half)
+                    .slice(1, start=col0, end=col0 + (n_group_batches - 1) * col_step + 1, step=col_step)
+                    .select(2, first_block_partition + blk_idx),
+                    src=k_active_dpair.slice(2, start=active_col0, end=active_col0 + n_group_batches).permute(
+                        [0, 2, 1]
+                    ),
+                )
+                return
             for i_active in range(cfg.s_active):
                 blk_idx, seq_in_blk = divmod(extra_covered + i_active, atp.block_len)
                 pos_pair, pos_parity = divmod(seq_in_blk, atp.qk_row_tile_factor)
