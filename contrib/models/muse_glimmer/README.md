@@ -168,7 +168,7 @@ The first start compiles for about 100 minutes (cold cache). Results with this c
 | 2048 / 128 | 383 / 436 / 468 / **469** |
 | 2048 / 512 | 793 / 1,056 / 1,272 / **1,274** |
 
-This table was measured with `MUSE_GLIMMER_K_DMA_CAP=32`. With the default of 64, 128 / 128 peaks at 2,335 tok/s and 1024 / 1024 at 2,381 (TPOT at concurrency 128 drops from 47.7 to 46.4 ms); GSM8K-1319 96.2 %. Other shapes were not re-measured.
+This table was measured with `MUSE_GLIMMER_K_DMA_CAP=32`. With the current defaults (`MUSE_GLIMMER_K_DMA_CAP=64`, `MUSE_GLIMMER_ATTN_VACT_GROUP=1`, `MUSE_GLIMMER_ATTN_VIDX_EARLY=1`), 128 / 128 peaks at 2,376 tok/s, 1024 / 1024 at 2,416 and 2048 / 512 at 1,301 (TPOT at concurrency 128: 45.8 ms instead of 47.7); GSM8K-1319 96.1 %. Other shapes were not re-measured.
 
 - Time per output token at concurrency 1 / 16 / 32 (128 / 512): 18.9 / 22.5 / 25.7 ms.
 - GSM8K (all 1,319 test questions, chat, greedy, at 64 concurrent): 96.1 %. Greedy output equals Hugging Face BF16 on 60 of 66 text/image/video prompts over 16 tokens; the other 6 diverge at near-ties.
@@ -226,6 +226,8 @@ Environment variables, read at startup:
 | `MUSE_GLIMMER_PREFILL_QUANT_BEFORE_AG` | `1` | With FP8 MLP and TP > 1: quantize each rank's prefill rows to FP8 before the MLP all-gather |
 | `MUSE_GLIMMER_PREFILL_FUSED_ADD_NORM` | `0` | `1`: fuse each prefill residual add with the following norm (nkilib `rmsnorm_residual_prefill`) |
 | `MUSE_GLIMMER_ATTN_TKG` | `stock` | `main`: the decode attention core from `kernels/nkl_attention_tkg.py` (nki-library main; DMA-transpose K load for the FP8 cache) |
+| `MUSE_GLIMMER_ATTN_VACT_GROUP` | `1` | `main` decode attention: write the active K/V rows once per gather batch group instead of once per batch (`0` = the nki-library behaviour) |
+| `MUSE_GLIMMER_ATTN_VIDX_EARLY` | `1` | `main` decode attention: build the batched V index table before the QK matmuls (`0` = at the PV step) |
 | `MUSE_GLIMMER_K_DMA_CAP` | `64` | K-cache gather batch cap in the `main` decode attention kernel (`32` = the nki-library trn2 value; 64 halves the K gather DMA count at batch 128) |
 | `MUSE_GLIMMER_MLP_TKG` | `stock` | `dr`: decode MLP through `kernels/mlp_tkg_row_dr.py` (per-token FP8 activations, FP8 double_row matmuls, LNC=2, T <= 128) |
 | `MUSE_GLIMMER_MLP_SCALE_BF16` | `1` with `MUSE_GLIMMER_MLP_TKG=dr` | bf16 per-channel FP8 weight scales (weights quantized with the rounded scale) |

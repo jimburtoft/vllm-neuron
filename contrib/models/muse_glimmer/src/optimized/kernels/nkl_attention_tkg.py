@@ -877,7 +877,7 @@ def _execute_fa_tile_body(
         # index table here, before MM1, instead of at the start of the PV step. Its HBM round trip then no longer
         # queues behind the softmax, and the first V gathers can overlap the max / exp.
         bufs.v_idx_table_early = None
-        if _os.environ.get("MUSE_GLIMMER_ATTN_VIDX_EARLY", "0") == "1" and not atp.use_v_dma_skipping:
+        if _os.environ.get("MUSE_GLIMMER_ATTN_VIDX_EARLY", "1") == "1" and not atp.use_v_dma_skipping:
             _vf, _vb = _compute_dma_batch_params(
                 num_folds=atp.num_folds_per_batch, bs=atp.bs, granularity=atp.block_len, cap=_V_DMA_CAP, sbm=sbm
             )
@@ -3291,7 +3291,7 @@ def _compute_qk_matmul(
         # MUSE_GLIMMER_ATTN_VACT_GROUP=1 under fp8_dpair with K batch-batching: one stitch per K group (on its
         # leading batch) instead of one small Vector copy per batch.
         kact_grouped = (
-            _os.environ.get("MUSE_GLIMMER_ATTN_VACT_GROUP", "0") == "1"
+            _os.environ.get("MUSE_GLIMMER_ATTN_VACT_GROUP", "1") == "1"
             and atp.is_block_kv
             and atp.fp8_dpair
             and k_dma_batch_n_batches > 1
@@ -5440,7 +5440,7 @@ def _compute_pv_matmul_and_store(
         # a batch-batched V group with one DMA (issued with the group's gather) instead of one 128-byte DMA per batch.
         # The per-batch DMAs run back to back on the Sync queue (~1 us each) and gate the PV matmuls.
         vact_grouped = (
-            _os.environ.get("MUSE_GLIMMER_ATTN_VACT_GROUP", "0") == "1"
+            _os.environ.get("MUSE_GLIMMER_ATTN_VACT_GROUP", "1") == "1"
             and atp.is_block_kv
             and v_dma_batch_n_batches > 1
             and cfg.s_active == 1
