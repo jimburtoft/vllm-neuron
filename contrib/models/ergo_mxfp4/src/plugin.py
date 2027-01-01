@@ -46,6 +46,9 @@ def register() -> None:
     from .swa_lnc_rounding import apply as _swa_lnc_rounding
 
     _swa_lnc_rounding()
+    from .prefill_chunk_align import apply as _prefill_chunk_align
+
+    _prefill_chunk_align()
     _register_dspark_draft()
     _maybe_log_drafts()
 
