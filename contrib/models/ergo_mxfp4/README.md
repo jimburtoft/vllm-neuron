@@ -150,16 +150,22 @@ Every mismatch is in a free-text reasoning preamble (where near-ties are common)
 
 ### Long context (max-model-len 8192)
 
-BF16 KV (an unpacked FP8 KV cache needs single-step prefill, and the 8192-token prefill graph does not fit HBM),
-`--max-num-batched-tokens 2048` (segmented prefill), prefill buckets `[512, 2048]`, 16384 blocks (24576 blocks run
-out of HBM at ~35 running). vLLM reports 23 concurrent 8k sequences. Chat prompts (long code excerpts), 1024
-output tokens:
+Recommended: packed FP8 KV (`"fp8_packed_kv": true` in `neuron_config`, `--kv-cache-dtype fp8`) with
+`--max-num-batched-tokens 1024` (segmented prefill), prefill buckets `[512, 1024]`, 32768 blocks: vLLM reports 65
+concurrent 8k sequences (BF16 KV: 23). The segmented prefill reads a compact BF16 copy of the step's blocks
+(`GEMMA3_PACKED_SEG_COMPACT=1`, default: the packed segmented kernel read gave wrong output on trn2), decode uses
+the stock kernel on the packed cache, and the sliding-window decode table is rounded to 1024 tokens so the packed
+kernel applies. (An unpacked FP8 cache needs single-step prefill, and the 8192-token prefill graph does not fit.)
 
-| total context (in / out) | c=1 tok/s (TTFT / TPOT) | c=4 | c=8 | c=16 | peak (23 running) |
-|---|---|---|---|---|---|
-| 2k (1000 / 1024) | 30.8 (1.96 s / 30.6 ms) | 72.8 | 104.8 | 141.4 | 161.8 |
-| 4k (3000 / 1024) | 29.1 (3.88 s / 30.6 ms) | 64.2 | 87.9 | 112.2 | 124.4 |
-| 8k (7000 / 1024) | 26.2 (7.73 s / 30.6 ms) | 51.8 | 66.2 | 79.2 | 85.0 |
+Chat prompts (long code excerpts), 1024 output tokens, output tok/s:
+
+| total context (in / out) | c=1 (TTFT / TPOT) | c=8 | c=16 | c=32 | peak | BF16 KV c=1 / peak (23 running) |
+|---|---|---|---|---|---|---|
+| 2k (1000 / 1024) | 34.8 (0.87 s / 27.9 ms) | 116.6 | 165.1 | 259.4 | **358.9** (64 running) | 30.8 / 161.8 |
+| 4k (3000 / 1024) | 32.9 (2.56 s / 28.0 ms) | 98.0 | 130.3 | 182.5 | **226.4** | 29.1 / 124.4 |
+| 8k (7000 / 1024) | 29.6 (5.94 s / 28.0 ms) | 74.2 | 91.5 | 114.3 | **130.0** | 26.2 / 85.0 |
+
+`--max-num-seqs 64`: more does not help, because each request reserves full-context blocks at admission.
 
 ### FP8 KV cache
 
@@ -245,17 +251,20 @@ FP8 KV, 12288 blocks, `--max-num-seqs 32` (same instance as the tables above):
 Accuracy (HF teacher-forced, 8 prompts x 60 tokens): 467 / 480 at batch 1, 461 / 480 with 32 concurrent
 (default: 453 / 480 and 462 / 480).
 
-DSpark at max-model-len 8192 (BF16 KV, hybrid KV manager, `--max-num-batched-tokens 2048`, 8192 blocks,
-`--max-num-seqs 8`), same chat prompts as the long-context table:
+DSpark at max-model-len 8192 with packed FP8 KV (as above, 16384 blocks, `--max-num-seqs 16`, decode buckets up to
+16), same chat prompts:
 
-| total context | c=1 tok/s (TPOT) | c=2 | c=4 | c=8 (peak) | no spec: c=1 / peak |
+| total context | c=1 tok/s (TPOT) | c=4 | c=8 | c=16 (peak) | no spec: c=1 / peak |
 |---|---|---|---|---|---|
-| 2k | 56.3 (16.0 ms) | 75.8 | 121.2 | 171.5 | 30.8 / 161.8 |
-| 4k | 57.9 (14.1 ms) | 81.2 | 117.1 | 144.6 | 29.1 / 124.4 |
-| 8k | 47.4 (13.6 ms) | 51.4 | 74.6 | 87.5 | 26.2 / 85.0 |
+| 2k | **67.4** (14.1 ms) | 135.0 | 183.7 | 282.7 | 34.8 / 358.9 |
+| 4k | **53.8** (16.1 ms) | 107.4 | 137.9 | 184.5 | 32.9 / 226.4 |
+| 8k | **45.1** (16.7 ms) | 76.7 | 92.5 | 113.0 | 29.6 / 130.0 |
 
-Above 8 running the runtime runs out of HBM (the largest graph's scratchpad is 5.25 GB), so keep
-`--max-num-seqs 8` at 8k context.
+DSpark doubles the single-request speed; at 32 concurrent its 256-row verify step doubles the step time, so for
+throughput serve without speculative decoding. Long prompts prefill in several chunks here: the plugin ends every
+non-final chunk on a KV block (`prefill_chunk_align.py`). vLLM reserves `num_speculative_tokens` slots of the step
+budget for the drafter, so chunks would otherwise be 2041 tokens long and the next chunk would start off a block,
+which segmented attention does not support (wrong output).
 
 ## Compatibility
 
