@@ -19,6 +19,16 @@ e2m1 nibble n: c = n & 7, sign = n >> 3, |v| = 0.5c + 0.5*max(c-4, 0) + max(c-6,
 import nki
 import nki.isa as nisa
 import nki.language as nl
+import os as _os
+
+# ERGO_NKI_NON_SSA=1: compile the top-level kernels with CompileConfig(non_ssa_legalization=True) (cc 2.28+ opt-in;
+# steering nki.md#non-ssa-legalization). Default off until the A/B (task 048) says otherwise.
+if _os.environ.get("ERGO_NKI_NON_SSA", "0") == "1":
+    from nki.compiler import CompileConfig as _CC
+
+    _jit = nki.jit(compile_config=_CC(non_ssa_legalization=True))
+else:
+    _jit = nki.jit
 
 P = 128
 NCHUNK = 512  # output columns per PSUM tile (one fp32 bank)
@@ -95,7 +105,7 @@ def _proj(out_sb, lhsT_tiles, q_hbm, s_hbm, K, N, T, act_relu2):
             nisa.tensor_copy(dst=out_sb[0:T, nc * NCHUNK:(nc + 1) * NCHUNK], src=ps)
 
 
-@nki.jit
+@_jit
 def mx_expert_mlp(x, up_q, up_s, dn_q, dn_s):
     """x [T, H] bf16; up_q [H, I/2] u8, up_s [H/32, I] u8; dn_q [I, H/2] u8, dn_s [I/32, H] u8 -> y [T, H] bf16."""
     T, H = x.shape
@@ -202,7 +212,7 @@ def _proj_dyn(out_hbm, lhsT_tiles, q_hbm, s_hbm, K, N, T, act_relu2):
     nl.fori_loop(0, N // NCHUNK, body)
 
 
-@nki.jit
+@_jit
 def mx_expert_mlp_v2(x, up_q, up_s, dn_q, dn_s):
     """Same contract as mx_expert_mlp; output-chunk loops are runtime loops (far fewer instructions)."""
     T, H = x.shape
@@ -370,7 +380,7 @@ def _proj_x8(out_hbm, xT, rec, fac, K, N, T, act_relu2):
     nl.fori_loop(0, N // NCHUNK, body)
 
 
-@nki.jit
+@_jit
 def mx_expert_mlp_v3(x, up_rec, up_fac, dn_rec, dn_fac):
     """x [T, H] bf16; up_rec u8 [H/8, (I/512)*2560], up_fac f32 [1, I]; dn_rec u8 [I/8, (H/512)*2560],
     dn_fac f32 [1, H] (from repack_x8) -> y [T, H] bf16."""
@@ -525,7 +535,7 @@ def _proj_x8_e(out_hbm, out_base, xT, rec, rec_base, fac, fac_base, K, N, T, act
     nl.fori_loop(0, N // NCHUNK, body)
 
 
-@nki.jit
+@_jit
 def mx_moe_experts_v4(x, up_rec, up_fac, dn_rec, dn_fac, ids, cnt):
     """x [T, H] bf16; up_rec u8 [E_L, H/8, (I/512)*2560], up_fac f32 [E_L, 1, I]; dn_rec u8 [E_L, I/8, (H/512)*2560],
     dn_fac f32 [E_L, 1, H]; ids i32 [NPROG, EH]; cnt i32 [NPROG, 1] -> y [E_L, T, H] bf16 (routed slots only)."""
@@ -887,7 +897,7 @@ def _moe_pairs_impl(x, rowe, up_rec, up_fac, dn_rec, dn_fac, offs, cnt, n_hsplit
     return y
 
 
-@nki.jit
+@_jit
 def mx_moe_pairs_hs_f32(x, rowe, up_rec, up_fac, dn_rec, dn_fac, offs, cnt, hspec):
     """Pair-tile decode MoE (see _moe_pairs_impl): y f32 [NPROG, NS, T, H/NS] per-program partials."""
     return _moe_pairs_impl(x, rowe, up_rec, up_fac, dn_rec, dn_fac, offs, cnt, hspec.shape[0])
@@ -938,20 +948,20 @@ def ref_x8_moe_pairs_hs(x, rowe, up_rec, up_fac, dn_rec, dn_fac, ids, cnt, ns, o
     return y
 
 
-@nki.jit
+@_jit
 def mx_moe_experts_v5(x, up_rec, up_fac, dn_rec, dn_fac, offs, cnt):
     """As mx_moe_experts_v4, with offs i32 [NPROG, EH, 5] (from routed_offsets) instead of ids. y bf16."""
     return _moe_v5_impl(x, up_rec, up_fac, dn_rec, dn_fac, offs, cnt, nl.bfloat16)
 
 
-@nki.jit
+@_jit
 def mx_moe_slots_f32(x, up_rec, up_fac, dn_rec, dn_fac, offs, cnt, yspec):
     """Compact-slot variant: y f32 [yspec.shape[0], T, H]; entry (p, i) writes slot from offs[..., 4]
     (routed_offsets_slots). For I-sharded experts: y holds per-slot TP-partial outputs."""
     return _moe_v5_impl(x, up_rec, up_fac, dn_rec, dn_fac, offs, cnt, nl.float32, y_rows=yspec.shape[0])
 
 
-@nki.jit
+@_jit
 def mx_moe_slots_hs_bf16(x, up_rec, up_fac, dn_rec, dn_fac, offs, cnt, yspec, hspec):
     """mx_moe_slots_f32 with a bf16 H-split output y [NS, R, T, H/NS] (NS = hspec.shape[0], R = yspec.shape[0]):
     the layout a reduce-scatter over NS ranks along H takes without a transpose. offs[..., 4] = slot * T * H/NS."""
@@ -1031,7 +1041,7 @@ def _moe_blocks_impl(xg, up_rec, up_fac, dn_rec, dn_fac, offs, cnt, n_blocks, n_
     return y
 
 
-@nki.jit
+@_jit
 def mx_moe_blocks_hs_bf16(xg, up_rec, up_fac, dn_rec, dn_fac, offs, cnt, hspec):
     """Token-grouped MX experts: y bf16 [NS, NB, 128, H/NS] (NS = hspec.shape[0], NB = xg.shape[0] / 128)."""
     return _moe_blocks_impl(xg, up_rec, up_fac, dn_rec, dn_fac, offs, cnt, xg.shape[0] // P, hspec.shape[0])
@@ -1096,7 +1106,7 @@ def _moe_blocks_gather_impl(xsrc, rowtok, up_rec, up_fac, dn_rec, dn_fac, offs, 
     return y
 
 
-@nki.jit
+@_jit
 def mx_moe_blocks_gather_hs_bf16(xsrc, rowtok, up_rec, up_fac, dn_rec, dn_fac, offs, cnt, hspec):
     """Token-grouped MX experts with in-kernel row gather from xsrc [T + 1, H] (pad row = T), rowtok [NB, 128]."""
     return _moe_blocks_gather_impl(xsrc, rowtok, up_rec, up_fac, dn_rec, dn_fac, offs, cnt, rowtok.shape[0],
@@ -1215,7 +1225,7 @@ def ref_x8_moe_blocks_hs(xg, up_rec, up_fac, dn_rec, dn_fac, ids, blocks, cnt, n
     return y.view(nb, P, ns, H // ns).permute(2, 0, 1, 3).contiguous().to(torch.bfloat16)
 
 
-@nki.jit
+@_jit
 def mx_moe_experts_v5_f32(x, up_rec, up_fac, dn_rec, dn_fac, offs, cnt):
     """mx_moe_experts_v5 with an fp32 y (for I-sharded experts whose partial outputs are all-reduced)."""
     return _moe_v5_impl(x, up_rec, up_fac, dn_rec, dn_fac, offs, cnt, nl.float32)
@@ -1238,7 +1248,7 @@ def _quant_fp8_rows(dstT8, xsc, src_sb, T, K):
     nisa.tensor_copy(dst=dstT8[0:P, 0:K // 1024, 0:8, 0:T], src=tmpT)
 
 
-@nki.jit
+@_jit
 def mx_moe_experts_v6(x, up_rec, up_fac, dn_rec, dn_fac, offs, cnt):
     """v5 with fp8 (e4m3, per-token scale) activations and double_row matmuls."""
     T, H = x.shape
@@ -1596,7 +1606,7 @@ def _moe_pairs_gd_impl(x, rowe, up_rec, up_fac, dn_w8, dn_fac, offs, cnt, n_hspl
     return y
 
 
-@nki.jit
+@_jit
 def mx_moe_pairs_gd_hs_f32(x, rowe, up_rec, up_fac, dn_w8, dn_fac, offs, cnt, hspec):
     """mx_moe_pairs_hs_f32 with the ReLU^2-gathered fp8 down projection. Same inputs except dn_w8 float8_e5m2
     [E, I, H] / dn_fac f32 [E, 1, H] (repack_down_fp8); offs from pair_offsets(ids, up_rec, up_fac, dn_w8, dn_fac, H)."""
@@ -1727,7 +1737,7 @@ def _moe_blocks_fp8_impl(xg, up_rec, up_fac, dn_w8, dn_fac, offs, cnt, n_blocks,
     return y
 
 
-@nki.jit
+@_jit
 def mx_moe_blocks_fp8_hs_bf16(xg, up_rec, up_fac, dn_w8, dn_fac, offs, cnt, hspec):
     """mx_moe_blocks_hs_bf16 with fp8 down weights (repack_down_fp8); offs from block_offsets_fp8."""
     return _moe_blocks_fp8_impl(xg, up_rec, up_fac, dn_w8, dn_fac, offs, cnt, xg.shape[0] // P, hspec.shape[0])
@@ -1834,7 +1844,7 @@ def _moe_pairs_up_impl(x, rowe, up_rec, up_fac, offs, cnt, rbase):
     return hT
 
 
-@nki.jit
+@_jit
 def mx_moe_pairs_up_hT(x, rowe, up_rec, up_fac, offs, cnt, rbase):
     """Kernel A of the two-kernel gathered down: per routed entry, h = relu2(x @ up_e) * [rowe == e], written as h^T.
     rbase int32 [NPROG, EH] from gd_row_base."""
@@ -1905,7 +1915,7 @@ def _moe_gd_items_impl(hT, dn_w8, dn_fac, witems, hitems, fitems, icnt, n_hsplit
     return y
 
 
-@nki.jit
+@_jit
 def mx_moe_gd_items_hs_f32(hT, dn_w8, dn_fac, witems, hitems, fitems, icnt, hspec):
     """Kernel B of the two-kernel gathered down (see gd_items)."""
     return _moe_gd_items_impl(hT, dn_w8, dn_fac, witems, hitems, fitems, icnt, hspec.shape[0])
