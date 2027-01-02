@@ -27,7 +27,7 @@ import logging
 
 import torch
 from torch import nn
-from nkilib.core.utils.common_types import NormType
+from nkilib.core.utils.common_types import NormType, QuantizationType
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.model_executor.models.interfaces import SupportsEagle3
 
@@ -60,7 +60,7 @@ import vllm_neuron.nn as neuron_nn
 from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
 from vllm_neuron.vllm.spec_decode.decorator import async_speculative_decoding
 
-from . import attn_tkg_bs, fp8_mlp, packed_attn
+from . import attn_tkg_bs, fp8_attn, fp8_mlp, packed_attn
 from .config import MistralConfig
 
 logger = logging.getLogger(__name__)
@@ -396,12 +396,32 @@ class MistralAttention(nn.Module):
             self.num_attention_heads * self.head_dim
         ) // effective_q_shards
 
+        # MISTRAL_FP8_ATTN=1: FP8 QKV / O weights with per-tensor STATIC scales,
+        # quantized from the BF16 checkpoint at load (see fp8_attn.py).
+        self.fp8_attn = fp8_attn.fp8_attn()
+        w_dtype = torch.float8_e4m3fn if self.fp8_attn else self.dtype
         self.qkv_proj_weight = nn.Parameter(
-            torch.empty(self.hidden_size, qkv_size, dtype=self.dtype)
+            torch.empty(self.hidden_size, qkv_size, dtype=w_dtype),
+            requires_grad=not self.fp8_attn,
         )
         self.o_proj_weight = nn.Parameter(
-            torch.empty(o_proj_in_features, self.hidden_size, dtype=self.dtype)
+            torch.empty(o_proj_in_features, self.hidden_size, dtype=w_dtype),
+            requires_grad=not self.fp8_attn,
         )
+        if self.fp8_attn:
+            for name, n in (
+                ("qkv_weight_scale", 3),
+                ("qkv_input_scale", 1),
+                ("o_weight_scale", 1),
+                ("o_input_scale", 1),
+            ):
+                setattr(
+                    self,
+                    name,
+                    nn.Parameter(
+                        torch.empty(128, n, dtype=torch.float32), requires_grad=False
+                    ),
+                )
 
         self.q_size = q_size
         self.kv_size = kv_size
@@ -450,32 +470,48 @@ class MistralAttention(nn.Module):
 
         # QKV: Q and KV need different shard ranks with attention DP
         # (Q uses effective_rank, KV uses tp_rank). The loader handles this internally.
-        set_weight_loader(
-            self.qkv_proj_weight,
-            fused_qkv_weight_loader(
-                q_size=self.q_size,
-                kv_size=self.kv_size,
-                shard_dim=1,
-                num_shards=self.world_size,
+        qkv_loader = fused_qkv_weight_loader(
+            q_size=self.q_size,
+            kv_size=self.kv_size,
+            shard_dim=1,
+            num_shards=self.world_size,
+            is_storage_transposed=True,
+            num_kv_replicas=self.num_kv_replicas,
+            attention_dp_rank=self.attention_dp_rank,
+            attention_dp_size=ddp,
+            kv_sharded_across_attention_dp=self.kv_needs_a2a,
+        )
+        o_loader = with_rank_override(
+            sharding_weight_loader(
+                shard_dim=0,
+                shard_size=o_shard_size,
+                num_shards=self.world_size * ddp,
                 is_storage_transposed=True,
-                num_kv_replicas=self.num_kv_replicas,
-                attention_dp_rank=self.attention_dp_rank,
-                attention_dp_size=ddp,
-                kv_sharded_across_attention_dp=self.kv_needs_a2a,
             ),
+            rank=effective_q_rank,
         )
-        set_weight_loader(
-            self.o_proj_weight,
-            with_rank_override(
-                sharding_weight_loader(
-                    shard_dim=0,
-                    shard_size=o_shard_size,
-                    num_shards=self.world_size * ddp,
-                    is_storage_transposed=True,
+        if self.fp8_attn:
+            # MISTRAL_FP8_ATTN: the weights and their scales come from the same
+            # BF16 tensors; the input scales from the calibration file.
+            qkv_in, o_in = fp8_attn.input_scales(self.layer_idx)
+            for param, loader in (
+                (
+                    self.qkv_proj_weight,
+                    fp8_attn.qkv_loader(qkv_loader, self.q_size, self.kv_size, "weight"),
                 ),
-                rank=effective_q_rank,
-            ),
-        )
+                (
+                    self.qkv_weight_scale,
+                    fp8_attn.qkv_loader(qkv_loader, self.q_size, self.kv_size, "scale"),
+                ),
+                (self.o_proj_weight, fp8_attn.o_loader(o_loader, "weight")),
+                (self.o_weight_scale, fp8_attn.o_loader(o_loader, "scale")),
+                (self.qkv_input_scale, fp8_attn.constant_loader(qkv_in)),
+                (self.o_input_scale, fp8_attn.constant_loader(o_in)),
+            ):
+                set_weight_loader(param, loader)
+            return
+        set_weight_loader(self.qkv_proj_weight, qkv_loader)
+        set_weight_loader(self.o_proj_weight, o_loader)
 
     # ── Forward dispatch ─────────────────────────────────────────────────
 
@@ -526,6 +562,26 @@ class MistralAttention(nn.Module):
                 position_embeddings,
                 attn_metadata,
             )
+
+    def _qkv_quant_kwargs(self) -> dict:
+        """MISTRAL_FP8_ATTN: the STATIC arguments of the prefill QKV kernel."""
+        if not self.fp8_attn:
+            return {}
+        return dict(
+            quantization_type=QuantizationType.STATIC,
+            qkv_w_scale=self.qkv_weight_scale,
+            qkv_in_scale=self.qkv_input_scale,
+        )
+
+    def _o_quant_kwargs(self) -> dict:
+        """MISTRAL_FP8_ATTN: the STATIC arguments of the prefill O projection."""
+        if not self.fp8_attn:
+            return {}
+        return dict(
+            quantization_type=QuantizationType.STATIC,
+            weight_scales=self.o_weight_scale,
+            input_scales=self.o_input_scale,
+        )
 
     # ── Prefill path ─────────────────────────────────────────────────────
 
@@ -647,6 +703,7 @@ class MistralAttention(nn.Module):
                 sin_cache=sin_cache,
                 num_q_heads=self.num_attention_heads_per_rank,
                 num_kv_heads=self.num_kv_heads_for_weight,
+                **self._qkv_quant_kwargs(),
                 k_cache=self.k_cache,
                 v_cache=self.v_cache,
                 k_scale=k_scale_write,
@@ -675,6 +732,7 @@ class MistralAttention(nn.Module):
                 sin_cache=sin_cache,
                 num_q_heads=self.num_attention_heads_per_rank,
                 num_kv_heads=self.num_kv_heads_for_weight,
+                **self._qkv_quant_kwargs(),
             ).squeeze(0)
 
             q, k, v = torch.tensor_split(qkv, self.qkv_split_indices, dim=-1)
@@ -811,11 +869,15 @@ class MistralAttention(nn.Module):
         # ── Step 5: Output Projection ────────────────────────────────────
         if attn_output.dim() == 4:
             # Packed halves: [2, Nh, Dh, T/2] -> [2, T/2, H], which is [T, H].
-            attn_output = NF.o_proj(attn_output, self.o_proj_weight, None)
+            attn_output = NF.o_proj(
+                attn_output, self.o_proj_weight, None, **self._o_quant_kwargs()
+            )
             attn_output = attn_output.reshape(tokens, -1)  # [T, H]
         else:
             attn_output = attn_output.unsqueeze(0)  # [1, Nh, Dh, T]
-            attn_output = NF.o_proj(attn_output, self.o_proj_weight, None)  # [1, T, H]
+            attn_output = NF.o_proj(
+                attn_output, self.o_proj_weight, None, **self._o_quant_kwargs()
+            )  # [1, T, H]
             attn_output = attn_output.squeeze(0)  # [T, H]
 
         # >>> PARALLELISM: Reduce-scatter to return to SP layout <<<
@@ -1003,8 +1065,21 @@ class MistralAttention(nn.Module):
                 attention_mask=attention_mask,
                 softmax_scale=self.scaling / self.k_scale_float,
                 kv_cache_update_idx=slot_mapping.view(B_local, S_decode).to(torch.uint32),
-                W_out=self.o_proj_weight / self.v_scale_float,
+                W_out=self.o_proj_weight
+                if self.fp8_attn
+                else self.o_proj_weight / self.v_scale_float,
                 kernel_block_table=kernel_block_table,
+                **(
+                    dict(
+                        qkv_scales=(self.qkv_weight_scale, self.qkv_input_scale),
+                        out_scales=(
+                            self.o_weight_scale / self.v_scale_float,
+                            self.o_input_scale,
+                        ),
+                    )
+                    if self.fp8_attn
+                    else {}
+                ),
             )
             self.attn_tp_group.all_reduce(output)
             return output
@@ -1024,6 +1099,15 @@ class MistralAttention(nn.Module):
             rmsnorm_X_gamma=ln_w.view(1, -1) if ln_w is not None else None,
             W_qkv=self.qkv_proj_weight,
             bias_qkv=None,
+            **(
+                dict(
+                    quantization_type_qkv=QuantizationType.STATIC,
+                    weight_dequant_scale_qkv=self.qkv_weight_scale,
+                    input_dequant_scale_qkv=self.qkv_input_scale,
+                )
+                if self.fp8_attn
+                else {}
+            ),
             rmsnorm_QK_pre_rope_enabled=False,
             rmsnorm_QK_post_rope_enabled=False,
             cos=cos_kernel,
@@ -1041,8 +1125,19 @@ class MistralAttention(nn.Module):
             kv_cache_update_idx=slot_mapping.view(B_local, S_decode).to(torch.uint32),
             fp8_packed=self.fp8_packed,
             # Kernel currently requires fusing the V scale dequantization into W_out for KV quantization
-            W_out=self.o_proj_weight / self.v_scale_float,
+            W_out=self.o_proj_weight
+            if self.fp8_attn
+            else self.o_proj_weight / self.v_scale_float,
             bias_out=None,
+            **(
+                dict(
+                    quantization_type_out=QuantizationType.STATIC,
+                    weight_dequant_scale_out=self.o_weight_scale / self.v_scale_float,
+                    input_dequant_scale_out=self.o_input_scale,
+                )
+                if self.fp8_attn
+                else {}
+            ),
             transposed_out=False,
             out_in_sb=False,
             k_scale=self.k_scale
@@ -2170,6 +2265,16 @@ class MistralForCausalLM(nn.Module, SupportsEagle3):
             mappings[f"{prefix}.self_attn.o_proj_weight"] = (
                 f"{prefix}.self_attn.o_proj.weight"
             )
+            if getattr(self.model.layers[layer_id].self_attn, "fp8_attn", False):
+                # MISTRAL_FP8_ATTN: the weight scales derive from the same BF16
+                # tensors; the input-scale loaders return calibrated constants.
+                mappings[f"{prefix}.self_attn.qkv_weight_scale"] = mappings[
+                    f"{prefix}.self_attn.qkv_proj_weight"
+                ]
+                for name in ("o_weight_scale", "qkv_input_scale", "o_input_scale"):
+                    mappings[f"{prefix}.self_attn.{name}"] = (
+                        f"{prefix}.self_attn.o_proj.weight"
+                    )
 
             # <-- MODEL-SPECIFIC: Mistral norm names (same as Llama)
             mappings[f"{prefix}.input_layernorm.weight"] = (

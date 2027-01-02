@@ -59,8 +59,14 @@ def test_guard_matches_only_the_config():
         ("has_norm", False),
         ("dcp_size", 2),
         ("on_device", False),
+        ("weight_dtype", torch.float16),
     ):
         assert not bs.use_batch_shard(**{**GUARD, key: other}), key
+
+
+def test_guard_takes_fp8_weights():
+    # MISTRAL_FP8_ATTN: FP8 QKV / O weights with STATIC scales run the same kernel.
+    assert bs.use_batch_shard(**{**GUARD, "weight_dtype": torch.float8_e4m3fn})
 
 
 def test_resize_block_len_override():

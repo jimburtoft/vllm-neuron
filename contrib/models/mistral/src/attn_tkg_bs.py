@@ -17,8 +17,8 @@ uses :func:`resize_block_len` with the same override.
 
 The config (Mistral-Small-24B at TP=4, LNC=2): B 8, q heads 8 and KV heads 2 per rank, d_head
 128, one decode token, context 1,024 (32 blocks of 32), BF16 activations, weights and KV
-cache, no quantization, no packed FP8, no DCP / attention DP, update_cache on, O-proj in the
-kernel. Every other call goes to stock ``NF.attention_decode`` / ``NF.gen_attention_decode_mask``.
+cache, no packed FP8, no DCP / attention DP, update_cache on, O-proj in the kernel. The QKV
+and O weights are BF16, or FP8 with STATIC per-tensor scales (``MISTRAL_FP8_ATTN``). Every other call goes to stock ``NF.attention_decode`` / ``NF.gen_attention_decode_mask``.
 The batch-vs-context split changes the softmax accumulation order, so the output is
 within BF16 rounding of stock, not bitwise.
 
@@ -89,7 +89,7 @@ def use_batch_shard(
         and block_len == BS_BLOCK_LEN
         and lnc == BS_LNC
         and x_dtype == torch.bfloat16
-        and weight_dtype == torch.bfloat16
+        and weight_dtype in (torch.bfloat16, torch.float8_e4m3fn)
         and kv_dtype == torch.bfloat16
         and not fp8_packed
         and not has_k_scale
@@ -243,13 +243,29 @@ def attention_decode(
     kv_cache_update_idx: torch.Tensor,
     W_out: torch.Tensor,
     kernel_block_table: torch.Tensor | None = None,
+    qkv_scales: tuple[torch.Tensor, torch.Tensor] | None = None,
+    out_scales: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """The guarded decode attention block (update_cache=True): returns the O-proj partial [B*S, H].
 
     ``kernel_block_table`` is :func:`build_kernel_block_table` of this step's table (built once
     per step and shared by all layers); None lets the kernel derive it from the table.
+    ``qkv_scales`` / ``out_scales`` (``MISTRAL_FP8_ATTN``): (weight dequant, input) STATIC scales of
+    the FP8 QKV / O weights; both or neither.
     """
+    from nkilib.core.utils.common_types import QuantizationType
     from vllm_neuron.functional.attention.attention_decode import _to_kernel_kv_mapping
+
+    assert (qkv_scales is None) == (out_scales is None)
+    quant = {}
+    if qkv_scales is not None:
+        quant = dict(
+            quantization_type=QuantizationType.STATIC,
+            weight_dequant_scale_qkv=qkv_scales[0],
+            input_dequant_scale_qkv=qkv_scales[1],
+            weight_dequant_scale_out=out_scales[0],
+            input_dequant_scale_out=out_scales[1],
+        )
 
     assert active_blocks_table.dtype == torch.int32
     table, slots = _to_kernel_kv_mapping(active_blocks_table, kv_cache_update_idx, V_cache, True)
@@ -273,5 +289,6 @@ def attention_decode(
         batch_shard_sprior_max=BS_S_CTX,
         active_blocks_table_u32=kernel_block_table,
         keep_v_sbuf=True,
+        **quant,
     )
     return out[0]

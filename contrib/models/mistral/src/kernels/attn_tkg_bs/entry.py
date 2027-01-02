@@ -33,6 +33,11 @@ def attention_block_tkg_bs(
     batch_shard_sprior_max: int = 0,
     active_blocks_table_u32=None,
     keep_v_sbuf: bool = False,
+    quantization_type=QuantizationType.NONE,
+    weight_dequant_scale_qkv=None,
+    input_dequant_scale_qkv=None,
+    weight_dequant_scale_out=None,
+    input_dequant_scale_out=None,
 ):
     """Decode attention block (RMSNorm, QKV, RoPE, block-KV attention, cache update, O-proj).
 
@@ -40,6 +45,8 @@ def attention_block_tkg_bs(
     curr_sprior <= batch_shard_sprior_max. 0 traces the stock nkilib decisions.
     ``active_blocks_table_u32`` (optional, batch-sharded path only) is the per-step gather table
     from ``mistral_neuron.attn_tkg_bs.build_kernel_block_table``.
+    ``quantization_type`` STATIC (``MISTRAL_FP8_ATTN``) runs both projections with FP8 weights
+    and the four per-tensor scales; NONE keeps BF16.
 
     Returns:
         (output [B*S_tkg, H], K_cache, V_cache); the caches are written in place.
@@ -52,9 +59,9 @@ def attention_block_tkg_bs(
         rmsnorm_X_gamma=rmsnorm_X_gamma,
         W_qkv=W_qkv,
         bias_qkv=None,
-        quantization_type_qkv=QuantizationType.NONE,
-        weight_dequant_scale_qkv=None,
-        input_dequant_scale_qkv=None,
+        quantization_type_qkv=quantization_type,
+        weight_dequant_scale_qkv=weight_dequant_scale_qkv,
+        input_dequant_scale_qkv=input_dequant_scale_qkv,
         rmsnorm_QK_pre_rope_enabled=False,
         rmsnorm_QK_pre_rope_eps=1e-6,
         rmsnorm_QK_pre_rope_W_Q=None,
@@ -80,9 +87,9 @@ def attention_block_tkg_bs(
         fp8_packed=False,
         W_out=W_out,
         bias_out=None,
-        quantization_type_out=QuantizationType.NONE,
-        weight_dequant_scale_out=None,
-        input_dequant_scale_out=None,
+        quantization_type_out=quantization_type,
+        weight_dequant_scale_out=weight_dequant_scale_out,
+        input_dequant_scale_out=input_dequant_scale_out,
         transposed_out=False,
         out_in_sb=False,
         sbm=None,
